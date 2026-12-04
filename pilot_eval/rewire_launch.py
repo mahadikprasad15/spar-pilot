@@ -34,7 +34,12 @@ from pilot_eval import rewire_bundle as rb
 from pilot_eval import sparse_rewiring_plan as sp
 from pilot_eval.attribution_chain import LaunchRefused, ResumeRefused
 
-ARM_ORDER = ('sparse-gold-sft-r1', 'sparse-gold-sft-r0')   # rank 1 then rank 0 (ticket 17)
+ARM_ORDER = ('sparse-gold-sft-r1', 'sparse-gold-sft-r0', 'sparse-gold-sft-r1-s43')   # rank 1 then rank 0 (ticket 17)
+
+
+def arm_order_for(record):
+    """The record's arms in canonical execution order (preserves rank-1-before-rank-0 for two-arm runs)."""
+    return [arm for arm in ARM_ORDER if arm in record['arms']]
 
 
 def chain_record(record):
@@ -54,7 +59,7 @@ def load_inputs(record):
             'training_items_path'] or str(order_path.relative_to(root)) != inputs['gold_order']:
         raise LaunchRefused("the bundled gold files are not the ones the launch record and gold's plan name")
     training_rows = json.loads(items_path.read_text())
-    plans = {arm: sp.plan_from_files(record, arm, items_path, order_path) for arm in ARM_ORDER}
+    plans = {arm: sp.plan_from_files(record, arm, items_path, order_path) for arm in arm_order_for(record)}
     val_items = rb.check_validation(bundle, root, questions=record['evaluation']['validation']['questions'])
     val_questions = {i['id']: {'prompt_ids': list(i['input_ids'][:int(i['prompt_tokens'])]), 'gold': i['gold']}
                      for i in val_items}
@@ -103,7 +108,7 @@ def build(record, local, volume, *, backend=None, probes=None, device='cuda', ex
         record=record, backend=backend, local_root=local, volume=volume,
         training_rows=data['training_rows'], arm_plans=data['arm_plans'], val_items=data['val_items'],
         val_questions=data['val_questions'], val_question_ids=data['val_question_ids'],
-        cohort150_questions=c150, cohort150_question_ids=c150_ids, arm_order=list(ARM_ORDER),
+        cohort150_questions=c150, cohort150_question_ids=c150_ids, arm_order=arm_order_for(record),
         expected_base_sha256=base_hash_once(backend), execution_kind='real-cuda',
         gradient_checkpointing=gradient_checkpointing, references_fn=references_fn,
         exporter=exporter, runner=runner, volume_identity=volume_identity, current_pod=current_pod,

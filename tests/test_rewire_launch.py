@@ -296,7 +296,7 @@ class TestRehearsalLauncher(unittest.TestCase):
 
 class TestRecordFiles(unittest.TestCase):
     def test_rehearsal_and_production_drafts_have_no_unresolved_leaves(self):
-        for name in ('launch-record-rehearsal.yaml', 'launch-record-draft.yaml'):
+        for name in ('launch-record-rehearsal.yaml', 'launch-record-draft.yaml', 'launch-record-r1-seed43.yaml'):
             self.assertEqual(sp.draft_problems(REHEARSAL_YAML.with_name(name)), [], name)
 
     def test_rehearsal_draft_differs_from_production_only_in_length_and_names(self):
@@ -310,6 +310,14 @@ class TestRecordFiles(unittest.TestCase):
                              {k: v for k, v in reh['arms'][arm].items() if k != 'run_id'})
         self.assertEqual({k: v for k, v in prod['data'].items() if k != 'gold_order_steps'},
                          {k: v for k, v in reh['data'].items() if k != 'gold_order_steps'})
+
+    def test_seed43_r1_draft_differs_from_production_only_in_seed_and_arm_selection(self):
+        s43 = yaml.safe_load(REHEARSAL_YAML.with_name('launch-record-r1-seed43.yaml').read_text())
+        prod = yaml.safe_load(REHEARSAL_YAML.with_name('launch-record-draft.yaml').read_text())
+        differing = {k for k in prod if prod[k] != s43[k]}
+        self.assertEqual(differing, {'label', 'disk', 'arms', 'seeds', 'decisions'})
+        self.assertEqual(rl.arm_order_for(prod), ['sparse-gold-sft-r1', 'sparse-gold-sft-r0'])
+        self.assertEqual(rl.arm_order_for(s43), ['sparse-gold-sft-r1-s43'])
 
 
 if __name__ == '__main__':
@@ -420,3 +428,34 @@ class TestCommandLine(unittest.TestCase):
                                str(self.root / 'vol')], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 1)
         self.assertIn('NO RUN STARTED', proc.stderr)
+
+    def test_paths_and_precheck_on_seed43_r1_record(self):
+        from pilot_eval import attribution_chain as pc
+
+        raw43 = yaml.safe_load(REHEARSAL_YAML.with_name('launch-record-r1-seed43.yaml').read_text())
+        draft43 = self.root / 'draft43.yaml'
+        draft43.write_text(yaml.safe_dump(raw43, sort_keys=False))
+        rec43 = sp.finalize_draft(
+            draft43, self.root / 'launch_record_43.json', code_commit=self.commit, pod_id='pod-cli-1',
+            fill={'inputs.artifact_root': str(self.root / 'artifacts'), 'inputs.bundle': str(self.root / 'b.json'),
+                  'inputs.model_dir': str(self.root / 'model'), 'inputs.work_dir': str(self.root / 'work')})
+
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.dict(os.environ, {'RUNPOD_POD_ID': 'pod-cli-1'}):
+            code = rl.main(['paths', '--record', str(rec43), '--local', str(self.root / 'local'),
+                            '--volume', str(self.root / 'vol')])
+        self.assertEqual(code, 0)
+        paths = json.loads(out.getvalue())
+        self.assertEqual(
+            paths['chain_dir'],
+            str(self.root / 'vol' / 'c-attribution' / 'sparse-rewiring-production-r1-seed43' / 'c-attribution' / 'chain'),
+        )
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2), mock.patch.dict(os.environ, {'RUNPOD_POD_ID': 'pod-cli-1'}), \
+                mock.patch.object(pc, 'observed_volume_identity', return_value='sl-0'):
+            code2 = rl.main(['precheck', '--record', str(rec43), '--local', str(self.root / 'local'),
+                             '--volume', str(self.root / 'vol')])
+        self.assertEqual(code2, 0)
+        self.assertEqual(json.loads(out2.getvalue())['run_id'], 'sparse-rewiring-production-r1-seed43')

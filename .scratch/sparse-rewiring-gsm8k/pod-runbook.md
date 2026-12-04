@@ -214,3 +214,30 @@ Optional inputs:
 
 Checkpoint stability uses the 16-step gate snapshots at checkpoint steps; step 8 has no snapshot and is listed as
 `checkpoints_without_snapshot`.
+
+## 12. Rank-1 Seed-43 replication (K2 seed convention)
+
+Replicates production Rank 1 (`3e-3`) with `data_order_base: 42`, `read_init_base: 43`, `mask_noise: 1043` (~1.5–2 A100 hours, ~38 MB checkpoints) so Gold SR has 2-seed error bars (`42` vs `43`) matching Sampling SFT K2.
+
+```bash
+set -o pipefail
+export HF_HUB_OFFLINE=1
+$PY -m pilot_eval.rewire_launch seal --draft .scratch/sparse-rewiring-gsm8k/launch-record-r1-seed43.yaml \
+    --out $WORK/launch_record_r1_s43.json --artifact-root $WORK/inputs --bundle <bundle_manifest> \
+    --model-dir $WORK/model --work-dir $WORK
+PY=$PY bash scripts/rewire_launch.sh $WORK/launch_record_r1_s43.json $WORK/local-r1-s43 $VOL 2>&1 | tee $WORK/launch-r1-s43.console.log
+```
+
+Afterwards (activation shift on A100, then CPU analyses, catalog registration, and cross-seed comparison against seed 42):
+
+```bash
+R42=$VOL/c-attribution/sparse-rewiring-production
+R43=$VOL/c-attribution/sparse-rewiring-production-r1-seed43
+$PY -m pilot_eval.rewire_activation_shift --root $R43
+$PY -m pilot_eval.rewire_analysis --root $R43 --gold-adapter <gold_adapter_dir> --attribution-root <c_artifacts_dir>
+$PY -m pilot_eval.rewire_report build --root $R43
+$PY -m pilot_eval.rewire_report register --root $R43 --location sl-0 \
+    --prefix c-attribution/sparse-rewiring-production-r1-seed43 --catalog catalog
+$PY -m pilot_eval.catalog verify --root sl-0=$VOL
+$PY -m pilot_eval.rewire_seed_comparison --root-a $R42 --root-b $R43 --out $R43/c-attribution/sparse-rewiring/analysis/seed-comparison
+```

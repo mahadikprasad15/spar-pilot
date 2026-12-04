@@ -27,6 +27,8 @@ from pilot_eval.workflow import _hash
 LAUNCH_SCHEMA = 'sparse-rewiring/launch-record-v1'
 PLAN_SCHEMA = 'sparse-rewiring/plan-v1'
 ARMS = {'sparse-gold-sft-r1': 1, 'sparse-gold-sft-r0': 0}   # arm -> rank (D13; names proposed)
+EXTRA_ARMS = {'sparse-gold-sft-r1-s43': 1}
+ALL_ARMS = {**ARMS, **EXTRA_ARMS}
 
 # Qwen2.5-1.5B-Instruct MLP shapes (pinned model).
 LAYERS, HIDDEN, INTERMEDIATE = 28, 1536, 8960
@@ -100,6 +102,17 @@ PRODUCTION = {
     'cadences.gate_snapshot_every': 16,
     'evaluation.cohort150.steps': [1024], 'evaluation.cohort150.role': 'evaluation-only',   # D12
     'evaluation.cap': 1024, 'evaluation.eos_token_id': 151645,                        # protocol
+}
+PRODUCTION_PROFILES = {
+    'production': {
+        'arms': {'sparse-gold-sft-r1': {'rank': 1, 'read_lr': 3e-3},
+                 'sparse-gold-sft-r0': {'rank': 0, 'read_lr': 3e-4}},
+        'seeds.data_order_base': 42, 'seeds.read_init_base': 42, 'seeds.mask_noise': 1042,
+    },
+    'production-r1-seed43': {
+        'arms': {'sparse-gold-sft-r1-s43': {'rank': 1, 'read_lr': 3e-3}},
+        'seeds.data_order_base': 42, 'seeds.read_init_base': 43, 'seeds.mask_noise': 1043,
+    },
 }
 # Fixed in every mode: what the method and the comparability contract are, not how long the run is.
 RULES = {
@@ -215,13 +228,15 @@ def validate(record, *, code_commit):
         raise LaunchRefused('mode must be production or rehearsal')
     if mode == 'rehearsal' and not record['label'].startswith('rehearsal'):
         raise LaunchRefused('a rehearsal needs a label starting with "rehearsal"')
-    if mode == 'production' and record['label'] != 'production':
-        raise LaunchRefused('a production record is labelled "production"')
+    if mode == 'production' and record['label'] not in PRODUCTION_PROFILES:
+        raise LaunchRefused(f'a production record label must be one of {sorted(PRODUCTION_PROFILES)}, '
+                            f'got {record["label"]!r}')
     for dotted, expected in RULES.items():
         if not _same(_get(record, dotted), expected):
             raise LaunchRefused(f'{dotted} must be {expected!r} (spec; fixed in every mode)')
     if mode == 'production':
-        for dotted, expected in PRODUCTION.items():
+        expected_prod = {**PRODUCTION, **PRODUCTION_PROFILES[record['label']]}
+        for dotted, expected in expected_prod.items():
             actual = _get(record, dotted)
             if dotted == 'arms':
                 actual = {k: {'rank': v['rank'], 'read_lr': v['read_lr']} for k, v in actual.items()}
@@ -243,11 +258,15 @@ def validate(record, *, code_commit):
 
 def _check_arms(record):
     arms = record['arms']
-    if sorted(arms) != sorted(ARMS):
-        raise LaunchRefused(f'arms must be {sorted(ARMS)}')
+    if record['mode'] == 'production' and record['label'] in PRODUCTION_PROFILES:
+        expected_arms = {k: v['rank'] for k, v in PRODUCTION_PROFILES[record['label']]['arms'].items()}
+    else:
+        expected_arms = ARMS
+    if sorted(arms) != sorted(expected_arms):
+        raise LaunchRefused(f'arms must be {sorted(expected_arms)}')
     for name, arm in arms.items():
-        if arm['rank'] != ARMS[name]:
-            raise LaunchRefused(f'{name} is rank {ARMS[name]}, not {arm["rank"]}')
+        if arm['rank'] != expected_arms[name]:
+            raise LaunchRefused(f'{name} is rank {expected_arms[name]}, not {arm["rank"]}')
         if not arm['read_lr'] > 0:
             raise LaunchRefused(f'{name}.read_lr must be positive')
         if not str(arm['run_id']).replace('-', '').isalnum():
@@ -467,7 +486,7 @@ def main(argv=None):
     plan = sub.add_parser('plan', help='write the frozen plan of one arm')
     plan.add_argument('--record', required=True)
     plan.add_argument('--code-commit', required=True)
-    plan.add_argument('--arm', required=True, choices=sorted(ARMS))
+    plan.add_argument('--arm', required=True, choices=sorted(ALL_ARMS))
     plan.add_argument('--training-items', required=True)
     plan.add_argument('--gold-order', required=True)
     plan.add_argument('--out', required=True)

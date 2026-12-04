@@ -11,6 +11,7 @@ from pilot_eval import sparse_rewiring_plan as sp
 from pilot_eval.attribution_chain import LaunchRefused
 
 DRAFT = Path(__file__).resolve().parents[1] / '.scratch/sparse-rewiring-gsm8k/launch-record-draft.yaml'
+SEED43_DRAFT = Path(__file__).resolve().parents[1] / '.scratch/sparse-rewiring-gsm8k/launch-record-r1-seed43.yaml'
 FILL = {'inputs.artifact_root': '/w/inputs', 'inputs.bundle': '/w/b.json', 'inputs.model_dir': '/w/model',
         'inputs.work_dir': '/w'}
 
@@ -302,3 +303,84 @@ def test_lr_multiplier_bounds():
         sp.lr_multiplier(0, warmup=20, total=1024)
     with pytest.raises(ValueError):
         sp.lr_multiplier(1025, warmup=20, total=1024)
+
+
+def test_seed43_r1_draft_seals_validates_and_matches_k2_seed_convention(tmp_path):
+    assert sp.draft_problems(SEED43_DRAFT) == []
+    s42_dir = tmp_path / 's42'
+    s42_dir.mkdir()
+    sealed42 = _seal(s42_dir, _signed())
+    s43_dir = tmp_path / 's43'
+    s43_dir.mkdir()
+    sealed43 = sp.finalize_draft(SEED43_DRAFT, s43_dir / 'launch_record.json', code_commit='c0ffee',
+                                 pod_id='pod1', fill=FILL)
+    rec42 = sp.load_launch_record(sealed42, code_commit='c0ffee')
+    rec43 = sp.load_launch_record(sealed43, code_commit='c0ffee')
+    assert rec43['label'] == 'production-r1-seed43'
+    assert list(rec43['arms']) == ['sparse-gold-sft-r1-s43']
+    assert rec43['seeds'] == {'data_order_base': 42, 'read_init_base': 43, 'mask_noise': 1043}
+
+    ids, gold = _gold()
+    p42 = sp.build_plan(rec42, 'sparse-gold-sft-r1', ids, gold, inputs_sha256={'training_items_sha256': 'x'})
+    p43 = sp.build_plan(rec43, 'sparse-gold-sft-r1-s43', ids, gold, inputs_sha256={'training_items_sha256': 'x'})
+    assert p43['rank'] == 1 and p43['optimizer']['reads']['lr'] == 3e-3
+    assert p43['read_init_seeds'] == list(range(43, 71))
+    assert p43['settings']['seeds'] == {'data_order_base': 42, 'read_init_base': 43, 'mask_noise': 1043}
+    assert p43['steps'] == p42['steps']
+    assert p43['plan_sha256'] != p42['plan_sha256']
+
+    out = tmp_path / 'plan43.json'
+    assert sp.main(['plan', '--record', str(sealed43), '--code-commit', 'c0ffee',
+                    '--arm', 'sparse-gold-sft-r1-s43',
+                    '--training-items', str(_write_items(tmp_path, ids)),
+                    '--gold-order', str(_write_gold(tmp_path, gold)),
+                    '--out', str(out)]) == 0
+    assert sp.load_plan(out, rec43, 'sparse-gold-sft-r1-s43')['plan_sha256']
+
+
+def _write_items(tmp_path, ids):
+    p = tmp_path / 'items43.json'
+    p.write_text(json.dumps([{'id': i, 'input_ids': [1], 'labels': [1]} for i in ids]))
+    return p
+
+
+def _write_gold(tmp_path, gold):
+    p = tmp_path / 'order43.json'
+    p.write_text(json.dumps(gold))
+    return p
+
+
+@pytest.mark.parametrize('dotted, value, match', [
+    ('seeds.mask_noise', 1042, 'seeds.mask_noise'),
+    ('seeds.read_init_base', 42, 'seeds.read_init_base'),
+    ('seeds.data_order_base', 43, 'seeds.data_order_base'),
+    ('label', 'production-r1-seed99', 'label'),
+])
+def test_seed43_profile_refuses_wrong_seeds_or_label(dotted, value, match):
+    raw = yaml.safe_load(SEED43_DRAFT.read_text())
+    raw.update(code_commit='c0ffee', pod_id='pod1')
+    raw['inputs'].update({k.split('.')[1]: v for k, v in FILL.items()})
+    parent, keys = raw, dotted.split('.')
+    for k in keys[:-1]:
+        parent = parent[k]
+    parent[keys[-1]] = value
+    with pytest.raises(LaunchRefused, match=match):
+        sp.validate(raw, code_commit='c0ffee')
+
+
+def test_seed43_profile_refuses_wrong_lr_or_extra_arm():
+    def _base43():
+        raw = yaml.safe_load(SEED43_DRAFT.read_text())
+        raw.update(code_commit='c0ffee', pod_id='pod1')
+        raw['inputs'].update({k.split('.')[1]: v for k, v in FILL.items()})
+        return raw
+
+    bad_lr = _base43()
+    bad_lr['arms']['sparse-gold-sft-r1-s43']['read_lr'] = 1e-3
+    with pytest.raises(LaunchRefused, match='arms'):
+        sp.validate(bad_lr, code_commit='c0ffee')
+
+    extra_arm = _base43()
+    extra_arm['arms']['sparse-gold-sft-r0'] = {'run_id': 'sparse-gold-sft-r0-1', 'rank': 0, 'read_lr': 3e-4}
+    with pytest.raises(LaunchRefused, match='arms'):
+        sp.validate(extra_arm, code_commit='c0ffee')
