@@ -48,7 +48,8 @@ def _export(pairs: list[tuple[int, int]], *, frozen: bool = True) -> dict:
 
 def _responses(correct_indices: set[int], n: int = 8, prefix: str = 'q') -> dict[str, dict]:
     return {
-        f'{prefix}{i}': {'question_id': f'{prefix}{i}', 'reward': 1 if i in correct_indices else 0,
+        f'{prefix}{i}': {'question_id': f'{prefix}{i}', 'gold': f'ans-{prefix}-{i}',
+                          'reward': 1 if i in correct_indices else 0,
                           'invalid': False, 'capped': False, 'n_tokens': 50}
         for i in range(n)
     }
@@ -113,8 +114,18 @@ def _tiny_model(seed: int) -> Qwen2ForCausalLM:
     return m
 
 
-def _eval_unit_files(qids: list[str], correct: set[int], *, cohort: str, step: int) -> dict[str, object]:
-    rows = [json.dumps({'question_id': qid, 'reward': 1 if idx in correct else 0,
+def _eval_unit_files(
+    qids: list[str],
+    correct: set[int],
+    *,
+    cohort: str,
+    step: int,
+    scorer: str = 'gsm8k_flexible_v3',
+    gold_override: dict[str, str] | None = None,
+) -> dict[str, object]:
+    golds = gold_override or {}
+    rows = [json.dumps({'question_id': qid, 'gold': golds.get(qid, f'ans-{qid}'),
+                        'reward': 1 if idx in correct else 0,
                         'invalid': False, 'capped': False, 'n_tokens': 40})
             for idx, qid in enumerate(qids)]
     n = len(qids)
@@ -127,7 +138,19 @@ def _eval_unit_files(qids: list[str], correct: set[int], *, cohort: str, step: i
     return {
         'responses.jsonl': '\n'.join(rows) + '\n',
         'scores.json': scores,
-        'config.json': {'question_ids': list(qids), 'step': step, 'cohort': cohort},
+        'config.json': {
+            'schema': 'sparse-rewiring/eval-config-v1',
+            'cohort': cohort,
+            'step': step,
+            'exploratory': cohort == rr.TEST_COHORT,
+            'question_ids': list(qids),
+            'pad_token_id': 0,
+            'eos_token_id': 2,
+            'cap': 4,
+            'batch_size': 2,
+            'greedy_args': {'do_sample': False, 'repetition_penalty': 1.0},
+            'scorer': scorer,
+        },
     }
 
 
@@ -147,6 +170,9 @@ def _build_verified_root(
     l0_lambda: float = 6e-4,
     read_lr: float = 3e-3,
     include_cohort150: bool = True,
+    scorer: str = 'gsm8k_flexible_v3',
+    c150_gold_override: dict[str, str] | None = None,
+    preflight_val_q_sha: str | None = 'val-questions-sha',
 ) -> Path:
     """Create a minimal, hash-verified run root compatible with rewire_report, rewire_analysis, & seed comparison."""
     record = {
@@ -267,11 +293,41 @@ def _build_verified_root(
 
     for ckpt in (0, 2, 3):
         c_set = val_correct if ckpt == 3 else {0, 1, 2}
-        au.seal_run(arm_dir / 'eval' / str(ckpt) / 'greedy-val',
-                    _eval_unit_files(val_qids, c_set, cohort=rr.VAL_COHORT, step=ckpt))
+        au.seal_run(
+            arm_dir / 'eval' / str(ckpt) / 'greedy-val',
+            _eval_unit_files(val_qids, c_set, cohort=rr.VAL_COHORT, step=ckpt, scorer=scorer),
+        )
     if include_cohort150:
-        au.seal_run(arm_dir / 'eval' / '3' / 'greedy-cohort150',
-                    _eval_unit_files(c150_qids, c150_correct, cohort=rr.TEST_COHORT, step=3))
+        au.seal_run(
+            arm_dir / 'eval' / '3' / 'greedy-cohort150',
+            _eval_unit_files(
+                c150_qids,
+                c150_correct,
+                cohort=rr.TEST_COHORT,
+                step=3,
+                scorer=scorer,
+                gold_override=c150_gold_override,
+            ),
+        )
+    if preflight_val_q_sha is not None:
+        au.seal_run(
+            root / rc.PREFLIGHT_DIR / 'attempt-001',
+            {
+                'preflight.json': {
+                    'ok': True,
+                    'identity': {
+                        'model_files': [{'path': 'model.safetensors', 'sha256': 'model-sha'}],
+                        'rows_sha256': 'rows-sha',
+                        'val_items_sha256': 'val-items-sha',
+                        'val_questions_sha256': preflight_val_q_sha,
+                        'cohort150_sha256': 'cohort150-sha',
+                        'plans_sha256': f'plans-{read_seed}-sha',
+                        'runtime_sha256': rt_sha,
+                        'code_commit': code_commit,
+                    },
+                }
+            },
+        )
     return root
 
 
@@ -389,6 +445,8 @@ class TestSeedComparison(unittest.TestCase):
             self.assertEqual(saved['inputs']['seed_b']['seeds'], {'data_order_base': 42, 'read_init_base': 43, 'mask_noise': 1043})
             self.assertEqual(saved['inputs']['seed_a']['code_commit'], 'deadbeef')
             self.assertEqual(saved['inputs']['seed_b']['code_commit'], '168d5aa0')
+            self.assertEqual(saved['inputs']['seed_a']['eval_provenance']['val128_final']['scorer'], 'gsm8k_flexible_v3')
+            self.assertEqual(saved['inputs']['seed_b']['eval_provenance']['cohort150_final']['scorer'], 'gsm8k_flexible_v3')
             self.assertEqual(saved['survivors']['intersection_count'], 2)
             self.assertAlmostEqual(saved['survivors']['jaccard'], 0.5, places=10)
             self.assertAlmostEqual(saved['rank1_shared_direction']['summary']['mean_abs_cosine'], 1.0, places=6)
@@ -496,6 +554,62 @@ class TestSeedComparison(unittest.TestCase):
             self.assertIn('cohort150', str(ctx_c150.exception))
             self.assertFalse((base / 'bad-c150').exists())
 
+            # 5. Mismatched sealed eval scorer (with identical question_ids) must fail without sealing
+            root43_bad_scorer = _build_verified_root(
+                base / 'r43-scorer',
+                label='production-r1-seed43',
+                arm='sparse-gold-sft-r1-s43',
+                run_id='sparse-gold-sft-r1-s43',
+                read_seed=43,
+                survivors=[(0, 1), (0, 3)],
+                a_vec=a_vec,
+                val_correct={0, 1, 2},
+                c150_correct={0, 1, 2, 3},
+                val_ce=0.41,
+                scorer='alt_scorer_v99',
+            )
+            with self.assertRaises(ValueError) as ctx_scorer:
+                rsc.compare_and_seal(root42, root43_bad_scorer, base / 'bad-scorer', null_draws=20, bootstrap_draws=20)
+            self.assertIn('scorer', str(ctx_scorer.exception))
+            self.assertFalse((base / 'bad-scorer').exists())
+
+            # 6. Mismatched gold answer in sealed cohort150 responses (with identical question_ids) must fail
+            root43_bad_gold = _build_verified_root(
+                base / 'r43-gold',
+                label='production-r1-seed43',
+                arm='sparse-gold-sft-r1-s43',
+                run_id='sparse-gold-sft-r1-s43',
+                read_seed=43,
+                survivors=[(0, 1), (0, 3)],
+                a_vec=a_vec,
+                val_correct={0, 1, 2},
+                c150_correct={0, 1, 2, 3},
+                val_ce=0.41,
+                c150_gold_override={'c150:0': '999999'},
+            )
+            with self.assertRaises(ValueError) as ctx_gold:
+                rsc.compare_and_seal(root42, root43_bad_gold, base / 'bad-gold', null_draws=20, bootstrap_draws=20)
+            self.assertIn('gold answer mismatch', str(ctx_gold.exception))
+            self.assertFalse((base / 'bad-gold').exists())
+
+            # 7. Mismatched preflight input fingerprint must fail
+            root43_bad_pre = _build_verified_root(
+                base / 'r43-pre',
+                label='production-r1-seed43',
+                arm='sparse-gold-sft-r1-s43',
+                run_id='sparse-gold-sft-r1-s43',
+                read_seed=43,
+                survivors=[(0, 1), (0, 3)],
+                a_vec=a_vec,
+                val_correct={0, 1, 2},
+                c150_correct={0, 1, 2, 3},
+                val_ce=0.41,
+                preflight_val_q_sha='different-val-questions-sha',
+            )
+            with self.assertRaises(ValueError) as ctx_pre:
+                rsc.compare_roots(root42, root43_bad_pre, null_draws=20, bootstrap_draws=20)
+            self.assertIn('preflight identity', str(ctx_pre.exception))
+
     def test_pod_runbook_installs_matplotlib_pins_seed43_and_notes_k2_lambda(self) -> None:
         runbook = (
             Path(__file__).resolve().parents[1] / '.scratch' / 'sparse-rewiring-gsm8k' / 'pod-runbook.md'
@@ -503,6 +617,16 @@ class TestSeedComparison(unittest.TestCase):
         self.assertIn('matplotlib', runbook)
         self.assertIn('sparse-rewiring/gold-r1-seed43', runbook)
         self.assertIn('1.543e-4', runbook)
+        sec12 = runbook.split('## 12. Rank-1 Seed-43 replication', 1)[1]
+        idx_export = sec12.index('export REPO=/root/spar-pilot')
+        idx_clone = sec12.index('git clone --branch sparse-rewiring/gold-r1-seed43')
+        idx_checkout = sec12.index('git -C $REPO checkout')
+        idx_pip = sec12.index('matplotlib')
+        idx_seal = sec12.index('pilot_eval.rewire_launch seal')
+        self.assertLess(idx_export, idx_clone)
+        self.assertLess(idx_clone, idx_checkout)
+        self.assertLess(idx_checkout, idx_pip)
+        self.assertLess(idx_pip, idx_seal)
 
 
 if __name__ == '__main__':

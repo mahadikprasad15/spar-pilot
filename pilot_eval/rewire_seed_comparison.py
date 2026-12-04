@@ -21,6 +21,7 @@ import numpy as np
 
 from pilot_eval import attribution_units as au
 from pilot_eval import neuron_audit_math as nm
+from pilot_eval import rewire_chain as rc
 from pilot_eval import rewire_rank_comparison as rrc
 from pilot_eval import rewire_standalone as rs
 
@@ -36,6 +37,26 @@ LABELS: dict[str, str] = {
         'interpret cross-study differences in survivor counts or overlap accordingly.'
     ),
 }
+_EVAL_CONFIG_KEYS: tuple[str, ...] = (
+    'schema',
+    'cohort',
+    'step',
+    'exploratory',
+    'question_ids',
+    'pad_token_id',
+    'eos_token_id',
+    'cap',
+    'batch_size',
+    'greedy_args',
+    'scorer',
+)
+_PREFLIGHT_INPUT_KEYS: tuple[str, ...] = (
+    'model_files',
+    'rows_sha256',
+    'val_items_sha256',
+    'val_questions_sha256',
+    'cohort150_sha256',
+)
 
 
 def _summary_stats(values: Sequence[float]) -> dict[str, Any]:
@@ -202,6 +223,80 @@ def _validate_replication_parity(
     return seeds_a, seeds_b, bool(c150_a and c150_b)
 
 
+def _load_verified_eval_meta(unit_dir: Path) -> dict[str, Any]:
+    """Verify a sealed greedy-eval unit directory and return its config plus SHA-256 digests."""
+    au.verify_run(unit_dir)
+    cfg = json.loads((unit_dir / 'config.json').read_text(encoding='utf-8'))
+    complete = json.loads((unit_dir / 'complete.json').read_text(encoding='utf-8'))
+    files = complete.get('files') or {}
+    return {
+        'config': cfg,
+        'config_sha256': files.get('config.json'),
+        'responses_sha256': files.get('responses.jsonl'),
+    }
+
+
+def _load_preflight_identity(root: Path) -> dict[str, Any] | None:
+    """Verify and return the sealed preflight identity block from a run root, if present."""
+    base = root / rc.PREFLIGHT_DIR
+    if not base.is_dir():
+        return None
+    attempts = sorted(p for p in base.iterdir() if p.is_dir() and (p / 'preflight.json').is_file())
+    if attempts:
+        unit = attempts[-1]
+    elif (base / 'preflight.json').is_file():
+        unit = base
+    else:
+        return None
+    au.verify_run(unit)
+    receipt = json.loads((unit / 'preflight.json').read_text(encoding='utf-8'))
+    ident = receipt.get('identity')
+    return dict(ident) if isinstance(ident, Mapping) else None
+
+
+def _validate_eval_parity(
+    cohort_name: str,
+    resp_a: Mapping[str, Mapping[str, Any]],
+    resp_b: Mapping[str, Mapping[str, Any]],
+    question_ids: Sequence[str],
+    *,
+    final_step: int,
+    meta_a: Mapping[str, Any] | None,
+    meta_b: Mapping[str, Any] | None,
+    require_gold: bool,
+) -> None:
+    """Verify both arms evaluated the same gold answers and identical greedy-eval protocol."""
+    for qid in question_ids:
+        row_a, row_b = resp_a[qid], resp_b[qid]
+        has_ga, has_gb = 'gold' in row_a, 'gold' in row_b
+        if require_gold and (not has_ga or not has_gb):
+            raise ValueError(f"{cohort_name} question {qid!r} missing required 'gold' answer")
+        if has_ga != has_gb:
+            raise ValueError(f"{cohort_name} question {qid!r} 'gold' presence differs between seed_a and seed_b")
+        if has_ga and row_a['gold'] != row_b['gold']:
+            raise ValueError(
+                f"{cohort_name} question {qid!r} gold answer mismatch: {row_a['gold']!r} vs {row_b['gold']!r}"
+            )
+    if (meta_a is None) != (meta_b is None):
+        raise ValueError(f'{cohort_name} sealed eval config present on only one arm')
+    if meta_a is None or meta_b is None:
+        return
+    cfg_a, cfg_b = meta_a.get('config') or {}, meta_b.get('config') or {}
+    if cfg_a.get('step') != final_step or cfg_b.get('step') != final_step:
+        raise ValueError(
+            f"{cohort_name} eval config step mismatch with final step {final_step}: "
+            f"{cfg_a.get('step')} vs {cfg_b.get('step')}"
+        )
+    qset = set(question_ids)
+    if set(cfg_a.get('question_ids') or ()) != qset or set(cfg_b.get('question_ids') or ()) != qset:
+        raise ValueError(f'{cohort_name} eval config question_ids do not match sealed responses')
+    for key in _EVAL_CONFIG_KEYS:
+        if (key in cfg_a or key in cfg_b) and cfg_a.get(key) != cfg_b.get(key):
+            raise ValueError(
+                f'{cohort_name} evaluation config mismatch on {key!r}: {cfg_a.get(key)!r} vs {cfg_b.get(key)!r}'
+            )
+
+
 def compare_loaded_arms(
     arm_a: Mapping[str, Any],
     arm_b: Mapping[str, Any],
@@ -215,6 +310,9 @@ def compare_loaded_arms(
     rec_a: Mapping[str, Any] | None = None,
     rec_b: Mapping[str, Any] | None = None,
     require_cohort150: bool | None = None,
+    eval_meta_a: Mapping[str, Mapping[str, Any]] | None = None,
+    eval_meta_b: Mapping[str, Mapping[str, Any]] | None = None,
+    preflight_identities: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare two loaded, hash-verified arms across seeds (survivors, null, paired accuracy, Rank-1 cosine, summary)."""
     shape_a, shape_b = tuple(arm_a['shape']), tuple(arm_b['shape'])
@@ -237,6 +335,15 @@ def compare_loaded_arms(
         rec_b=rec_b,
         require_cohort150=require_cohort150,
     )
+    if preflight_identities is not None:
+        id_a = preflight_identities.get('seed_a')
+        id_b = preflight_identities.get('seed_b')
+        if (id_a is None) != (id_b is None):
+            raise ValueError('sealed preflight identity present on only one root')
+        if id_a is not None and id_b is not None:
+            for key in _PREFLIGHT_INPUT_KEYS:
+                if (key in id_a or key in id_b) and id_a.get(key) != id_b.get(key):
+                    raise ValueError(f'seed_a and seed_b preflight identity differ on {key!r}')
 
     survivors = rrc.compare_survivors(
         arm_a['final_export'],
@@ -250,6 +357,16 @@ def compare_loaded_arms(
     val_ids = sorted(val_a)
     if sorted(val_b) != val_ids:
         raise ValueError('seed_a and seed_b validation responses cover different question IDs')
+    _validate_eval_parity(
+        'val128_final',
+        val_a,
+        val_b,
+        val_ids,
+        final_step=final_a,
+        meta_a=(eval_meta_a or {}).get('val128_final'),
+        meta_b=(eval_meta_b or {}).get('val128_final'),
+        require_gold=bool(eval_meta_a or eval_meta_b),
+    )
     paired_evals: dict[str, dict[str, Any]] = {
         'val128_final': {
             'r1': val_a,
@@ -264,6 +381,16 @@ def compare_loaded_arms(
         c_ids = sorted(c_a)
         if sorted(c_b) != c_ids:
             raise ValueError('seed_a and seed_b cohort150 responses cover different question IDs')
+        _validate_eval_parity(
+            'cohort150_final',
+            c_a,
+            c_b,
+            c_ids,
+            final_step=final_a,
+            meta_a=(eval_meta_a or {}).get('cohort150_final'),
+            meta_b=(eval_meta_b or {}).get('cohort150_final'),
+            require_gold=bool(eval_meta_a or eval_meta_b),
+        )
         paired_evals['cohort150_final'] = {'r1': c_a, 'r0': c_b, 'question_ids': c_ids}
 
     paired_accuracy = {
@@ -311,7 +438,26 @@ def compare_loaded_arms(
 
     rank1_cos = _compare_rank1_directions(arm_a, arm_b)
 
-    def _arm_meta(a: Mapping[str, Any], seed_info: Mapping[str, int], rec: Mapping[str, Any] | None) -> dict[str, Any]:
+    def _eval_prov(meta_map: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any]:
+        if not meta_map:
+            return {}
+        return {
+            cname: {
+                'config_sha256': m.get('config_sha256'),
+                'responses_sha256': m.get('responses_sha256'),
+                'scorer': (m.get('config') or {}).get('scorer'),
+                'cap': (m.get('config') or {}).get('cap'),
+                'eos_token_id': (m.get('config') or {}).get('eos_token_id'),
+            }
+            for cname, m in sorted(meta_map.items())
+        }
+
+    def _arm_meta(
+        a: Mapping[str, Any],
+        seed_info: Mapping[str, int],
+        rec: Mapping[str, Any] | None,
+        eval_meta: Mapping[str, Mapping[str, Any]] | None,
+    ) -> dict[str, Any]:
         meta: dict[str, Any] = {
             'arm': a['arm'],
             'rank': int(a['rank']),
@@ -325,6 +471,9 @@ def compare_loaded_arms(
             meta['code_commit'] = commit
         if 'export_path' in a and a['export_path'] is not None:
             meta['final_export_sha256'] = _sha(Path(a['export_path']))
+        prov = _eval_prov(eval_meta)
+        if prov:
+            meta['eval_provenance'] = prov
         return meta
 
     out: dict[str, Any] = {
@@ -332,8 +481,8 @@ def compare_loaded_arms(
         'labels': dict(LABELS),
         'alias_note': "In reused pair tables, 'r1' denotes seed_a and 'r0' denotes seed_b.",
         'inputs': {
-            'seed_a': _arm_meta(arm_a, seeds_a, rec_a),
-            'seed_b': _arm_meta(arm_b, seeds_b, rec_b),
+            'seed_a': _arm_meta(arm_a, seeds_a, rec_a, eval_meta_a),
+            'seed_b': _arm_meta(arm_b, seeds_b, rec_b, eval_meta_b),
         },
         'summary': summary,
         'survivors': survivors,
@@ -368,6 +517,18 @@ def compare_roots(
     loaded_a = ran.load_arm(pa, rec_a, arm_a)
     loaded_b = ran.load_arm(pb, rec_b, arm_b)
     refs_a = ran.load_references(pa)
+
+    def _load_arm_eval_meta(root: Path, loaded: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        arm_dir = rr.paths(root)['runs'] / loaded['run_id']
+        fstep = int(loaded['final'])
+        meta: dict[str, dict[str, Any]] = {
+            'val128_final': _load_verified_eval_meta(arm_dir / 'eval' / str(fstep) / 'greedy-val'),
+        }
+        c150_dir = arm_dir / 'eval' / str(fstep) / 'greedy-cohort150'
+        if loaded.get('cohort150') and fstep in loaded['cohort150'] and c150_dir.is_dir():
+            meta['cohort150_final'] = _load_verified_eval_meta(c150_dir)
+        return meta
+
     return compare_loaded_arms(
         loaded_a,
         loaded_b,
@@ -380,6 +541,12 @@ def compare_roots(
         rec_a=rec_a,
         rec_b=rec_b,
         require_cohort150=require_cohort150,
+        eval_meta_a=_load_arm_eval_meta(pa, loaded_a),
+        eval_meta_b=_load_arm_eval_meta(pb, loaded_b),
+        preflight_identities={
+            'seed_a': _load_preflight_identity(pa),
+            'seed_b': _load_preflight_identity(pb),
+        },
     )
 
 

@@ -47,6 +47,7 @@ git commit -m "Sparse rewiring: rehearsal input bundle receipt" && git push
 ```bash
 export REPO=/root/spar-pilot WORK=/root/sparse VOL=/workspace/neuron-audit PY=/root/venv/bin/python
 tmux new -s sparse
+# For the Seed-43 replication (Section 12), use the Section 12 clone/checkout commands instead of this Seed-42 branch:
 git clone --branch claude/project-thread-7tozx7 https://github.com/mahadikprasad15/spar-pilot.git $REPO
 python3 -m venv /root/venv
 $PY -m pip install -q torch==2.9.0 --index-url https://download.pytorch.org/whl/cu128
@@ -221,15 +222,28 @@ Replicates production Rank 1 (`3e-3`) with `data_order_base: 42`, `read_init_bas
 
 > Note for cross-study comparison: Gold SR uses `l0_lambda = 6.0e-4`, whereas Sampling SFT K2's two-seed Run B uses scaled `l0_lambda ~= 1.543e-4`. Both share the `42` / `43` (`mask_noise = 1042` / `1043`) seed convention, but differ in sparsity penalty.
 
-On the fresh A100 Pod, check out the seed-43 branch and pin the exact reviewed commit before running section 2/3 (`export HF_HUB_ENABLE_HF_TRANSFER=0` if downloading online in section 3):
+On a fresh A100 Pod, define `$REPO`/`$WORK`/`$VOL`/`$PY`, clone the seed-43 branch, and check out `<reviewed-seed43-commit-sha>` **before** installing dependencies, restoring inputs, or sealing the launch record (replacing the clone line in Section 2; set `HF_HUB_ENABLE_HF_TRANSFER=0` if downloading online in Section 3):
 
 ```bash
-git -C $REPO fetch origin sparse-rewiring/gold-r1-seed43
-git -C $REPO checkout sparse-rewiring/gold-r1-seed43
+# 1. Define paths, clone seed-43 branch, and pin the reviewed commit
+export REPO=/root/spar-pilot WORK=/root/sparse VOL=/workspace/neuron-audit PY=/root/venv/bin/python
+tmux new -s sparse
+git clone --branch sparse-rewiring/gold-r1-seed43 https://github.com/mahadikprasad15/spar-pilot.git $REPO
 git -C $REPO checkout <reviewed-seed43-commit-sha>
+
+# 2. Install Python dependencies (including matplotlib) and verify Pod facts
+python3 -m venv /root/venv
+$PY -m pip install -q torch==2.9.0 --index-url https://download.pytorch.org/whl/cu128
+$PY -m pip install -q transformers==4.57.6 peft==0.18.0 accelerate==1.12.0 huggingface-hub==0.36.0 \
+    tokenizers==0.22.1 safetensors pyyaml pyarrow jinja2 nvidia-ml-py numpy matplotlib
+export HF_HOME=/root/hf-home PYTHONUNBUFFERED=1 PYTHONPATH=$REPO CUBLAS_WORKSPACE_CONFIG=:4096:8
+source /root/venv/bin/activate && cd $REPO && mkdir -p $WORK
+$PY -m pilot_eval.neuron_audit_pod facts --volume_dir $VOL --work $WORK
+
+# 3. Restore inputs on the Pod (Section 3 commands), e.g. with HF_HUB_ENABLE_HF_TRANSFER=0 if downloading online
 ```
 
-Then seal and launch:
+Then seal and launch (after Section 3 inputs are in `$WORK/inputs` and `$WORK/model`):
 
 ```bash
 set -o pipefail
