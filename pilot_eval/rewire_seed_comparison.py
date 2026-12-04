@@ -31,6 +31,10 @@ LABELS: dict[str, str] = {
         '(K2 seed convention: data_order_base=42, read_init_base=seed, mask_noise=1000+seed).'
     ),
     'cohort150-exploratory': 'Cohort150 is evaluation only and has prior uses; accuracy comparisons are exploratory (D12).',
+    'k2-lambda-caveat': (
+        'Gold SR uses l0_lambda=6e-4, whereas Sampling SFT K2 two-seed Run B uses scaled l0_lambda~=1.543e-4; '
+        'interpret cross-study differences in survivor counts or overlap accordingly.'
+    ),
 }
 
 
@@ -88,6 +92,116 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _resolve_seeds(
+    seed_override: Any,
+    record: Mapping[str, Any] | None,
+    plan: Mapping[str, Any],
+) -> dict[str, int] | None:
+    raw = seed_override or (record.get('seeds') if record else None) or (plan.get('settings') or {}).get('seeds')
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+    return {str(k): int(v) for k, v in raw.items()}
+
+
+def _validate_replication_parity(
+    arm_a: Mapping[str, Any],
+    arm_b: Mapping[str, Any],
+    *,
+    final_a: int,
+    final_b: int,
+    seeds_meta: Mapping[str, Any] | None = None,
+    roots_meta: Mapping[str, str] | None = None,
+    rec_a: Mapping[str, Any] | None = None,
+    rec_b: Mapping[str, Any] | None = None,
+    require_cohort150: bool | None = None,
+) -> tuple[dict[str, int], dict[str, int], bool]:
+    """Verify two arms form a valid same-protocol cross-seed replication with required evaluations."""
+    if roots_meta and roots_meta.get('seed_a') and roots_meta.get('seed_b'):
+        if Path(roots_meta['seed_a']).resolve() == Path(roots_meta['seed_b']).resolve() and (
+            arm_a['arm'] == arm_b['arm'] or arm_a['run_id'] == arm_b['run_id']
+        ):
+            raise ValueError('refusing self-comparison: seed_a and seed_b point to the same run arm')
+    if arm_a['plan']['plan_sha256'] == arm_b['plan']['plan_sha256']:
+        raise ValueError('refusing comparison: seed_a and seed_b share identical plan_sha256')
+
+    sm = dict(seeds_meta or {})
+    seeds_a = _resolve_seeds(sm.get('seed_a'), rec_a, arm_a['plan'])
+    seeds_b = _resolve_seeds(sm.get('seed_b'), rec_b, arm_b['plan'])
+    if not seeds_a or not seeds_b:
+        raise ValueError('both arms must declare seeds metadata for cross-seed comparison')
+    if seeds_a == seeds_b:
+        raise ValueError(f'refusing comparison with identical seeds: {seeds_a}')
+    if seeds_a.get('read_init_base') == seeds_b.get('read_init_base') or seeds_a.get('mask_noise') == seeds_b.get('mask_noise'):
+        raise ValueError(
+            f'seed replication requires distinct read_init_base and mask_noise, got {seeds_a} vs {seeds_b}'
+        )
+    if seeds_a.get('data_order_base') != seeds_b.get('data_order_base'):
+        raise ValueError(
+            f'seed replication requires matching data_order_base (K2 seed convention), got {seeds_a} vs {seeds_b}'
+        )
+
+    if rec_a is not None and rec_b is not None:
+        if rec_a.get('mode') != rec_b.get('mode'):
+            raise ValueError(f"seed_a and seed_b differ in launch record mode: {rec_a.get('mode')!r} vs {rec_b.get('mode')!r}")
+        for key in ('model', 'data', 'training', 'objective', 'optimizer', 'hard_concrete', 'runtime', 'evaluation', 'checkpoints'):
+            if rec_a.get(key) != rec_b.get(key):
+                raise ValueError(f'seed_a and seed_b differ in launch record {key!r}')
+        spec_a = rec_a['arms'][arm_a['arm']]
+        spec_b = rec_b['arms'][arm_b['arm']]
+        if int(spec_a['rank']) != int(spec_b['rank']) or float(spec_a['read_lr']) != float(spec_b['read_lr']):
+            raise ValueError(f'seed_a and seed_b differ in arm rank/read_lr: {spec_a} vs {spec_b}')
+        if 'inputs' in rec_a or 'inputs' in rec_b:
+            in_rec_a, in_rec_b = rec_a.get('inputs') or {}, rec_b.get('inputs') or {}
+            for field in ('gold_plan', 'gold_order', 'sources'):
+                if in_rec_a.get(field) != in_rec_b.get(field):
+                    raise ValueError(f'seed_a and seed_b differ in launch record inputs.{field}')
+
+    set_a = arm_a['plan'].get('settings') or {}
+    set_b = arm_b['plan'].get('settings') or {}
+    for key in ('model', 'data', 'training', 'objective', 'hard_concrete', 'runtime', 'evaluation'):
+        if key in set_a or key in set_b:
+            if set_a.get(key) != set_b.get(key):
+                raise ValueError(f'seed_a and seed_b differ in plan settings.{key!r}')
+    if 'optimizer' in arm_a['plan'] or 'optimizer' in arm_b['plan']:
+        if arm_a['plan'].get('optimizer') != arm_b['plan'].get('optimizer'):
+            raise ValueError('seed_a and seed_b differ in plan optimizer')
+    if 'inputs' in arm_a['plan'] or 'inputs' in arm_b['plan']:
+        in_a = arm_a['plan'].get('inputs') or {}
+        in_b = arm_b['plan'].get('inputs') or {}
+        for field in ('training_items_sha256', 'gold_order_sha256'):
+            if (field in in_a or field in in_b) and in_a.get(field) != in_b.get(field):
+                raise ValueError(f'seed_a and seed_b differ in plan inputs.{field}')
+    if list(arm_a['plan'].get('checkpoints', ())) != list(arm_b['plan'].get('checkpoints', ())):
+        raise ValueError('seed_a and seed_b differ in planned checkpoints')
+    if list(arm_a['plan'].get('cohort150_steps', ())) != list(arm_b['plan'].get('cohort150_steps', ())):
+        raise ValueError('seed_a and seed_b differ in planned cohort150_steps')
+
+    if require_cohort150 is not None:
+        must_have_c150 = bool(require_cohort150)
+    else:
+        c150_steps_a = [int(s) for s in arm_a['plan'].get('cohort150_steps', ())]
+        c150_steps_b = [int(s) for s in arm_b['plan'].get('cohort150_steps', ())]
+        must_have_c150 = bool(
+            (rec_a and rec_a.get('mode') == 'production')
+            or (rec_b and rec_b.get('mode') == 'production')
+            or final_a in c150_steps_a
+            or final_b in c150_steps_b
+            or c150_steps_a
+            or c150_steps_b
+        )
+
+    c150_a = (arm_a.get('cohort150') or {}).get(final_a)
+    c150_b = (arm_b.get('cohort150') or {}).get(final_b)
+    if must_have_c150:
+        if not c150_a or not c150_b:
+            missing = [name for name, val in (('seed_a', c150_a), ('seed_b', c150_b)) if not val]
+            raise ValueError(f'missing required sealed final cohort150 evaluation at step {final_a} for {missing}')
+    elif bool(arm_a.get('cohort150')) != bool(arm_b.get('cohort150')):
+        raise ValueError('cohort150 evaluation present on only one arm')
+
+    return seeds_a, seeds_b, bool(c150_a and c150_b)
+
+
 def compare_loaded_arms(
     arm_a: Mapping[str, Any],
     arm_b: Mapping[str, Any],
@@ -98,6 +212,9 @@ def compare_loaded_arms(
     seed: int = rrc.NULL_SEED,
     seeds_meta: Mapping[str, Any] | None = None,
     roots_meta: Mapping[str, str] | None = None,
+    rec_a: Mapping[str, Any] | None = None,
+    rec_b: Mapping[str, Any] | None = None,
+    require_cohort150: bool | None = None,
 ) -> dict[str, Any]:
     """Compare two loaded, hash-verified arms across seeds (survivors, null, paired accuracy, Rank-1 cosine, summary)."""
     shape_a, shape_b = tuple(arm_a['shape']), tuple(arm_b['shape'])
@@ -108,6 +225,18 @@ def compare_loaded_arms(
     final_a, final_b = int(arm_a['final']), int(arm_b['final'])
     if final_a != final_b:
         raise ValueError(f'arms differ in final step: {final_a} vs {final_b}')
+
+    seeds_a, seeds_b, has_c150 = _validate_replication_parity(
+        arm_a,
+        arm_b,
+        final_a=final_a,
+        final_b=final_b,
+        seeds_meta=seeds_meta,
+        roots_meta=roots_meta,
+        rec_a=rec_a,
+        rec_b=rec_b,
+        require_cohort150=require_cohort150,
+    )
 
     survivors = rrc.compare_survivors(
         arm_a['final_export'],
@@ -129,9 +258,9 @@ def compare_loaded_arms(
             'references': {n: ref['val'] for n, ref in (refs_a or {}).items()},
         }
     }
-    if arm_a.get('cohort150') and arm_b.get('cohort150'):
-        c_a = arm_a['cohort150'][max(arm_a['cohort150'])]
-        c_b = arm_b['cohort150'][max(arm_b['cohort150'])]
+    if has_c150:
+        c_a = arm_a['cohort150'][final_a]
+        c_b = arm_b['cohort150'][final_b]
         c_ids = sorted(c_a)
         if sorted(c_b) != c_ids:
             raise ValueError('seed_a and seed_b cohort150 responses cover different question IDs')
@@ -182,28 +311,29 @@ def compare_loaded_arms(
 
     rank1_cos = _compare_rank1_directions(arm_a, arm_b)
 
-    def _arm_meta(a: Mapping[str, Any], seed_info: Any) -> dict[str, Any]:
-        meta = {
+    def _arm_meta(a: Mapping[str, Any], seed_info: Mapping[str, int], rec: Mapping[str, Any] | None) -> dict[str, Any]:
+        meta: dict[str, Any] = {
             'arm': a['arm'],
             'rank': int(a['rank']),
             'run_id': a['run_id'],
             'plan_sha256': a['plan']['plan_sha256'],
             'final_step': int(a['final']),
+            'seeds': dict(seed_info),
         }
+        commit = (a.get('arm_seal') or {}).get('code_commit') or (rec or {}).get('code_commit')
+        if commit:
+            meta['code_commit'] = commit
         if 'export_path' in a and a['export_path'] is not None:
             meta['final_export_sha256'] = _sha(Path(a['export_path']))
-        if seed_info is not None:
-            meta['seeds'] = dict(seed_info)
         return meta
 
-    sm = dict(seeds_meta or {})
     out: dict[str, Any] = {
         'schema': SCHEMA,
         'labels': dict(LABELS),
         'alias_note': "In reused pair tables, 'r1' denotes seed_a and 'r0' denotes seed_b.",
         'inputs': {
-            'seed_a': _arm_meta(arm_a, sm.get('seed_a')),
-            'seed_b': _arm_meta(arm_b, sm.get('seed_b')),
+            'seed_a': _arm_meta(arm_a, seeds_a, rec_a),
+            'seed_b': _arm_meta(arm_b, seeds_b, rec_b),
         },
         'summary': summary,
         'survivors': survivors,
@@ -225,12 +355,15 @@ def compare_roots(
     null_draws: int = rrc.NULL_DRAWS,
     bootstrap_draws: int = rrc.BOOTSTRAP_DRAWS,
     seed: int = rrc.NULL_SEED,
+    require_cohort150: bool | None = None,
 ) -> dict[str, Any]:
     """Load and hash-verify both finished run roots, then compute the cross-seed comparison."""
     from pilot_eval import rewire_analysis as ran
     from pilot_eval import rewire_report as rr
 
     pa, pb = Path(root_a), Path(root_b)
+    if pa.resolve() == pb.resolve() and arm_a == arm_b:
+        raise ValueError(f'refusing self-comparison: root_a and root_b resolve to {pa.resolve()} with the same arm {arm_a!r}')
     rec_a, rec_b = rr.launch_record(pa), rr.launch_record(pb)
     loaded_a = ran.load_arm(pa, rec_a, arm_a)
     loaded_b = ran.load_arm(pb, rec_b, arm_b)
@@ -244,6 +377,9 @@ def compare_roots(
         seed=seed,
         seeds_meta={'seed_a': rec_a['seeds'], 'seed_b': rec_b['seeds']},
         roots_meta={'seed_a': str(pa), 'seed_b': str(pb)},
+        rec_a=rec_a,
+        rec_b=rec_b,
+        require_cohort150=require_cohort150,
     )
 
 
@@ -262,6 +398,7 @@ def markdown(comp: Mapping[str, Any]) -> str:
         '',
         f"- **seed_a:** `{ia['arm']}` (`{ia['run_id']}`, plan `{ia['plan_sha256'][:12]}`)",
         f"- **seed_b:** `{ib['arm']}` (`{ib['run_id']}`, plan `{ib['plan_sha256'][:12]}`)",
+        f"- **Note:** {(comp.get('labels') or {}).get('k2-lambda-caveat', LABELS['k2-lambda-caveat'])}",
         '',
         '## Two-seed summary (mean ± half-range)',
         '',
@@ -339,6 +476,7 @@ def compare_and_seal(
     null_draws: int = rrc.NULL_DRAWS,
     bootstrap_draws: int = rrc.BOOTSTRAP_DRAWS,
     seed: int = rrc.NULL_SEED,
+    require_cohort150: bool | None = None,
 ) -> dict[str, Any]:
     """Verify both runs, compute cross-seed comparison, seal JSON, and write Markdown summary."""
     comp = compare_roots(
@@ -349,6 +487,7 @@ def compare_and_seal(
         null_draws=null_draws,
         bootstrap_draws=bootstrap_draws,
         seed=seed,
+        require_cohort150=require_cohort150,
     )
     return seal_comparison(comp, out_dir)
 

@@ -59,6 +59,7 @@ def _loaded_arm_fixture(
     arm: str,
     rank: int,
     run_id: str,
+    read_seed: int,
     survivors: list[tuple[int, int]],
     a_gate: np.ndarray,
     a_up: np.ndarray,
@@ -74,8 +75,23 @@ def _loaded_arm_fixture(
         'run_id': run_id,
         'shape': shape,
         'final': final_step,
-        'plan': {'plan_sha256': f'plan-{arm}', 'checkpoints': [0, 2, final_step],
-                 'settings': {'training': {'freeze_after_step': 2}}},
+        'plan': {
+            'plan_sha256': f'plan-{arm}-s{read_seed}',
+            'checkpoints': [0, 2, final_step],
+            'cohort150_steps': [final_step],
+            'optimizer': {'reads': {'lr': 3e-3}},
+            'inputs': {'training_items_sha256': 'items-sha', 'gold_order_sha256': 'order-sha'},
+            'settings': {
+                'model': {'layers': shape[0], 'hidden': 16, 'intermediate': shape[1]},
+                'data': {'training_examples': 512, 'examples_per_step': 8},
+                'training': {'steps': final_step, 'freeze_after_step': 2},
+                'objective': {'l0_lambda': 6e-4},
+                'hard_concrete': {'beta': 2.0 / 3.0, 'gamma': -0.1, 'zeta': 1.1, 'log_alpha_init': 1.0},
+                'runtime': {'dtype': 'float32', 'precision': 'ieee'},
+                'evaluation': {'cap': 1024, 'eos_token_id': 2, 'cohort150': {'steps': [final_step], 'role': 'evaluation-only'}},
+                'seeds': {'data_order_base': 42, 'read_init_base': read_seed, 'mask_noise': 1000 + read_seed},
+            },
+        },
         'final_export': _export(survivors),
         'val': {final_step: _responses(val_correct, n=10, prefix='v')},
         'cohort150': {final_step: _responses(c150_correct, n=10, prefix='c')},
@@ -127,24 +143,35 @@ def _build_verified_root(
     val_correct: set[int],
     c150_correct: set[int],
     val_ce: float,
+    code_commit: str = 'deadbeef',
+    l0_lambda: float = 6e-4,
+    read_lr: float = 3e-3,
+    include_cohort150: bool = True,
 ) -> Path:
     """Create a minimal, hash-verified run root compatible with rewire_report, rewire_analysis, & seed comparison."""
     record = {
         'schema': sp.LAUNCH_SCHEMA,
         'mode': 'production',
         'label': label,
-        'code_commit': 'deadbeef',
+        'code_commit': code_commit,
         'pod_id': 'pod-cpu-1',
         'volume_identity': 'vol-01',
         'hardware': {'gpu': 'A100-80GB', 'count': 1},
-        'arms': {arm: {'run_id': run_id, 'rank': 1, 'read_lr': 3e-3}},
+        'arms': {arm: {'run_id': run_id, 'rank': 1, 'read_lr': read_lr}},
         'model': {'layers': 2, 'hidden': 16, 'intermediate': 32, 'parts': ['gate', 'up'], 'positions': 'all-unpadded'},
+        'data': {'training_examples': 512, 'examples_per_step': 8},
         'training': {'steps': 3, 'warmup_steps': 1, 'freeze_after_step': 2},
-        'objective': {'l0_lambda': 6e-4},
+        'objective': {'l0_lambda': l0_lambda, 'l0_term': 'once-per-step-expected-active'},
+        'optimizer': {'reads': {'betas': [0.9, 0.99], 'eps': 1e-8, 'weight_decay': 0.0, 'clip_norm': 1.0},
+                      'masks': {'lr': 0.1, 'betas': [0.9, 0.99], 'eps': 1e-8, 'weight_decay': 0.0, 'clip': 'none'}},
+        'hard_concrete': {'beta': 2.0 / 3.0, 'gamma': -0.1, 'zeta': 1.1, 'log_alpha_init': 1.0},
+        'runtime': {'dtype': 'float32', 'precision': 'ieee'},
         'seeds': {'data_order_base': 42, 'read_init_base': read_seed, 'mask_noise': 1000 + read_seed},
         'checkpoints': [0, 2, 3],
         'cadences': {'step_metrics_every': 1, 'validation_ce_every': 2, 'gate_snapshot_every': 2},
         'evaluation': {'cap': 4, 'eos_token_id': 2, 'cohort150': {'steps': [3], 'role': 'evaluation-only'}},
+        'inputs': {'gold_plan': 'gold/sft.config.json', 'gold_order': 'gold/order.json',
+                   'sources': {'gold-sft': {'adapter_role': 'adapter:gold-sft:64'}}},
     }
     au.seal_run(root / cc.LAUNCH_DIR / 'attempt-001', {'launch_record.json': record})
     au.seal_run(root / cc.SIGNOFF_DIR, {'signoff.json': {'decision': 'accept', 'by': 'auto'}})
@@ -171,9 +198,18 @@ def _build_verified_root(
         'gate_snapshot_steps': [0, 2],
         'settle_steps': [2],
         'cohort150_steps': [3],
+        'optimizer': {'reads': dict(record['optimizer']['reads'], lr=read_lr),
+                      'masks': dict(record['optimizer']['masks'])},
+        'inputs': {'training_items_sha256': 'gold-items-sha', 'gold_order_sha256': 'gold-order-sha'},
         'settings': {
             'model': {'layers': 2, 'hidden': 16, 'intermediate': 32},
+            'data': dict(record['data']),
             'training': {'steps': 3, 'freeze_after_step': 2},
+            'objective': dict(record['objective']),
+            'hard_concrete': dict(record['hard_concrete']),
+            'runtime': dict(record['runtime']),
+            'evaluation': dict(record['evaluation']),
+            'seeds': dict(record['seeds']),
             'storage': {
                 'checkpoint_contents': ['read_factors', 'log_alpha', 'seal'],
                 'optimizer_state': 'none',
@@ -196,7 +232,7 @@ def _build_verified_root(
             rm.modules(model)[l].rewire_log_alpha[n] = 20.0
 
     rt_sha = _hash({'device': 'cpu'})
-    sink = rckpt.CheckpointSink(arm_dir, plan, runtime_sha256=rt_sha, code_commit='deadbeef')
+    sink = rckpt.CheckpointSink(arm_dir, plan, runtime_sha256=rt_sha, code_commit=code_commit)
     for step in range(4):
         sink(step, model)
 
@@ -226,15 +262,16 @@ def _build_verified_root(
         'freeze_step': 2, 'pre_nonzero': len(survivors), 'post_binary': len(survivors),
         'val_ce_before': val_ce + 0.02, 'val_ce_after': val_ce,
     }))
-    rckpt.seal_arm(arm_dir, plan, runtime_sha256=rt_sha, code_commit='deadbeef', files=['logs/steps.jsonl'])
+    rckpt.seal_arm(arm_dir, plan, runtime_sha256=rt_sha, code_commit=code_commit, files=['logs/steps.jsonl'])
     rc.seal_arm_evidence(arm_dir, plan)
 
     for ckpt in (0, 2, 3):
         c_set = val_correct if ckpt == 3 else {0, 1, 2}
         au.seal_run(arm_dir / 'eval' / str(ckpt) / 'greedy-val',
                     _eval_unit_files(val_qids, c_set, cohort=rr.VAL_COHORT, step=ckpt))
-    au.seal_run(arm_dir / 'eval' / '3' / 'greedy-cohort150',
-                _eval_unit_files(c150_qids, c150_correct, cohort=rr.TEST_COHORT, step=3))
+    if include_cohort150:
+        au.seal_run(arm_dir / 'eval' / '3' / 'greedy-cohort150',
+                    _eval_unit_files(c150_qids, c150_correct, cohort=rr.TEST_COHORT, step=3))
     return root
 
 
@@ -247,14 +284,14 @@ class TestSeedComparison(unittest.TestCase):
         a_up43 = np.array([1.0, 0.0] + [0.0] * 14, dtype=np.float64)  # 45 deg -> |cos| = 1/sqrt(2)
 
         arm42 = _loaded_arm_fixture(
-            arm='sparse-gold-sft-r1', rank=1, run_id='sparse-gold-sft-r1-1',
+            arm='sparse-gold-sft-r1', rank=1, run_id='sparse-gold-sft-r1-1', read_seed=42,
             survivors=[(0, 1), (0, 2), (0, 3), (1, 5)],
             a_gate=a_s42, a_up=a_up42,
             val_correct={0, 1, 2, 3, 4, 5}, c150_correct={0, 1, 2, 3, 4},
             val_ce=0.40,
         )
         arm43 = _loaded_arm_fixture(
-            arm='sparse-gold-sft-r1-s43', rank=1, run_id='sparse-gold-sft-r1-s43',
+            arm='sparse-gold-sft-r1-s43', rank=1, run_id='sparse-gold-sft-r1-s43', read_seed=43,
             survivors=[(0, 1), (0, 2), (1, 5), (1, 6), (1, 7), (1, 8)],
             a_gate=a_s43, a_up=a_up43,
             val_correct={0, 1, 2, 3, 6, 7, 8, 9}, c150_correct={0, 1, 2, 3, 5, 6},
@@ -313,6 +350,7 @@ class TestSeedComparison(unittest.TestCase):
                 c150_correct={0, 1, 2, 3, 4},
                 val_ce=0.41,
             )
+            # Different code commits are explicitly permitted across seed 42 vs seed 43
             root43 = _build_verified_root(
                 base / 'sparse-rewiring-production-r1-seed43',
                 label='production-r1-seed43',
@@ -324,6 +362,7 @@ class TestSeedComparison(unittest.TestCase):
                 val_correct={0, 1, 2, 4},
                 c150_correct={0, 1, 2, 3, 5},
                 val_ce=0.43,
+                code_commit='168d5aa0',
             )
 
             # Single-arm seed-43 run works cleanly through rewire_analysis & rewire_report
@@ -348,10 +387,122 @@ class TestSeedComparison(unittest.TestCase):
             saved = json.loads((out_dir / 'seed_comparison.json').read_text(encoding='utf-8'))
             self.assertEqual(saved['inputs']['seed_a']['seeds'], {'data_order_base': 42, 'read_init_base': 42, 'mask_noise': 1042})
             self.assertEqual(saved['inputs']['seed_b']['seeds'], {'data_order_base': 42, 'read_init_base': 43, 'mask_noise': 1043})
+            self.assertEqual(saved['inputs']['seed_a']['code_commit'], 'deadbeef')
+            self.assertEqual(saved['inputs']['seed_b']['code_commit'], '168d5aa0')
             self.assertEqual(saved['survivors']['intersection_count'], 2)
             self.assertAlmostEqual(saved['survivors']['jaccard'], 0.5, places=10)
             self.assertAlmostEqual(saved['rank1_shared_direction']['summary']['mean_abs_cosine'], 1.0, places=6)
             self.assertTrue((out_dir / 'seed_comparison.md').is_file())
+
+    def test_refuses_self_comparison_identical_seeds_protocol_mismatch_and_missing_cohort150(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            a_vec = np.random.default_rng(11).normal(size=16)
+            root42 = _build_verified_root(
+                base / 'r42',
+                label='production',
+                arm='sparse-gold-sft-r1',
+                run_id='sparse-gold-sft-r1-1',
+                read_seed=42,
+                survivors=[(0, 1), (0, 3)],
+                a_vec=a_vec,
+                val_correct={0, 1, 2},
+                c150_correct={0, 1, 2, 3},
+                val_ce=0.41,
+            )
+
+            # 1. Self-comparison (same root & arm on both sides) must raise ValueError and never seal
+            with self.assertRaises(ValueError) as ctx:
+                rsc.compare_and_seal(
+                    root42, root42, base / 'bad-self',
+                    arm_a='sparse-gold-sft-r1', arm_b='sparse-gold-sft-r1',
+                    null_draws=20, bootstrap_draws=20,
+                )
+            self.assertIn('self-comparison', str(ctx.exception))
+            self.assertFalse((base / 'bad-self').exists())
+
+            # 2. Distinct root directories with identical seed (42 vs 42) must be refused
+            root42_copy = _build_verified_root(
+                base / 'r42-dup',
+                label='production-copy',
+                arm='sparse-gold-sft-r1-copy',
+                run_id='sparse-gold-sft-r1-copy',
+                read_seed=42,
+                survivors=[(0, 1), (0, 3)],
+                a_vec=a_vec,
+                val_correct={0, 1, 2},
+                c150_correct={0, 1, 2, 3},
+                val_ce=0.41,
+            )
+            with self.assertRaises(ValueError) as ctx_dup:
+                rsc.compare_roots(
+                    root42, root42_copy,
+                    arm_a='sparse-gold-sft-r1', arm_b='sparse-gold-sft-r1-copy',
+                    null_draws=20, bootstrap_draws=20,
+                )
+            self.assertIn('identical seeds', str(ctx_dup.exception))
+
+            # 3. Protocol mismatch (e.g. different l0_lambda or read_lr) must be refused
+            root43_bad_lam = _build_verified_root(
+                base / 'r43-lam',
+                label='production-r1-seed43',
+                arm='sparse-gold-sft-r1-s43',
+                run_id='sparse-gold-sft-r1-s43',
+                read_seed=43,
+                survivors=[(0, 1), (0, 3)],
+                a_vec=a_vec,
+                val_correct={0, 1, 2},
+                c150_correct={0, 1, 2, 3},
+                val_ce=0.41,
+                l0_lambda=1.5e-4,
+            )
+            with self.assertRaises(ValueError) as ctx_lam:
+                rsc.compare_roots(root42, root43_bad_lam, null_draws=20, bootstrap_draws=20)
+            self.assertIn('objective', str(ctx_lam.exception))
+
+            root43_bad_lr = _build_verified_root(
+                base / 'r43-lr',
+                label='production-r1-seed43',
+                arm='sparse-gold-sft-r1-s43',
+                run_id='sparse-gold-sft-r1-s43',
+                read_seed=43,
+                survivors=[(0, 1), (0, 3)],
+                a_vec=a_vec,
+                val_correct={0, 1, 2},
+                c150_correct={0, 1, 2, 3},
+                val_ce=0.41,
+                read_lr=1e-3,
+            )
+            with self.assertRaises(ValueError) as ctx_lr:
+                rsc.compare_roots(root42, root43_bad_lr, null_draws=20, bootstrap_draws=20)
+            self.assertIn('read_lr', str(ctx_lr.exception))
+
+            # 4. Missing final cohort150 unit must raise ValueError (never write cohort150 n=0)
+            root43_no_c150 = _build_verified_root(
+                base / 'r43-noc150',
+                label='production-r1-seed43',
+                arm='sparse-gold-sft-r1-s43',
+                run_id='sparse-gold-sft-r1-s43',
+                read_seed=43,
+                survivors=[(0, 1), (0, 3)],
+                a_vec=a_vec,
+                val_correct={0, 1, 2},
+                c150_correct={0, 1, 2, 3},
+                val_ce=0.41,
+                include_cohort150=False,
+            )
+            with self.assertRaises(ValueError) as ctx_c150:
+                rsc.compare_and_seal(root42, root43_no_c150, base / 'bad-c150', null_draws=20, bootstrap_draws=20)
+            self.assertIn('cohort150', str(ctx_c150.exception))
+            self.assertFalse((base / 'bad-c150').exists())
+
+    def test_pod_runbook_installs_matplotlib_pins_seed43_and_notes_k2_lambda(self) -> None:
+        runbook = (
+            Path(__file__).resolve().parents[1] / '.scratch' / 'sparse-rewiring-gsm8k' / 'pod-runbook.md'
+        ).read_text(encoding='utf-8')
+        self.assertIn('matplotlib', runbook)
+        self.assertIn('sparse-rewiring/gold-r1-seed43', runbook)
+        self.assertIn('1.543e-4', runbook)
 
 
 if __name__ == '__main__':

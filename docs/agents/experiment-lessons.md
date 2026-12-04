@@ -152,3 +152,7 @@ Rehearsal `rehearsal-pod-1` on a Runpod A100-SXM4-80GB with sl-0 (code `25db8a2`
 ## Sparse rewiring interpretation review, 2026-11-26
 
 - **Label decoded-vector associations as hypotheses when causal effects have not been measured.** At `9258e2c`, the Gold report attributed the CE and accuracy tradeoff to formatting and stopping neurons using decoded frozen output directions, while D23's causal checks were deferred. The report text and decision record establish the gap. [Review](../../.scratch/sparse-rewiring-sampling-k2/review-9258e2c.md)
+
+## Gold sparse rewiring seed-comparison review, 2026-12-04
+
+- **Verify the controlled difference and required evaluation coverage across both sealed runs.** At `168d5aa`, two CPU probes using the verified-root fixture sealed a seed-42 arm compared with itself (Jaccard 1.0) and a purported complete comparison with the required seed-43 final cohort150 unit removed (cohort summary `n=0`). Before sealing a replication comparison, check that the intended seeds differ, the fixed training and evaluation identities match, and both arms supply each required final evaluation. [Comparison driver](../../pilot_eval/rewire_seed_comparison.py#L219) · [Verified-root fixture](../../tests/test_rewire_seed_comparison.py#L118) — Fixed with strict parity/self-comparison/cohort150 guards and red/green regression tests in `tests/test_rewire_seed_comparison.py`.

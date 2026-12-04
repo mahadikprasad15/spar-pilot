@@ -51,7 +51,7 @@ git clone --branch claude/project-thread-7tozx7 https://github.com/mahadikprasad
 python3 -m venv /root/venv
 $PY -m pip install -q torch==2.9.0 --index-url https://download.pytorch.org/whl/cu128
 $PY -m pip install -q transformers==4.57.6 peft==0.18.0 accelerate==1.12.0 huggingface-hub==0.36.0 \
-    tokenizers==0.22.1 safetensors pyyaml pyarrow jinja2 nvidia-ml-py numpy
+    tokenizers==0.22.1 safetensors pyyaml pyarrow jinja2 nvidia-ml-py numpy matplotlib
 export HF_HOME=/root/hf-home PYTHONUNBUFFERED=1 PYTHONPATH=$REPO CUBLAS_WORKSPACE_CONFIG=:4096:8
 source /root/venv/bin/activate && cd $REPO && mkdir -p $WORK
 $PY -m pilot_eval.neuron_audit_pod facts --volume_dir $VOL --work $WORK
@@ -218,6 +218,18 @@ Checkpoint stability uses the 16-step gate snapshots at checkpoint steps; step 8
 ## 12. Rank-1 Seed-43 replication (K2 seed convention)
 
 Replicates production Rank 1 (`3e-3`) with `data_order_base: 42`, `read_init_base: 43`, `mask_noise: 1043` (~1.5–2 A100 hours, ~38 MB checkpoints) so Gold SR has 2-seed error bars (`42` vs `43`) matching Sampling SFT K2.
+
+> Note for cross-study comparison: Gold SR uses `l0_lambda = 6.0e-4`, whereas Sampling SFT K2's two-seed Run B uses scaled `l0_lambda ~= 1.543e-4`. Both share the `42` / `43` (`mask_noise = 1042` / `1043`) seed convention, but differ in sparsity penalty.
+
+On the fresh A100 Pod, check out the seed-43 branch and pin the exact reviewed commit before running section 2/3 (`export HF_HUB_ENABLE_HF_TRANSFER=0` if downloading online in section 3):
+
+```bash
+git -C $REPO fetch origin sparse-rewiring/gold-r1-seed43
+git -C $REPO checkout sparse-rewiring/gold-r1-seed43
+git -C $REPO checkout <reviewed-seed43-commit-sha>
+```
+
+Then seal and launch:
 
 ```bash
 set -o pipefail
