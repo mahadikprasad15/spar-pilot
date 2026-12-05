@@ -1995,6 +1995,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Offline GRPO sparse rewiring chain launcher.')
     sub = parser.add_subparsers(dest='command', required=True)
 
+    refs_p = sub.add_parser('references', help='Evaluate untuned vs dense Offline-GRPO TIS headroom and seal offline_grpo_headroom.json.')
+    refs_p.add_argument('--model-dir', required=True)
+    refs_p.add_argument('--dense-adapter', required=True)
+    refs_p.add_argument('--val128-grpo-pool', required=True)
+    refs_p.add_argument('--out-dir', required=True)
+    refs_p.add_argument('--tis-cap', type=float, default=ogp.DEFAULT_TIS_CAP)
+    refs_p.add_argument('--batch-size', type=int, default=8)
+    refs_p.add_argument('--eos-token-id', type=int, default=151645)
+    refs_p.add_argument('--device', default='cuda')
+
     seal = sub.add_parser('seal')
     seal.add_argument('--draft', required=True)
     seal.add_argument('--out', required=True)
@@ -2021,6 +2031,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             p.add_argument('--stop-pod', action='store_true')
 
     args = parser.parse_args(argv)
+    if args.command == 'references':
+        if str(args.device) != 'cpu':
+            set_ieee_precision()
+        summary = evaluate_offgrpo_references(
+            base_model_dir=args.model_dir,
+            dense_adapter_dir=args.dense_adapter,
+            val128_pool_path=args.val128_grpo_pool,
+            out_dir=args.out_dir,
+            tis_cap=float(args.tis_cap),
+            batch_size=int(args.batch_size),
+            eos_token_id=int(args.eos_token_id),
+            device=str(args.device),
+            use_child_process=False,
+        )
+        print(json.dumps({
+            'out_dir': str(Path(args.out_dir)),
+            'headroom_summary': str(Path(args.out_dir) / 'offline_grpo_headroom.json'),
+            'val128_pool_file_sha256': summary['val128_pool_file_sha256'],
+            'j_untuned': summary['j_untuned'],
+            'j_dense': summary['j_dense'],
+            'delta_j_offgrpo': summary['delta_j_offgrpo'],
+            'lambda_scaled': summary['lambda_scaled'],
+            'summary_sha256': summary['summary_sha256'],
+        }, indent=2))
+        return 0
+
     if args.command == 'seal':
         out = seal_offgrpo_draft(
             args.draft,

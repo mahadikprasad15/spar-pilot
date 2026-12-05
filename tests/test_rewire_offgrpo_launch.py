@@ -1464,6 +1464,69 @@ class TestRound2ReviewFindings(unittest.TestCase):
             self.assertEqual(sum2["state"], "stopped")
             self.assertIn("qualified", sum2["stop_reason"])
 
+    def test_cli_references_subcommand_seals_headroom_for_seal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = _tiny_qwen_model(root / "base", seed=17)
+            tok = AutoTokenizer.from_pretrained(str(base_dir))
+            prompt_ids = tok.encode("Question: What is 2 + 3 ? Answer:", add_special_tokens=False)
+            good_ids = tok.encode("Reasoning step #### 5", add_special_tokens=False)
+            bad_ids = tok.encode("Wrong #### 99", add_special_tokens=False)
+            dense_dir = _create_dense_grpo_adapter_or_dir(base_dir, root / "dense", prompt_ids, good_ids)
+            val_pool_path = root / "val128_grpo_pool.json"
+            questions = [
+                {"id": "v0", "prompt": "Question: What is 2 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "5"},
+                {"id": "v1", "prompt": "Question: What is 4 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "7"},
+            ]
+            gen_pool.generate_val128_grpo_pool(
+                questions=questions,
+                generator=mock.MagicMock(
+                    generate_draws=lambda row, num_draws, seed: [
+                        {"text": f"Reasoning step #### {row['gold']}", "token_ids": list(good_ids), "stop_reason": "eos"}
+                        if i < num_draws // 2
+                        else {"text": "Wrong #### 99", "token_ids": list(bad_ids), "stop_reason": "eos"}
+                        for i in range(num_draws)
+                    ]
+                ),
+                out_path=val_pool_path,
+                draws_per_prompt=8,
+            )
+            out_dir = root / "refs"
+            rc_code = rol.main([
+                "references",
+                "--model-dir", str(base_dir),
+                "--dense-adapter", str(dense_dir),
+                "--val128-grpo-pool", str(val_pool_path),
+                "--out-dir", str(out_dir),
+                "--batch-size", "2",
+                "--eos-token-id", str(tok.eos_token_id),
+                "--device", "cpu",
+            ])
+            self.assertEqual(rc_code, 0)
+            pool_loaded = rol.load_val128_grpo_pool(val_pool_path, require_qualified_recipe=True)
+            verified = rol.verify_headroom_summary(out_dir, expected_pool_sha256=pool_loaded["file_sha256"])
+            self.assertGreater(verified["delta_j_offgrpo"], 0.0)
+            self.assertGreater(verified["lambda_scaled"], 0.0)
+
+    def test_launch_shell_script_syntax_and_pod_guard(self) -> None:
+        import subprocess
+        import sys
+        script = rol.REPO / "scripts" / "rewire_offgrpo_launch.sh"
+        self.assertTrue(script.is_file())
+        chk = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rec = root / "rec.json"
+            rec.write_text(json.dumps({"pod_id": "pod-other"}), encoding="utf-8")
+            env = {**os.environ, "RUNPOD_POD_ID": "pod-here", "PY": sys.executable}
+            res = subprocess.run(
+                ["bash", str(script), str(rec), str(root / "local"), str(root / "vol"), "--stop-pod"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("pod_id does not match", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
