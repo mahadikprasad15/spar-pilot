@@ -28,6 +28,10 @@ locations:
     kind: hf-dataset
     repo: Prasadmahadik/spar-offline-grpo-v1
     description: Private HF dataset holding the offline GRPO v1 export (imported locally under imports/offline-grpo-v1).
+  hf-sparse-rewiring:
+    kind: hf-dataset
+    repo: Prasadmahadik/spar-sparse-rewiring-artifacts
+    description: Private HF dataset holding sparse-rewiring Offline/Online GRPO checkpoints, traces, and bundles.
   sl-0:
     kind: runpod-volume
     description: >-

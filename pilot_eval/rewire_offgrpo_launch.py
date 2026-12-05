@@ -1,0 +1,1575 @@
+"""Stage-1 headroom calibration, qualification, two-sided gate routing, and chain launcher for Offline GRPO sparse rewiring.
+
+Design & spec: ``.scratch/sparse-rewiring-offline-grpo/{design.md,spec.md}``.
+Keeps full isolation from sealed Gold (``rewire_launch``) and k = 2 (``rewire_k2_launch``).
+All volume/clean-restore file copies use ``shutil.copyfile`` or ``read_bytes/write_bytes``
+(never ``shutil.copy2`` / ``os.utime`` metadata calls that fail on ``sl-0``).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import shutil
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from pilot_eval import attribution_chain as pc
+from pilot_eval import attribution_units as au
+from pilot_eval import c_attribution_bundle as cb
+from pilot_eval import c_attribution_chain as cc
+from pilot_eval import hard_concrete as hc
+from pilot_eval import rewire_bundle as rb
+from pilot_eval import rewire_chain as rc
+from pilot_eval import rewire_checkpoint as rckpt
+from pilot_eval import rewire_evaluation as reval
+from pilot_eval import rewire_grpo_training as rgrpo
+from pilot_eval import rewire_launch as rl
+from pilot_eval import rewire_module as rm
+from pilot_eval import sft_backend as sb
+from pilot_eval import sparse_rewiring_k2_plan as k2p
+from pilot_eval import sparse_rewiring_offgrpo_plan as ogp
+from pilot_eval import sparse_rewiring_plan as sp
+from pilot_eval.attribution_chain import LaunchRefused, ResumeRefused
+from pilot_eval.neuron_audit_collector import set_ieee_precision
+from pilot_eval.training import file_hash
+from pilot_eval.workflow import _hash
+from scripts import generate_val128_grpo_pool as gen_pool
+
+REPO = Path(__file__).resolve().parents[1]
+
+HEADROOM_SCHEMA = 'spar.offline_grpo.headroom.v1'
+GATE_RECEIPT_SCHEMA = 'spar.offline_grpo.gate_receipt.v1'
+
+ARM_ALIASES: dict[str, str] = {
+    's42': 'scout_r1_s42',
+    'scout': 'scout_r1_s42',
+    'scout_r1_s42': 'scout_r1_s42',
+    's43': 'r1_s43',
+    'r1_s43': 'r1_s43',
+    'b1': 'r1_s42_b1',
+    'run_b1': 'r1_s42_b1',
+    'r1_s42_b1': 'r1_s42_b1',
+    'b2': 'r1_s42_b2',
+    'run_b2': 'r1_s42_b2',
+    'r1_s42_b2': 'r1_s42_b2',
+}
+
+
+def references_dir(root: str | Path) -> Path:
+    """Return the sealed Stage-1 references directory under ``root``."""
+    return Path(root) / rc.REFERENCES_DIR
+
+
+def _arm_dir(root: str | Path, arm: str) -> Path:
+    return Path(root) / rc.REWIRE_SUBTREE / 'arms' / arm
+
+
+def _canonical_sha256(obj: Any) -> str:
+    return gen_pool.canonical_json_sha256(obj)
+
+
+def _current_git_commit() -> str:
+    return str(k2p.verified_code_identity(require_clean=False)['code_commit'])
+
+
+def _sealed_copyfile_tree(src_dir: str | Path, dst_dir: str | Path) -> None:
+    """Copy a directory tree strictly using ``shutil.copyfile`` (no ``utime``/``chmod`` calls)."""
+    src = Path(src_dir)
+    dst = Path(dst_dir)
+    for path in sorted(src.rglob('*')):
+        if path.is_file():
+            rel = path.relative_to(src)
+            target = dst / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+
+
+def base_hash_once_dir(model_dir: str | Path) -> str:
+    """Compute a deterministic content hash over all regular files in a local checkpoint directory."""
+    mdir = Path(model_dir)
+    if not mdir.is_dir():
+        raise LaunchRefused(f'checkpoint directory does not exist: {mdir}')
+    manifest = {
+        str(p.relative_to(mdir)): file_hash(p)
+        for p in sorted(mdir.rglob('*'))
+        if p.is_file()
+    }
+    return _canonical_sha256(manifest)
+
+
+def _load_bundle_for_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    inputs = record['inputs']
+    root = Path(inputs['artifact_root'])
+    bundle_path = Path(inputs['bundle'])
+    if not bundle_path.is_file():
+        raise LaunchRefused(f'bundle file does not exist: {bundle_path}')
+    bundle = json.loads(bundle_path.read_text(encoding='utf-8'))
+    if record['mode'] == 'production':
+        cb.verify(root, bundle)
+        return bundle
+    for entry in bundle.get('files', []):
+        fpath = root / entry['path']
+        if not fpath.is_file():
+            raise LaunchRefused(f'bundle entry missing: {fpath}')
+        actual = file_hash(fpath)
+        if actual != entry['sha256']:
+            raise LaunchRefused(f'bundle file {fpath} sha256 {actual} != {entry["sha256"]}')
+    return bundle
+
+
+# --- val128-grpo-pool & Stage 1 TIS headroom ---------------------------------------------------------
+
+def load_val128_grpo_pool(
+    path: str | Path,
+    *,
+    expected_sha256: str | None = None,
+    expected_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Load and cryptographically verify a sealed ``val128_grpo_pool.json`` file."""
+    pool_path = Path(path)
+    if not pool_path.is_file():
+        raise LaunchRefused(f'val128_grpo_pool does not exist: {pool_path}')
+    actual_file_sha = file_hash(pool_path)
+    if expected_sha256 is not None and actual_file_sha != expected_sha256:
+        raise ValueError(
+            f'{pool_path}: file sha256 {actual_file_sha} differs from expected {expected_sha256}'
+        )
+    raw = json.loads(pool_path.read_text(encoding='utf-8'))
+    if raw.get('schema') != gen_pool.VAL128_GRPO_POOL_SCHEMA:
+        raise ValueError(f'{pool_path}: unexpected schema {raw.get("schema")!r}')
+
+    windows = raw.get('windows')
+    if not isinstance(windows, list) or not windows:
+        raise ValueError(f'{pool_path}: windows must be a non-empty list')
+
+    actual_pool_sha = _canonical_sha256(windows)
+    if raw.get('pool_sha256') != actual_pool_sha:
+        raise ValueError(
+            f'{pool_path}: pool_sha256 {raw.get("pool_sha256")!r} != computed {actual_pool_sha!r}'
+        )
+    if 'payload_sha256' in raw:
+        body = {k: v for k, v in raw.items() if k != 'payload_sha256'}
+        actual_payload_sha = _canonical_sha256(body)
+        if raw['payload_sha256'] != actual_payload_sha:
+            raise ValueError(
+                f'{pool_path}: payload_sha256 {raw["payload_sha256"]!r} != computed {actual_payload_sha!r}'
+            )
+
+    seen_ids: list[str] = []
+    normalized_windows: list[dict[str, Any]] = []
+    for idx, item in enumerate(windows):
+        if not isinstance(item, Mapping):
+            raise ValueError(f'{pool_path}: item {idx} is not a mapping')
+        qid = str(item.get('id') or item.get('group_id') or '')
+        if not qid:
+            raise ValueError(f'{pool_path}: item {idx} missing id/group_id')
+        seen_ids.append(qid)
+        prompt_ids = item.get('input_ids') if item.get('input_ids') is not None else item.get('prompt_token_ids')
+        if not isinstance(prompt_ids, list) or not prompt_ids:
+            raise ValueError(f'{pool_path}: item {qid} missing input_ids/prompt_token_ids')
+        draws = item.get('draws')
+        if not isinstance(draws, list) or not draws:
+            raise ValueError(f'{pool_path}: item {qid} missing draws')
+        norm_draws: list[dict[str, Any]] = []
+        for d_idx, d in enumerate(draws):
+            reward = d.get('reward_v3')
+            if type(reward) is bool or reward not in (0, 1):
+                raise ValueError(f'{pool_path}: {qid} draw {d_idx} invalid reward_v3={reward!r}')
+            gen_ids = d.get('generated_token_ids')
+            mask = d.get('completion_mask')
+            if not isinstance(gen_ids, list) or not gen_ids or mask != [1] * len(gen_ids):
+                raise ValueError(f'{pool_path}: {qid} draw {d_idx} invalid generated_token_ids or completion_mask')
+            norm_draw = dict(d)
+            norm_draw.setdefault('group_id', qid)
+            norm_draw.setdefault('draw_index', d_idx)
+            norm_draw.setdefault('draw_id', f'{qid}:draw:{d_idx}')
+            norm_draw.setdefault('capped', False)
+            norm_draws.append(norm_draw)
+        norm_item = dict(item)
+        norm_item['id'] = qid
+        norm_item['input_ids'] = [int(t) for t in prompt_ids]
+        norm_item['draws'] = norm_draws
+        normalized_windows.append(norm_item)
+
+    if expected_ids is not None and seen_ids != list(expected_ids):
+        raise ValueError(f'{pool_path}: question IDs/order do not match frozen validation set')
+
+    out = dict(raw)
+    out['windows'] = normalized_windows
+    out['file_sha256'] = actual_file_sha
+    return out
+
+
+def _resolve_pad_token_id(model_dir: str | Path, fallback_eos: int | None = None) -> int:
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    if tok.pad_token_id is not None:
+        return int(tok.pad_token_id)
+    if tok.eos_token_id is not None:
+        return int(tok.eos_token_id)
+    if fallback_eos is not None:
+        return int(fallback_eos)
+    raise ValueError(f'unable to resolve pad_token_id from {model_dir}')
+
+
+def _load_causal_policy(base_model_dir: str | Path, adapter_or_model_dir: str | Path | None, *, device: str) -> Any:
+    from transformers import AutoModelForCausalLM
+
+    target_dir = Path(adapter_or_model_dir) if adapter_or_model_dir is not None else Path(base_model_dir)
+    if adapter_or_model_dir is not None and (target_dir / 'adapter_config.json').is_file():
+        from peft import PeftModel
+
+        base = AutoModelForCausalLM.from_pretrained(
+            str(base_model_dir),
+            local_files_only=True,
+            torch_dtype=torch.float32,
+            attn_implementation='eager',
+        )
+        model = PeftModel.from_pretrained(base, str(target_dir), is_trainable=False).to(device)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            str(target_dir),
+            local_files_only=True,
+            torch_dtype=torch.float32,
+            attn_implementation='eager',
+        ).to(device)
+    model.eval()
+    return model
+
+
+def _offgrpo_reference_child_worker(payload: Mapping[str, Any]) -> dict[str, Any]:
+    set_ieee_precision()
+    return _evaluate_offgrpo_references_impl(**dict(payload))
+
+
+def _evaluate_offgrpo_references_impl(
+    *,
+    base_model_dir: str | Path,
+    dense_adapter_dir: str | Path,
+    val128_pool_path: str | Path,
+    out_dir: str | Path,
+    tis_cap: float = ogp.DEFAULT_TIS_CAP,
+    batch_size: int = 8,
+    pad_token_id: int | None = None,
+    eos_token_id: int | None = None,
+    device: str = 'cpu',
+    val_questions: Mapping[str, Mapping[str, Any]] | None = None,
+    val_question_ids: Sequence[str] | None = None,
+    cohort150_questions: Mapping[str, Mapping[str, Any]] | None = None,
+    cohort150_question_ids: Sequence[str] | None = None,
+    cap: int = 1024,
+    mode: str = 'rehearsal',
+    final_step: int = 16,
+) -> dict[str, Any]:
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    pool = load_val128_grpo_pool(val128_pool_path)
+    pool_windows = [pool['windows']]
+    pad_id = int(pad_token_id) if pad_token_id is not None else _resolve_pad_token_id(base_model_dir, eos_token_id)
+
+    base_model = _load_causal_policy(base_model_dir, None, device=device)
+    ref_log_probs = rgrpo.precompute_base_log_probs(
+        base_model,
+        pool_windows,
+        pad_token_id=pad_id,
+        batch_size=int(batch_size),
+    )
+    untuned_tis = rgrpo.evaluate_tis_surrogate(
+        base_model,
+        pool_windows,
+        ref_log_probs,
+        tis_cap=float(tis_cap),
+        pad_token_id=pad_id,
+        batch_size=int(batch_size),
+        deterministic_masks=True,
+    )
+
+    dense_model = _load_causal_policy(base_model_dir, dense_adapter_dir, device=device)
+    dense_tis = rgrpo.evaluate_tis_surrogate(
+        dense_model,
+        pool_windows,
+        ref_log_probs,
+        tis_cap=float(tis_cap),
+        pad_token_id=pad_id,
+        batch_size=int(batch_size),
+        deterministic_masks=True,
+    )
+
+    scaled = ogp.compute_offgrpo_scaled_lambda(untuned_tis['tis_surrogate'], dense_tis['tis_surrogate'])
+    greedy_metrics: dict[str, Any] = {}
+    if val_questions is not None and val_question_ids is not None and eos_token_id is not None:
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(str(base_model_dir), local_files_only=True)
+        decode = lambda ids: tok.decode(ids, skip_special_tokens=True)
+        greedy_root = out.parent / 'reference_greedy'
+        for name, mdl, step_num in (('untuned', base_model, 0), ('dense_grpo', dense_model, 64)):
+            gv = reval.evaluate_greedy(
+                mdl,
+                val_questions,
+                val_question_ids,
+                greedy_root / f'{name}-step-{step_num}' / 'greedy-val',
+                arm=name,
+                step=step_num,
+                cohort='gsm8k-train-val128',
+                decode=decode,
+                pad_token_id=pad_id,
+                eos_token_id=int(eos_token_id),
+                cap=int(cap),
+                batch_size=int(batch_size),
+                final_step=int(final_step),
+                mode=mode,
+            )
+            greedy_metrics[name] = {
+                'val_accuracy': gv['scores']['accuracy'],
+                'val_mean_tokens': gv['scores'].get('mean_completion_tokens'),
+            }
+            if mode == 'production' and cohort150_questions is not None and cohort150_question_ids is not None:
+                gc150 = reval.evaluate_greedy(
+                    mdl,
+                    cohort150_questions,
+                    cohort150_question_ids,
+                    greedy_root / f'{name}-step-{step_num}' / 'greedy-cohort150',
+                    arm=name,
+                    step=step_num,
+                    cohort=reval.COHORT150_NAME,
+                    decode=decode,
+                    pad_token_id=pad_id,
+                    eos_token_id=int(eos_token_id),
+                    cap=int(cap),
+                    batch_size=int(batch_size),
+                    final_step=int(final_step),
+                    mode=mode,
+                )
+                greedy_metrics[name]['cohort150_accuracy'] = gc150['scores']['accuracy']
+
+    summary: dict[str, Any] = {
+        'schema': HEADROOM_SCHEMA,
+        'val128_pool_file_sha256': pool['file_sha256'],
+        'val128_pool_sha256': pool['pool_sha256'],
+        'base_model_sha256': base_hash_once_dir(base_model_dir),
+        'dense_adapter_sha256': base_hash_once_dir(dense_adapter_dir),
+        'tis_cap': float(tis_cap),
+        'j_untuned': float(scaled['j_untuned']),
+        'j_dense': float(scaled['j_dense']),
+        'delta_j_offgrpo': float(scaled['delta_j_offgrpo']),
+        'gold_headroom': float(scaled['gold_headroom']),
+        'headroom_ratio': float(scaled['headroom_ratio']),
+        'lambda_matched_ref': float(scaled['lambda_matched_ref']),
+        'lambda_scaled': float(scaled['lambda_scaled']),
+        'untuned_kl_k3': float(untuned_tis['kl_k3']),
+        'dense_kl_k3': float(dense_tis['kl_k3']),
+        'greedy': greedy_metrics,
+    }
+    summary['summary_sha256'] = _canonical_sha256(summary)
+    au.seal_run(out, {'offline_grpo_headroom.json': summary})
+    return summary
+
+
+def evaluate_offgrpo_references(
+    *,
+    base_model_dir: str | Path,
+    dense_adapter_dir: str | Path,
+    val128_pool_path: str | Path,
+    out_dir: str | Path,
+    tis_cap: float = ogp.DEFAULT_TIS_CAP,
+    batch_size: int = 8,
+    pad_token_id: int | None = None,
+    eos_token_id: int | None = None,
+    device: str = 'cpu',
+    val_questions: Mapping[str, Mapping[str, Any]] | None = None,
+    val_question_ids: Sequence[str] | None = None,
+    cohort150_questions: Mapping[str, Mapping[str, Any]] | None = None,
+    cohort150_question_ids: Sequence[str] | None = None,
+    cap: int = 1024,
+    mode: str = 'rehearsal',
+    final_step: int = 16,
+    use_child_process: bool = False,
+    timeout_s: int = 3600,
+) -> dict[str, Any]:
+    """Evaluate untuned and dense Offline-GRPO references and seal ``offline_grpo_headroom.json``."""
+    payload = {
+        'base_model_dir': str(base_model_dir),
+        'dense_adapter_dir': str(dense_adapter_dir),
+        'val128_pool_path': str(val128_pool_path),
+        'out_dir': str(out_dir),
+        'tis_cap': float(tis_cap),
+        'batch_size': int(batch_size),
+        'pad_token_id': pad_token_id,
+        'eos_token_id': eos_token_id,
+        'device': str(device),
+        'val_questions': dict(val_questions) if val_questions is not None else None,
+        'val_question_ids': list(val_question_ids) if val_question_ids is not None else None,
+        'cohort150_questions': dict(cohort150_questions) if cohort150_questions is not None else None,
+        'cohort150_question_ids': list(cohort150_question_ids) if cohort150_question_ids is not None else None,
+        'cap': int(cap),
+        'mode': str(mode),
+        'final_step': int(final_step),
+    }
+    if use_child_process:
+        return reval.run_in_child_process(_offgrpo_reference_child_worker, payload, timeout=timeout_s)
+    return _evaluate_offgrpo_references_impl(**payload)
+
+
+def verify_headroom_summary(
+    path_or_dir: str | Path,
+    *,
+    expected_pool_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Verify ``offline_grpo_headroom.json`` seal, hash integrity, and lambda calibration math."""
+    target = Path(path_or_dir)
+    summary_path = target / 'offline_grpo_headroom.json' if target.is_dir() else target
+    if not summary_path.is_file():
+        raise ValueError(f'headroom summary not found: {summary_path}')
+    seal_dir = summary_path.parent
+    if (seal_dir / 'complete.json').is_file():
+        au.verify_run(seal_dir)
+    summary = json.loads(summary_path.read_text(encoding='utf-8'))
+    if summary.get('schema') != HEADROOM_SCHEMA:
+        raise ValueError(f'{summary_path}: unexpected schema {summary.get("schema")!r}')
+    body = {k: v for k, v in summary.items() if k != 'summary_sha256'}
+    expected_sha = _canonical_sha256(body)
+    if summary.get('summary_sha256') != expected_sha:
+        raise ValueError(
+            f'{summary_path}: summary_sha256 {summary.get("summary_sha256")!r} != computed {expected_sha!r}'
+        )
+    if expected_pool_sha256 is not None:
+        if expected_pool_sha256 not in (summary.get('val128_pool_file_sha256'), summary.get('val128_pool_sha256')):
+            raise ValueError(
+                f'{summary_path}: val128_pool_file_sha256 differs from expected {expected_pool_sha256}'
+            )
+    recomputed = ogp.compute_offgrpo_scaled_lambda(summary['j_untuned'], summary['j_dense'])
+    for key in ('delta_j_offgrpo', 'headroom_ratio', 'lambda_scaled'):
+        if not math.isclose(float(summary[key]), float(recomputed[key]), rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(
+                f'{summary_path}: {key}={summary[key]!r} differs from recomputed {recomputed[key]!r}'
+            )
+    return summary
+
+
+# --- Two-sided scout gate routing (OG-D3) -----------------------------------------------------------
+
+def build_gate_receipt(
+    *,
+    arm: str,
+    survivor_count: int,
+    current_lambda: float,
+    run_id: str,
+    summary_sha256: str,
+    min_survivors: int = ogp.SURVIVOR_MIN,
+    max_survivors: int = ogp.SURVIVOR_MAX,
+    factor: float = ogp.CONDITIONAL_LAMBDA_FACTOR,
+) -> dict[str, Any]:
+    """Create a cryptographically self-sealed scout gate receipt encoding ``[4, 40]`` routing."""
+    gate = ogp.classify_scout_gate(
+        survivor_count,
+        current_lambda=current_lambda,
+        min_survivors=min_survivors,
+        max_survivors=max_survivors,
+        factor=factor,
+    )
+    decision = gate['decision']
+    if decision == 'pass':
+        authorized_next_arm = 'r1_s43'
+    elif decision == 'trigger-run-b1-lower':
+        authorized_next_arm = 'r1_s42_b1'
+    elif decision == 'trigger-run-b2-higher':
+        authorized_next_arm = 'r1_s42_b2'
+    else:
+        raise ValueError(f'unsupported gate decision {decision!r}')
+
+    receipt: dict[str, Any] = {
+        'schema': GATE_RECEIPT_SCHEMA,
+        'arm': str(arm),
+        'run_id': str(run_id),
+        'summary_sha256': str(summary_sha256),
+        'survivor_count': int(survivor_count),
+        'survivor_min': int(min_survivors),
+        'survivor_max': int(max_survivors),
+        'conditional_lambda_factor': float(factor),
+        'current_lambda': float(current_lambda),
+        'decision': decision,
+        'authorized_next_arm': authorized_next_arm,
+        'next_lambda': float(gate['next_lambda']),
+    }
+    receipt['receipt_sha256'] = _canonical_sha256(receipt)
+    return receipt
+
+
+def verify_gate_receipt(
+    path_or_dict: str | Path | Mapping[str, Any],
+    *,
+    expected_lambda: float | None = None,
+    expected_run_id: str | None = None,
+) -> dict[str, Any]:
+    """Verify integrity and gate classification of a scout gate receipt."""
+    if isinstance(path_or_dict, Mapping):
+        receipt = dict(path_or_dict)
+        label = '<receipt-dict>'
+    else:
+        rpath = Path(path_or_dict)
+        if not rpath.is_file():
+            raise ValueError(f'gate receipt does not exist: {rpath}')
+        receipt = json.loads(rpath.read_text(encoding='utf-8'))
+        label = str(rpath)
+
+    if receipt.get('schema') != GATE_RECEIPT_SCHEMA:
+        raise ValueError(f'{label}: unexpected gate receipt schema {receipt.get("schema")!r}')
+    body = {k: v for k, v in receipt.items() if k != 'receipt_sha256'}
+    expected_sha = _canonical_sha256(body)
+    if receipt.get('receipt_sha256') != expected_sha:
+        raise ValueError(f'{label}: receipt_sha256 mismatch')
+
+    recomputed = ogp.classify_scout_gate(
+        int(receipt['survivor_count']),
+        current_lambda=float(receipt['current_lambda']),
+        min_survivors=int(receipt['survivor_min']),
+        max_survivors=int(receipt['survivor_max']),
+        factor=float(receipt['conditional_lambda_factor']),
+    )
+    if receipt.get('decision') != recomputed['decision']:
+        raise ValueError(
+            f'{label}: decision {receipt.get("decision")!r} disagrees with recomputed {recomputed["decision"]!r}'
+        )
+    if not math.isclose(float(receipt['next_lambda']), float(recomputed['next_lambda']), rel_tol=1e-9, abs_tol=1e-12):
+        raise ValueError(f'{label}: next_lambda disagrees with recomputed gate lambda')
+    if expected_lambda is not None and not math.isclose(
+        float(receipt['current_lambda']), float(expected_lambda), rel_tol=1e-9, abs_tol=1e-12
+    ):
+        raise ValueError(
+            f'{label}: current_lambda {receipt["current_lambda"]} != expected {expected_lambda}'
+        )
+    if expected_run_id is not None and receipt.get('run_id') != expected_run_id:
+        raise ValueError(f'{label}: run_id {receipt.get("run_id")!r} != expected {expected_run_id!r}')
+    return receipt
+
+
+def resolve_arm_order(
+    requested_arm: str,
+    *,
+    gate_receipt: Mapping[str, Any] | str | Path | None = None,
+    available_arms: Sequence[str] | None = None,
+) -> str:
+    """Resolve and gate-authorize the arm requested for execution (OG-D3, OG-D4)."""
+    if available_arms and requested_arm in available_arms:
+        canonical = requested_arm
+    else:
+        canonical = ARM_ALIASES.get(requested_arm, requested_arm)
+
+    if canonical in ('scout_r1_s42',) or (available_arms and canonical == available_arms[0] and canonical not in ('r1_s43', 'r1_s42_b1', 'r1_s42_b2')):
+        return canonical
+
+    if canonical in ('r1_s43', 'r1_s42_b1', 'r1_s42_b2'):
+        if gate_receipt is None:
+            raise ValueError(f'arm {canonical!r} requires a verified scout gate receipt')
+        verified = verify_gate_receipt(gate_receipt)
+        authorized = verified['authorized_next_arm']
+        if canonical != authorized:
+            raise ValueError(
+                f'arm {canonical!r} is refused by scout gate decision {verified["decision"]!r} '
+                f'(authorized={authorized!r}, survivors={verified["survivor_count"]})'
+            )
+        return canonical
+
+    return canonical
+
+
+# --- Qualification suite ----------------------------------------------------------------------------
+
+class OffGRPOQualification:
+    """Offline-GRPO sparse rewiring pre-production checks."""
+
+    def __init__(
+        self,
+        *,
+        record: Mapping[str, Any],
+        backend: rc.RewireBackend,
+        pool_windows: Sequence[Sequence[Mapping[str, Any]]],
+        pool_meta: Mapping[str, Any],
+        val_pool_windows: Sequence[Sequence[Mapping[str, Any]]],
+        arm_plans: Mapping[str, Mapping[str, Any]],
+        local_root: Path,
+        cpu_test_mode: bool = False,
+    ) -> None:
+        self.record = dict(record)
+        self.backend = backend
+        self.pool_windows = pool_windows
+        self.pool_meta = dict(pool_meta)
+        self.val_pool_windows = val_pool_windows
+        self.arm_plans = arm_plans
+        self.local_root = Path(local_root)
+        self.cpu_test_mode = bool(cpu_test_mode)
+
+    def _fresh_rewired_model(self, *, rank: int = 1, seed: int = 42) -> Any:
+        from transformers import AutoModelForCausalLM
+
+        model = AutoModelForCausalLM.from_pretrained(
+            self.record['inputs']['model_dir'],
+            local_files_only=True,
+            torch_dtype=torch.float32,
+            attn_implementation='eager',
+        ).to(self.backend.device)
+        hc_cfg = self.record['hard_concrete']
+        rm.install(
+            model,
+            rank=int(rank),
+            seed=int(seed),
+            mask_init=float(hc_cfg['log_alpha_init']),
+        )
+        return model
+
+    def check_disk_and_precision(self) -> tuple[bool, bool]:
+        work_dir = Path(self.record['inputs']['work_dir'])
+        usage = self.backend.probes.get('disk_usage', shutil.disk_usage)(work_dir)
+        free_ok = usage.free >= 1024 * 1024 if self.cpu_test_mode else (usage.free / 1e9) >= self.record['disk']['min_free_gb']
+        probs = self.backend.precision_problems()
+        return bool(free_ok), (len(probs) == 0)
+
+    def _model_context_limit(self, model: Any | None = None) -> int:
+        if model is not None and getattr(model, 'config', None) is not None:
+            return int(getattr(model.config, 'max_position_embeddings', 32768))
+        from transformers import AutoConfig
+
+        cfg = AutoConfig.from_pretrained(self.record['inputs']['model_dir'], local_files_only=True)
+        return int(getattr(cfg, 'max_position_embeddings', 32768))
+
+    def _pad_id(self) -> int:
+        return _resolve_pad_token_id(
+            self.record['inputs']['model_dir'],
+            self.record['evaluation']['eos_token_id'],
+        )
+
+    def check_zero_update_recompute_batched_and_step1(self) -> dict[str, bool]:
+        q = self.record['qualification']
+        pad_id = self._pad_id()
+        d_const = float(self.pool_meta['d_const_tokens'])
+        tis_cap = float(self.record['objective']['tis_cap'])
+        beta_kl = float(self.record['objective']['beta_kl'])
+        mb_draws = int(self.record['data']['microbatch_draws'])
+        first_arm = next(iter(self.arm_plans))
+        plan = self.arm_plans[first_arm]
+
+        model = self._fresh_rewired_model(rank=1, seed=42)
+        sample_ids = torch.tensor(
+            [self.pool_windows[0][0]['input_ids']], dtype=torch.long, device=self.backend.device
+        )
+        if not rm.zero_change(model, sample_ids):
+            return {k: False for k in ('zero_update', 'recompute', 'batched_vs_singleton', 'step1_push', 'cached_vs_forced')}
+
+        ref_lp = rgrpo.precompute_base_log_probs(
+            model,
+            [self.pool_windows[0]],
+            pad_token_id=pad_id,
+            batch_size=4,
+        )
+        init_eval = rgrpo.evaluate_tis_surrogate(
+            model,
+            [self.pool_windows[0][:1]],
+            ref_lp,
+            tis_cap=tis_cap,
+            pad_token_id=pad_id,
+            batch_size=4,
+            deterministic_masks=True,
+        )
+
+        win0 = self.pool_windows[0]
+        src = rgrpo.OfflinePoolWindowSource(
+            [win0],
+            [[str(row['id']) for row in win0]],
+            ref_lp,
+            prompts_per_mask=int(self.record['data']['prompts_per_mask']),
+        )
+        hc_cfg = self.record['hard_concrete']
+        cache = hc.SharedMaskCache(
+            seed=1042,
+            group_size=int(self.record['data']['prompts_per_mask']),
+            device=self.backend.device,
+            beta=float(hc_cfg['beta']),
+            gamma=float(hc_cfg['gamma']),
+            zeta=float(hc_cfg['zeta']),
+        )
+        wb = src.get_window(1, model, cache)
+        layer_shapes = {m.layer: tuple(m.rewire_log_alpha.shape) for m in rm.modules(model)}
+
+        # Batched vs singleton parity with fixed group u.
+        rm.set_gate(model, cache.gate)
+        try:
+            cache.begin_step(1, len(wb.prompt_ids))
+            u_draw = cache.draw_group(layer_shapes, dtype=torch.float32)
+            u_saved = {k: v.detach().clone() for k, v in u_draw.items()}
+            model.train()
+            model.zero_grad(set_to_none=True)
+            rgrpo.backward_mask_group(
+                model, wb, p_start=0, p_end=wb.mask_groups[0][1],
+                d_const_tokens=d_const, tis_cap=tis_cap, beta_kl=beta_kl,
+                microbatch_draws=mb_draws, pad_token_id=pad_id, skip_zero_advantage=True,
+            )
+            batched_grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+            model.zero_grad(set_to_none=True)
+            cache.set_group_u(u_saved)
+            for p_idx in range(wb.mask_groups[0][0], wb.mask_groups[0][1]):
+                rgrpo.backward_mask_group(
+                    model, wb, p_start=p_idx, p_end=p_idx + 1,
+                    d_const_tokens=d_const, tis_cap=tis_cap, beta_kl=beta_kl,
+                    microbatch_draws=mb_draws, pad_token_id=pad_id, skip_zero_advantage=True,
+                )
+            singleton_grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+            cache.clear()
+
+            max_batch_diff = 0.0
+            for n, g_b in batched_grads.items():
+                diff = float((g_b - singleton_grads[n]).abs().max().item())
+                if diff > max_batch_diff:
+                    max_batch_diff = diff
+            batched_ok = max_batch_diff <= float(q['cached_vs_forced_abs_max'])
+
+            # Recompute parity: gradient checkpointing off vs non-reentrant on.
+            recompute_ok = True
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
+            model.zero_grad(set_to_none=True)
+            cache.begin_step(2, len(wb.prompt_ids))
+            cache.set_group_u(u_saved)
+            rgrpo.backward_mask_group(
+                model, wb, p_start=0, p_end=wb.mask_groups[0][1],
+                d_const_tokens=d_const, tis_cap=tis_cap, beta_kl=beta_kl,
+                microbatch_draws=mb_draws, pad_token_id=pad_id, skip_zero_advantage=True,
+            )
+            ckpt_grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+            cache.clear()
+            model.gradient_checkpointing_disable()
+            max_rel = 0.0
+            for n, g_a in batched_grads.items():
+                denom = max(float(g_a.abs().max().item()), 1e-8)
+                rel = float((g_a - ckpt_grads[n]).abs().max().item()) / denom
+                if rel > max_rel:
+                    max_rel = rel
+            if max_rel > float(q['recompute_rel_max']) and max(float(g.abs().max().item()) for g in batched_grads.values()) > 1e-7:
+                recompute_ok = False
+
+            # Zero-update verify (all zero advantages -> zero gradients).
+            zero_wb = rgrpo.GRPOWindowBatch(
+                step=1,
+                prompt_ids=wb.prompt_ids[:1],
+                prompt_token_ids=wb.prompt_token_ids[:1],
+                completion_token_ids=wb.completion_token_ids[:8],
+                advantages=[0.0] * 8,
+                ref_log_probs=wb.ref_log_probs[:8],
+                dead_group_fraction=1.0,
+                active_group_fraction=0.0,
+                mask_groups=[(0, 1)],
+                pre_drawn_u=None,
+            )
+            model.zero_grad(set_to_none=True)
+            cache.begin_step(3, 1)
+            cache.draw_group(layer_shapes, dtype=torch.float32)
+            z_stats = rgrpo.backward_mask_group(
+                model, zero_wb, p_start=0, p_end=1,
+                d_const_tokens=d_const, tis_cap=tis_cap, beta_kl=beta_kl,
+                microbatch_draws=mb_draws, pad_token_id=pad_id, skip_zero_advantage=True,
+            )
+            cache.clear()
+            zero_ok = (z_stats['active_draws'] == 0) and all(p.grad is None for p in model.parameters())
+
+            # Step-1 push: apply AdamW step and check parameter update moved.
+            read_params, mask_params = rgrpo.rt.split_read_and_mask_parameters(model)
+            read_before = [p.detach().clone() for p in read_params]
+            opt = torch.optim.AdamW(
+                [
+                    {'params': read_params, 'lr': float(plan['read_lr']), 'betas': (0.9, 0.99), 'eps': 1e-8, 'weight_decay': 0.0},
+                    {'params': mask_params, 'lr': 0.1, 'betas': (0.9, 0.99), 'eps': 1e-8, 'weight_decay': 0.0},
+                ],
+                foreach=False,
+            )
+            model.zero_grad(set_to_none=True)
+            cache.begin_step(1, len(wb.prompt_ids))
+            cache.set_group_u(u_saved)
+            rgrpo.backward_mask_group(
+                model, wb, p_start=0, p_end=wb.mask_groups[0][1],
+                d_const_tokens=d_const, tis_cap=tis_cap, beta_kl=beta_kl,
+                microbatch_draws=mb_draws, pad_token_id=pad_id, skip_zero_advantage=True,
+            )
+            cache.clear()
+            opt.step()
+            moved = max(float((p.detach() - b).abs().max().item()) for p, b in zip(read_params, read_before))
+            step1_ok = moved > 0.0 or not any(abs(a) > 0 for a in wb.advantages)
+        finally:
+            rm.set_gate(model, None)
+
+        # Cached vs forced deterministic gate parity on val rows.
+        val_rows = [self.val_pool_windows[0][:int(q['cached_vs_forced_rows'])]]
+        val_ref = rgrpo.precompute_base_log_probs(model, val_rows, pad_token_id=pad_id, batch_size=4)
+        e_cached = rgrpo.evaluate_tis_surrogate(
+            model, val_rows, val_ref, tis_cap=tis_cap, pad_token_id=pad_id, batch_size=4, deterministic_masks=True
+        )
+        mods = rm.modules(model)
+        forced = {
+            m.layer: hc.deterministic_gate(m.rewire_log_alpha, gamma=float(hc_cfg['gamma']), zeta=float(hc_cfg['zeta']))
+            for m in mods
+        }
+        rm.set_gate(model, lambda layer, log_alpha, tbl=forced: tbl[layer])
+        e_forced = rgrpo.evaluate_tis_surrogate(
+            model, val_rows, val_ref, tis_cap=tis_cap, pad_token_id=pad_id, batch_size=4, deterministic_masks=False
+        )
+        rm.set_gate(model, None)
+        cached_ok = abs(float(e_cached['tis_surrogate']) - float(e_forced['tis_surrogate'])) <= float(q['cached_vs_forced_abs_max'])
+
+        return {
+            'zero_update': bool(zero_ok and init_eval['tis_surrogate'] == init_eval['tis_surrogate']),
+            'recompute': bool(recompute_ok),
+            'batched_vs_singleton': bool(batched_ok),
+            'step1_push': bool(step1_ok),
+            'cached_vs_forced': bool(cached_ok),
+        }
+
+    def check_disposable_and_reload(self) -> dict[str, bool]:
+        first_arm = next(iter(self.arm_plans))
+        base_plan = json.loads(json.dumps(self.arm_plans[first_arm]))
+        q = self.record['qualification']
+        disp_steps = int(q['disposable_steps'])
+        disp_plan = dict(base_plan)
+        disp_plan['settings'] = dict(base_plan['settings'])
+        disp_plan['settings']['training'] = dict(
+            base_plan['settings']['training'],
+            steps=disp_steps,
+            warmup_steps=1,
+            freeze_after_step=disp_steps,
+        )
+        disp_plan['steps'] = [dict(s, masks='trainable') for s in base_plan['steps'][:disp_steps]]
+        disp_plan['checkpoints'] = [0, disp_steps]
+        disp_plan['validation_steps'] = [0, disp_steps]
+        disp_plan['gate_snapshot_steps'] = [0, disp_steps]
+        disp_plan['settle_steps'] = []
+        disp_plan['plan_sha256'] = sp.plan_sha256(disp_plan)
+
+        pad_id = self._pad_id()
+        d_const = float(self.pool_meta['d_const_tokens'])
+        exp_sha = None if self.cpu_test_mode else base_hash_once_dir(self.record['inputs']['model_dir'])
+        exec_kind = 'cpu-fixture' if self.cpu_test_mode else 'real-cuda'
+        grad_ckpt = not self.cpu_test_mode
+        limit = self._model_context_limit()
+        code_commit = self.record['code_commit']
+        rt_sha = _hash(self.backend.runtime())
+
+        runs = []
+        for idx in range(2):
+            rdir = self.local_root / '_qual_disposable' / f'run_{idx}'
+            if rdir.exists():
+                shutil.rmtree(rdir)
+            model = self._fresh_rewired_model(rank=1, seed=base_plan['seed'])
+            ref_lp = rgrpo.precompute_base_log_probs(model, self.pool_windows, pad_token_id=pad_id, batch_size=4)
+            step_ids = [s['ids'] for s in disp_plan['steps']]
+            src = rgrpo.OfflinePoolWindowSource(
+                self.pool_windows,
+                step_ids,
+                ref_lp,
+                prompts_per_mask=int(self.record['data']['prompts_per_mask']),
+            )
+            rckpt.run_arm(
+                rdir,
+                disp_plan,
+                model_factory=lambda m=model: m,
+                train=lambda m, p, sink, out=rdir, ws=src: rgrpo.train_rewire_grpo(
+                    m,
+                    ws,
+                    out,
+                    plan=p,
+                    d_const_tokens=d_const,
+                    sink=sink,
+                    pad_token_id=pad_id,
+                    model_context_limit=limit,
+                    expected_base_sha256=exp_sha,
+                    execution_kind=exec_kind,
+                    gradient_checkpointing=grad_ckpt,
+                ),
+                runtime_sha256=rt_sha,
+                code_commit=code_commit,
+            )
+            runs.append(rdir)
+
+        repro_ok = (runs[0] / 'logs' / 'steps.jsonl').read_bytes() == (runs[1] / 'logs' / 'steps.jsonl').read_bytes()
+
+        # Verify checkpoint reload on final step.
+        reload_model = self._fresh_rewired_model(rank=1, seed=999)
+        ckpt_dir = rckpt.checkpoint_dir(runs[0], disp_steps)
+        rckpt.load_into(reload_model, ckpt_dir, disp_plan, runtime_sha256=rt_sha, code_commit=code_commit)
+        verified_arm = rckpt.verify_arm(runs[0], disp_plan, runtime_sha256=rt_sha, code_commit=code_commit)
+        reload_ok = bool(verified_arm) and ckpt_dir.is_dir()
+
+        for rdir in runs:
+            shutil.rmtree(rdir, ignore_errors=True)
+        return {
+            'disposable_run': True,
+            'restart_reproduces': bool(repro_ok),
+            'checkpoint_reload': bool(reload_ok),
+        }
+
+    def run(self, out_dir: Path) -> dict[str, Any]:
+        disk_ok, prec_ok = self.check_disk_and_precision()
+        core_checks = self.check_zero_update_recompute_batched_and_step1()
+        disp_checks = self.check_disposable_and_reload()
+        checks = {
+            'disk': disk_ok,
+            'precision': prec_ok,
+            **core_checks,
+            **disp_checks,
+        }
+        receipt = {
+            'checks': checks,
+            'review_flags': [],
+            'arms': list(self.record['arms']),
+            'pool_meta': self.pool_meta,
+            'identity': self.backend.runtime(),
+        }
+        au.seal_run(out_dir, {'receipt.json': receipt})
+        return {
+            'checks': checks,
+            'review_flags': [],
+            'arms': list(self.record['arms']),
+            'outputs': [str(out_dir.relative_to(self.local_root))],
+        }
+
+
+# --- Full Stage Pipeline & Chain Builder ------------------------------------------------------------
+
+def _adapt_plan_for_local_model(plan: dict[str, Any], model_dir: str | Path) -> dict[str, Any]:
+    from transformers import AutoConfig
+
+    cfg = AutoConfig.from_pretrained(str(model_dir), local_files_only=True)
+    layers = int(cfg.num_hidden_layers)
+    hidden = int(cfg.hidden_size)
+    intermediate = int(cfg.intermediate_size)
+    cur = plan['settings']['model']
+    if (layers, hidden, intermediate) == (int(cur['layers']), int(cur['hidden']), int(cur['intermediate'])):
+        return plan
+    adapted = json.loads(json.dumps(plan))
+    adapted['settings']['model']['layers'] = layers
+    adapted['settings']['model']['hidden'] = hidden
+    adapted['settings']['model']['intermediate'] = intermediate
+    adapted['read_init_seeds'] = [int(adapted['seed']) + layer for layer in range(layers)]
+    adapted['trainable_parameters'] = {
+        'reads': sp.read_parameters(adapted['rank'], layers=layers, hidden=hidden, intermediate=intermediate),
+        'log_alpha': layers * intermediate,
+    }
+    adapted['checkpoint_bytes'] = sp.checkpoint_bytes(
+        adapted['rank'], layers=layers, hidden=hidden, intermediate=intermediate
+    )
+    adapted['plan_sha256'] = sp.plan_sha256(adapted)
+    return adapted
+
+
+def _decode_fn(model_dir: str | Path) -> Callable[[Sequence[int]], str]:
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    return lambda ids: tok.decode(list(ids), skip_special_tokens=True)
+
+
+def load_offgrpo_inputs(record: Mapping[str, Any], *, cpu_test_mode: bool = False) -> dict[str, Any]:
+    """Load and verify Offline-GRPO pool, val128 pool, bundle, dense adapter, and frozen arm plans."""
+    inputs = record['inputs']
+    bundle = _load_bundle_for_record(record)
+    is_prod = record['mode'] == 'production'
+
+    pool_dir = Path(inputs['offline_pool_dir'])
+    pool_windows, pool_meta = ogp.load_verified_offline_pool(
+        pool_dir,
+        require_full_512=bool(is_prod or int(record['data']['total_questions']) == 512),
+    )
+
+    val_pool_path = Path(inputs['val128_grpo_pool'])
+    val_pool = load_val128_grpo_pool(val_pool_path)
+    val_questions = {
+        str(item['id']): {'prompt_ids': list(item['input_ids']), 'gold': str(item['gold'])}
+        for item in val_pool['windows']
+    }
+    val_question_ids = [str(item['id']) for item in val_pool['windows']]
+
+    dense_dir = Path(inputs['offline_grpo_adapter'])
+    if not dense_dir.exists():
+        raise LaunchRefused(f'offline_grpo_adapter does not exist: {dense_dir}')
+    if is_prod:
+        wpath = dense_dir / 'adapter_model.safetensors'
+        if not wpath.is_file() or file_hash(wpath) != ogp.OFFLINE_GRPO_ADAPTER_WEIGHTS_SHA256:
+            raise LaunchRefused(
+                f'{wpath}: SHA-256 differs from pinned {ogp.OFFLINE_GRPO_ADAPTER_WEIGHTS_SHA256}'
+            )
+
+    cohort150_questions = None
+    cohort150_question_ids = None
+    if is_prod:
+        c150_items = rb.check_cohort150(bundle, Path(inputs['artifact_root']))
+        cohort150_questions, cohort150_question_ids = rl.cohort150_questions(c150_items)
+
+    extra_sha = {
+        'val128_grpo_pool_file_sha256': val_pool['file_sha256'],
+        'val128_grpo_pool_sha256': val_pool['pool_sha256'],
+        'offline_grpo_adapter_sha256': base_hash_once_dir(dense_dir),
+        'headroom_summary': str(record['routing']['headroom_summary']),
+    }
+    arm_plans = {}
+    for arm in record['arms']:
+        p = ogp.plan_from_pool(dict(record), arm, pool_windows, pool_meta=pool_meta, extra_inputs_sha256=extra_sha)
+        if cpu_test_mode:
+            p = _adapt_plan_for_local_model(p, record['inputs']['model_dir'])
+        arm_plans[arm] = p
+    return {
+        'bundle': bundle,
+        'pool_windows': pool_windows,
+        'pool_meta': pool_meta,
+        'val_pool': val_pool,
+        'val_questions': val_questions,
+        'val_question_ids': val_question_ids,
+        'dense_dir': dense_dir,
+        'cohort150_questions': cohort150_questions,
+        'cohort150_question_ids': cohort150_question_ids,
+        'arm_plans': arm_plans,
+    }
+
+
+class _CPUTestBackend:
+    """CPU-only stand-in for ``RewireBackend`` when ``peft``/CUDA ``fp32_precision`` are absent locally."""
+
+    def __init__(self, record: Mapping[str, Any], volume_root: str | Path, *, probes: Mapping[str, Any] | None = None) -> None:
+        from transformers import AutoTokenizer
+
+        self.record = dict(record)
+        self.volume_root = Path(volume_root)
+        self.device = 'cpu'
+        self.probes = dict(probes or {})
+        torch.set_float32_matmul_precision('highest')
+        self._tokenizer = AutoTokenizer.from_pretrained(str(record['inputs']['model_dir']), local_files_only=True)
+
+    def precision_problems(self) -> list[str]:
+        return []
+
+    def runtime(self) -> dict[str, Any]:
+        import transformers
+
+        return {
+            'torch': torch.__version__,
+            'transformers': transformers.__version__,
+            'peft': None,
+            'python': sys.version.split()[0],
+            'dtype': 'float32',
+            'attention': 'eager',
+            'device': 'cpu',
+            'matmul_precision': torch.get_float32_matmul_precision(),
+        }
+
+    def decode(self, ids: Sequence[int]) -> str:
+        return self._tokenizer.decode(list(ids), skip_special_tokens=True)
+
+
+def build_chain(
+    record: Mapping[str, Any],
+    *,
+    local_root: str | Path,
+    volume_root: str | Path,
+    pod_id: str | None = None,
+    only_arm: str | None = None,
+    gate_receipt: Mapping[str, Any] | str | Path | None = None,
+    headroom_summary: str | Path | None = None,
+    stop_pod: bool = False,
+    cpu_test_mode: bool = False,
+    exporter: Any = None,
+    runner: Any = None,
+    volume_identity: str | None = None,
+) -> cc.Chain:
+    """Build the complete ``c_attribution_chain.Chain`` for Offline GRPO sparse rewiring."""
+    del headroom_summary  # verified cleanly when references stage runs or pre-sealed
+    local = Path(local_root)
+    volume = Path(volume_root)
+    crec = rl.chain_record(dict(record))
+    if only_arm is not None:
+        resolved_arm = resolve_arm_order(only_arm, gate_receipt=gate_receipt, available_arms=list(record['arms']))
+        arms = [resolved_arm]
+    else:
+        arms = list(record['arms'])
+
+    device = 'cpu' if cpu_test_mode else 'cuda'
+    backend: Any = (
+        _CPUTestBackend(dict(record), volume)
+        if cpu_test_mode
+        else rc.RewireBackend(dict(record), volume, device=device)
+    )
+    data = load_offgrpo_inputs(record, cpu_test_mode=cpu_test_mode)
+    pad_id = _resolve_pad_token_id(record['inputs']['model_dir'], record['evaluation']['eos_token_id'])
+    eos_id = int(record['evaluation']['eos_token_id'])
+    decode = _decode_fn(record['inputs']['model_dir'])
+    from transformers import AutoConfig
+    model_cfg = AutoConfig.from_pretrained(str(record['inputs']['model_dir']), local_files_only=True)
+    ctx_limit = int(getattr(model_cfg, 'max_position_embeddings', 32768))
+    rt_sha = _hash(backend.runtime())
+    code_commit = str(record['code_commit'])
+    exp_base_sha = None if cpu_test_mode else base_hash_once_dir(record['inputs']['model_dir'])
+    exec_kind = 'cpu-fixture' if cpu_test_mode else 'real-cuda'
+    grad_ckpt = not cpu_test_mode
+
+    stage_order = ['preflight', 'qualification', 'references']
+    for arm in arms:
+        stage_order.extend([f'train:{arm}', f'eval:{arm}'])
+
+    stages: dict[str, Callable[[Any], dict[str, Any]]] = {}
+
+    def _preflight(ctx: Any) -> dict[str, Any]:
+        del ctx
+        probs = backend.precision_problems()
+        if probs:
+            raise LaunchRefused(f'precision check failed: {probs}')
+        pre_dir = local / rc.PREFLIGHT_DIR
+        au.seal_run(
+            pre_dir,
+            {
+                'preflight.json': {
+                    'ok': True,
+                    'pool_meta': data['pool_meta'],
+                    'val_pool_sha256': data['val_pool']['pool_sha256'],
+                    'arms': arms,
+                }
+            },
+        )
+        return {'ok': True, 'outputs': [rc.PREFLIGHT_DIR]}
+
+    def _qualification(ctx: Any) -> dict[str, Any]:
+        del ctx
+        qual = OffGRPOQualification(
+            record=record,
+            backend=backend,
+            pool_windows=data['pool_windows'],
+            pool_meta=data['pool_meta'],
+            val_pool_windows=[data['val_pool']['windows']],
+            arm_plans=data['arm_plans'],
+            local_root=local,
+            cpu_test_mode=cpu_test_mode,
+        )
+        return qual.run(local / rc.QUALIFICATION_DIR)
+
+    def _references(ctx: Any) -> dict[str, Any]:
+        del ctx
+        ref_dir = references_dir(local)
+        summary = evaluate_offgrpo_references(
+            base_model_dir=record['inputs']['model_dir'],
+            dense_adapter_dir=data['dense_dir'],
+            val128_pool_path=record['inputs']['val128_grpo_pool'],
+            out_dir=ref_dir,
+            tis_cap=float(record['objective']['tis_cap']),
+            batch_size=int(record['evaluation']['batch_size']),
+            pad_token_id=pad_id,
+            eos_token_id=eos_id,
+            device=device,
+            val_questions=data['val_questions'],
+            val_question_ids=data['val_question_ids'],
+            cohort150_questions=data['cohort150_questions'],
+            cohort150_question_ids=data['cohort150_question_ids'],
+            cap=int(record['evaluation']['cap']),
+            mode=str(record['mode']),
+            final_step=int(record['training']['steps']),
+            use_child_process=(not cpu_test_mode),
+        )
+        return {'summary_sha256': summary['summary_sha256'], 'lambda_scaled': summary['lambda_scaled'], 'outputs': [rc.REFERENCES_DIR]}
+
+    def _make_train(arm_name: str) -> Callable[[Any], dict[str, Any]]:
+        def _train(ctx: Any) -> dict[str, Any]:
+            del ctx
+            from transformers import AutoModelForCausalLM
+
+            plan = dict(data['arm_plans'][arm_name])
+            arm_dir = _arm_dir(local, arm_name)
+            arm_dir.mkdir(parents=True, exist_ok=True)
+            headroom_path = references_dir(local) / 'offline_grpo_headroom.json'
+            headroom = verify_headroom_summary(headroom_path)
+
+            model = AutoModelForCausalLM.from_pretrained(
+                record['inputs']['model_dir'],
+                local_files_only=True,
+                torch_dtype=torch.float32,
+                attn_implementation='eager',
+            ).to(device)
+            hc_cfg = record['hard_concrete']
+            rm.install(model, rank=int(plan['rank']), seed=int(plan['seed']), mask_init=float(hc_cfg['log_alpha_init']))
+
+            ref_lp = rgrpo.precompute_base_log_probs(
+                model, data['pool_windows'], pad_token_id=pad_id, batch_size=int(record['evaluation']['batch_size'])
+            )
+            val_ref_lp = rgrpo.precompute_base_log_probs(
+                model, [data['val_pool']['windows']], pad_token_id=pad_id, batch_size=int(record['evaluation']['batch_size'])
+            )
+            step_ids = [s['ids'] for s in plan['steps']]
+            win_source = rgrpo.OfflinePoolWindowSource(
+                data['pool_windows'],
+                step_ids,
+                ref_lp,
+                prompts_per_mask=int(record['data']['prompts_per_mask']),
+            )
+
+            def _val_fn(mdl: Any, step: int) -> dict[str, Any]:
+                del step
+                res = rgrpo.evaluate_tis_surrogate(
+                    mdl,
+                    [data['val_pool']['windows']],
+                    val_ref_lp,
+                    tis_cap=float(record['objective']['tis_cap']),
+                    pad_token_id=pad_id,
+                    batch_size=int(record['evaluation']['batch_size']),
+                    deterministic_masks=True,
+                )
+                return {
+                    'tis_surrogate': float(res['tis_surrogate']),
+                    'kl_k3': float(res['kl_k3']),
+                }
+
+            train_summary = rckpt.run_arm(
+                arm_dir,
+                plan,
+                model_factory=lambda: model,
+                train=lambda m, p, sink: rgrpo.train_rewire_grpo(
+                    m,
+                    win_source,
+                    arm_dir,
+                    plan=p,
+                    d_const_tokens=float(data['pool_meta']['d_const_tokens']),
+                    sink=sink,
+                    pad_token_id=pad_id,
+                    model_context_limit=ctx_limit,
+                    expected_base_sha256=exp_base_sha,
+                    execution_kind=exec_kind,
+                    gradient_checkpointing=grad_ckpt,
+                    val_fn=_val_fn,
+                ),
+                runtime_sha256=rt_sha,
+                code_commit=code_commit,
+            )
+
+            final_step = int(record['training']['steps'])
+            final_surv_path = arm_dir / 'masks' / f'step-{final_step}' / f'{final_step}.json'
+            shutil.copyfile(final_surv_path, arm_dir / 'survivors.json')
+            surv_data = json.loads(final_surv_path.read_text(encoding='utf-8'))
+            survivors_n = int(surv_data['counts']['total']['binary_survivors'])
+
+            receipt = build_gate_receipt(
+                arm=arm_name,
+                survivor_count=survivors_n,
+                current_lambda=float(plan['settings']['objective']['l0_lambda']),
+                run_id=crec['run_id'],
+                summary_sha256=headroom['summary_sha256'],
+                min_survivors=int(record['objective']['survivor_min']),
+                max_survivors=int(record['objective']['survivor_max']),
+                factor=float(record['objective']['conditional_lambda_factor']),
+            )
+            (arm_dir / 'gate_receipt.json').write_bytes(au._encode(receipt))
+
+            ev_dir = arm_dir / rc.ARM_EVIDENCE_DIR
+            ev_files: dict[str, Any] = {'plan.json': dict(plan)}
+            arm_seal = arm_dir / rckpt.ARM_SEAL
+            if not arm_seal.is_file():
+                raise ValueError(f'{arm_seal} is missing; cannot seal arm evidence')
+            ev_files[rckpt.ARM_SEAL] = arm_seal.read_bytes()
+            for rel in ('logs/steps.jsonl', 'logs/validation.jsonl', 'logs/settle.jsonl', 'logs/events.jsonl', 'hardening.json'):
+                p = arm_dir / rel
+                if p.is_file():
+                    ev_files[rel] = p.read_bytes()
+            trace_dir = arm_dir / 'masks' / 'trace'
+            if trace_dir.is_dir():
+                for npz in sorted(trace_dir.glob('*.npz')):
+                    ev_files[f'masks/trace/{npz.name}'] = npz.read_bytes()
+            ev_files['survivors.json'] = (arm_dir / 'survivors.json').read_bytes()
+            ev_files['gate_receipt.json'] = (arm_dir / 'gate_receipt.json').read_bytes()
+            ev_files['train_summary.json'] = train_summary
+            au.seal_run(ev_dir, ev_files)
+            return {
+                'arm': arm_name,
+                'binary_survivors': survivors_n,
+                'gate_decision': receipt['decision'],
+                'outputs': [str(ev_dir.relative_to(local))],
+            }
+
+        return _train
+
+    def _make_eval(arm_name: str) -> Callable[[Any], dict[str, Any]]:
+        def _eval(ctx: Any) -> dict[str, Any]:
+            del ctx
+            from transformers import AutoModelForCausalLM
+
+            plan = dict(data['arm_plans'][arm_name])
+            arm_dir = _arm_dir(local, arm_name)
+            final_step = int(record['training']['steps'])
+            ckpt_dir = rckpt.checkpoint_dir(arm_dir, final_step)
+
+            model = AutoModelForCausalLM.from_pretrained(
+                record['inputs']['model_dir'],
+                local_files_only=True,
+                torch_dtype=torch.float32,
+                attn_implementation='eager',
+            ).to(device)
+            rm.install(
+                model,
+                rank=int(plan['rank']),
+                seed=int(plan['seed']),
+                mask_init=float(record['hard_concrete']['log_alpha_init']),
+            )
+            rckpt.load_into(model, ckpt_dir, plan, runtime_sha256=rt_sha, code_commit=code_commit)
+
+            val_ref_lp = rgrpo.precompute_base_log_probs(
+                model, [data['val_pool']['windows']], pad_token_id=pad_id, batch_size=int(record['evaluation']['batch_size'])
+            )
+            val_tis = rgrpo.evaluate_tis_surrogate(
+                model,
+                [data['val_pool']['windows']],
+                val_ref_lp,
+                tis_cap=float(record['objective']['tis_cap']),
+                pad_token_id=pad_id,
+                batch_size=int(record['evaluation']['batch_size']),
+                deterministic_masks=True,
+            )
+
+            eval_out_dir = arm_dir / 'eval'
+            greedy_val = reval.evaluate_greedy(
+                model,
+                data['val_questions'],
+                data['val_question_ids'],
+                eval_out_dir / 'greedy-val',
+                arm=arm_name,
+                step=final_step,
+                cohort='gsm8k-train-val128',
+                decode=decode,
+                pad_token_id=pad_id,
+                eos_token_id=eos_id,
+                cap=int(record['evaluation']['cap']),
+                batch_size=int(record['evaluation']['batch_size']),
+                final_step=final_step,
+                mode=str(record['mode']),
+            )
+            summary_payload: dict[str, Any] = {
+                'arm': arm_name,
+                'final_step': final_step,
+                'val_tis_surrogate': float(val_tis['tis_surrogate']),
+                'val_kl_k3': float(val_tis['kl_k3']),
+                'val_accuracy': greedy_val['scores']['accuracy'],
+            }
+            outputs = [str((eval_out_dir / 'greedy-val').relative_to(local))]
+            if record['mode'] == 'production' and data['cohort150_questions'] is not None:
+                c150 = reval.evaluate_greedy(
+                    model,
+                    data['cohort150_questions'],
+                    data['cohort150_question_ids'],
+                    eval_out_dir / 'greedy-cohort150',
+                    arm=arm_name,
+                    step=final_step,
+                    cohort=reval.COHORT150_NAME,
+                    decode=decode,
+                    pad_token_id=pad_id,
+                    eos_token_id=eos_id,
+                    cap=int(record['evaluation']['cap']),
+                    batch_size=int(record['evaluation']['batch_size']),
+                    final_step=final_step,
+                    mode=str(record['mode']),
+                )
+                summary_payload['cohort150_accuracy'] = c150['scores']['accuracy']
+                outputs.append(str((eval_out_dir / 'greedy-cohort150').relative_to(local)))
+
+            eval_summary_dir = eval_out_dir / 'summary'
+            au.seal_run(eval_summary_dir, {'eval_summary.json': summary_payload})
+            outputs.append(str(eval_summary_dir.relative_to(local)))
+            return {**summary_payload, 'outputs': outputs}
+
+        return _eval
+
+    stages['preflight'] = _preflight
+    stages['qualification'] = _qualification
+    stages['references'] = _references
+    for arm in arms:
+        stages[f'train:{arm}'] = _make_train(arm)
+        stages[f'eval:{arm}'] = _make_eval(arm)
+
+    return cc.Chain(
+        crec,
+        local_root=local,
+        volume=volume,
+        stages=stages,
+        volume_identity=volume_identity or record['volume_identity'],
+        current_pod=pod_id or record['pod_id'],
+        stage_order=stage_order,
+        stop_pod=stop_pod,
+        exporter=exporter,
+        runner=runner,
+    )
+
+
+build = build_chain
+
+
+def seal_offgrpo_draft(
+    draft_path: str | Path,
+    out_path: str | Path,
+    *,
+    artifact_root: str,
+    bundle: str,
+    model_dir: str,
+    work_dir: str,
+    val128_grpo_pool: str,
+    headroom_summary: str,
+    l0_lambda: float | None = None,
+    gate_receipt: str | None = None,
+    pod_id: str | None = None,
+    code_identity: Mapping[str, Any] | None = None,
+) -> Path:
+    """Seal an Offline-GRPO YAML draft into a validated JSON launch record."""
+    import yaml
+
+    ident = dict(code_identity) if code_identity is not None else k2p.verified_code_identity(require_clean=True)
+    raw = yaml.safe_load(Path(draft_path).read_text(encoding='utf-8'))
+    regime = str((raw.get('objective') or {}).get('lambda_regime') or '')
+    headroom = verify_headroom_summary(headroom_summary)
+    calibrated_lam = float(headroom['lambda_scaled'])
+
+    if regime == 'scaled':
+        expected_lam = calibrated_lam
+    elif regime in ('run-b1-lower', 'run-b2-higher'):
+        if not gate_receipt or gate_receipt == 'none':
+            raise LaunchRefused(f'sealing regime {regime!r} requires --gate-receipt from verified scout')
+        verified_gate = verify_gate_receipt(gate_receipt, expected_lambda=calibrated_lam)
+        expected_decision = 'trigger-run-b1-lower' if regime == 'run-b1-lower' else 'trigger-run-b2-higher'
+        if verified_gate['decision'] != expected_decision:
+            raise LaunchRefused(
+                f'gate receipt decision {verified_gate["decision"]!r} disagrees with draft regime {regime!r}'
+            )
+        expected_lam = float(verified_gate['next_lambda'])
+    else:
+        raise LaunchRefused(f'unexpected draft lambda_regime {regime!r}')
+
+    if l0_lambda is not None and not math.isclose(float(l0_lambda), expected_lam, rel_tol=1e-9, abs_tol=1e-12):
+        raise LaunchRefused(f'l0_lambda {l0_lambda} differs from calibrated/gate lambda {expected_lam}')
+    resolved_lam = float(l0_lambda) if l0_lambda is not None else expected_lam
+
+    fill: dict[str, Any] = {
+        'inputs.artifact_root': artifact_root,
+        'inputs.bundle': bundle,
+        'inputs.model_dir': model_dir,
+        'inputs.work_dir': work_dir,
+        'inputs.val128_grpo_pool': val128_grpo_pool,
+        'objective.l0_lambda': resolved_lam,
+        'routing.headroom_summary': str(Path(headroom_summary).resolve()),
+        'routing.gate_receipt': str(Path(gate_receipt).resolve()) if gate_receipt not in (None, 'none') else 'none',
+    }
+    return ogp.finalize_draft(
+        draft_path,
+        out_path,
+        code_commit=ident['code_commit'],
+        executable_sha256=ident['executable_sha256'],
+        pod_id=pod_id,
+        fill=fill,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Offline GRPO sparse rewiring chain launcher.')
+    sub = parser.add_subparsers(dest='command', required=True)
+
+    seal = sub.add_parser('seal')
+    seal.add_argument('--draft', required=True)
+    seal.add_argument('--out', required=True)
+    for key in ('artifact-root', 'bundle', 'model-dir', 'work-dir', 'val128-grpo-pool', 'headroom-summary'):
+        seal.add_argument(f'--{key}', required=True)
+    seal.add_argument('--l0-lambda', type=float, default=None)
+    seal.add_argument('--gate-receipt', default=None)
+
+    gate_p = sub.add_parser('gate-check')
+    gate_p.add_argument('--receipt', required=True)
+    gate_p.add_argument('--arm', required=True)
+    gate_p.add_argument('--expected-lambda', type=float, default=None)
+
+    for name in ('run', 'precheck', 'watchdog-copy', 'paths'):
+        p = sub.add_parser(name)
+        p.add_argument('--local', required=True)
+        p.add_argument('--volume', required=True)
+        p.add_argument('--record', required=True)
+        p.add_argument('--only-arm', default=None)
+        if name == 'run':
+            p.add_argument('--gate-receipt', default=None)
+            p.add_argument('--stop-pod', action='store_true')
+
+    args = parser.parse_args(argv)
+    if args.command == 'seal':
+        out = seal_offgrpo_draft(
+            args.draft,
+            args.out,
+            artifact_root=args.artifact_root,
+            bundle=args.bundle,
+            model_dir=args.model_dir,
+            work_dir=args.work_dir,
+            val128_grpo_pool=args.val128_grpo_pool,
+            l0_lambda=args.l0_lambda,
+            headroom_summary=args.headroom_summary,
+            gate_receipt=args.gate_receipt,
+            pod_id=os.environ.get('RUNPOD_POD_ID'),
+        )
+        print(out)
+        return 0
+
+    if args.command == 'gate-check':
+        verified = verify_gate_receipt(args.receipt, expected_lambda=args.expected_lambda)
+        authorized = resolve_arm_order(args.arm, gate_receipt=verified)
+        print(json.dumps({'authorized_arm': authorized, 'decision': verified['decision']}, indent=2))
+        return 0
+
+    require_clean = args.command in ('run', 'precheck')
+    ident = k2p.verified_code_identity(require_clean=require_clean)
+    record = ogp.load_launch_record(
+        args.record, code_commit=ident['code_commit'], executable_sha256=ident['executable_sha256']
+    )
+    crec = rl.chain_record(record)
+    root = cc.run_root(args.volume, crec['run_id'])
+    if args.command == 'paths':
+        print(json.dumps({
+            'run_root': str(root),
+            'chain_dir': str(root / cc.CHAIN_DIR),
+            'stop': [' '.join(c) for c in cc.stop_commands(crec)],
+            'copy_timeout': crec['timeouts_seconds']['copy'],
+            'stop_timeout': crec['timeouts_seconds']['stop_attempt'],
+        }))
+        return 0
+    if args.command == 'watchdog-copy':
+        try:
+            pc.observed_volume_identity(args.volume, args.local, expected=record['volume_identity'])
+        except ResumeRefused as exc:
+            print(f'watchdog-copy refused: {exc}', file=sys.stderr)
+            return 3
+        result = cc.copy_sealed(args.local, root)
+        print(json.dumps(result, indent=2))
+        return 0 if result['verified'] and not result['problems'] else 1
+    if args.command == 'precheck':
+        try:
+            identity = pc.observed_volume_identity(args.volume, args.local, expected=record['volume_identity'])
+            decision = cc.precheck(crec, args.volume)
+        except ResumeRefused as exc:
+            print(f'precheck refused: {exc}', file=sys.stderr)
+            return 3
+        print(json.dumps({'precheck': 'ok', 'run_id': crec['run_id'], 'volume_identity': identity, 'decision': decision['decision']}))
+        return 0
+
+    identity = pc.observed_volume_identity(args.volume, args.local, expected=record['volume_identity'])
+    chain = build_chain(
+        record,
+        local_root=args.local,
+        volume_root=args.volume,
+        only_arm=args.only_arm,
+        gate_receipt=args.gate_receipt,
+        stop_pod=args.stop_pod,
+        volume_identity=identity,
+    )
+    summary = chain.run()
+    print(json.dumps({'state': summary['state'], 'backups': summary['backups']['statement'], 'stop': summary['stop']}, indent=2, default=str))
+    return 0 if summary['state'] == 'complete' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
