@@ -1527,6 +1527,98 @@ class TestRound2ReviewFindings(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("pod_id does not match", res.stderr)
 
+    def test_evaluate_offgrpo_references_child_process_signature(self) -> None:
+        import inspect
+        from pilot_eval import rewire_evaluation as reval
+
+        with mock.patch.object(reval, "run_in_child_process", return_value={"ok": True}) as patched:
+            res = rol.evaluate_offgrpo_references(
+                base_model_dir="/tmp/base",
+                dense_adapter_dir="/tmp/dense",
+                val128_pool_path="/tmp/pool.json",
+                out_dir="/tmp/out",
+                use_child_process=True,
+            )
+        self.assertEqual(res, {"ok": True})
+        patched.assert_called_once()
+        args, kwargs = patched.call_args
+        inspect.signature(reval.run_in_child_process).bind(*args, **kwargs)
+        self.assertEqual(args[0], "pilot_eval.rewire_offgrpo_launch")
+        self.assertEqual(args[1], "_offgrpo_reference_child_worker")
+
+    def test_seal_rehearsal_draft_fills_scaled_lambda_from_headroom(self) -> None:
+        from pilot_eval import attribution_units as au
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = _tiny_qwen_model(root / "base", seed=29)
+            tok = AutoTokenizer.from_pretrained(str(base_dir))
+            prompt_ids = tok.encode("Question: What is 2 + 3 ? Answer:", add_special_tokens=False)
+            good_ids = tok.encode("Reasoning step #### 5", add_special_tokens=False)
+            bad_ids = tok.encode("Wrong #### 99", add_special_tokens=False)
+            dense_dir = _create_dense_grpo_adapter_or_dir(base_dir, root / "dense", prompt_ids, good_ids)
+            artifact_root = root / "artifacts"
+            artifact_root.mkdir()
+            (artifact_root / "tok.json").write_text((base_dir / "tokenizer.json").read_text(), encoding="utf-8")
+            bundle_path = artifact_root / "bundle.json"
+            bundle_path.write_text(json.dumps({"schema": "r", "files": [
+                {"role": "tokenizer:tokenizer.json", "path": "tok.json", "sha256": _sha256_file(artifact_root / "tok.json")},
+            ]}), encoding="utf-8")
+            val_pool_path = root / "val128_grpo_pool.json"
+            questions = [
+                {"id": "v0", "prompt": "Question: What is 2 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "5"},
+                {"id": "v1", "prompt": "Question: What is 4 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "7"},
+            ]
+            gen_pool.generate_val128_grpo_pool(
+                questions=questions,
+                generator=mock.MagicMock(
+                    generate_draws=lambda row, num_draws, seed: [
+                        {"text": f"Reasoning step #### {row['gold']}", "token_ids": list(good_ids), "stop_reason": "eos"}
+                        if i < num_draws // 2
+                        else {"text": "Wrong #### 99", "token_ids": list(bad_ids), "stop_reason": "eos"}
+                        for i in range(num_draws)
+                    ]
+                ),
+                out_path=val_pool_path,
+                draws_per_prompt=8,
+            )
+            pool_loaded = rol.load_val128_grpo_pool(val_pool_path, require_qualified_recipe=True)
+            headroom_dir = root / "refs"
+            headroom = {
+                "schema": rol.HEADROOM_SCHEMA,
+                "val128_pool_file_sha256": pool_loaded["file_sha256"],
+                "val128_pool_sha256": pool_loaded["pool_sha256"],
+                "base_model_sha256": rol.base_hash_once_dir(base_dir),
+                "dense_adapter_sha256": rol.base_hash_once_dir(dense_dir),
+                "tis_cap": 2.0,
+                "j_untuned": -0.02924658699132428,
+                "j_dense": -0.026959820425967056,
+                "delta_j_offgrpo": 0.0022867665653572254,
+                "gold_headroom": 0.1777,
+                "headroom_ratio": 0.0022867665653572254 / 0.1777,
+                "lambda_matched_ref": 6.0e-4,
+                "lambda_scaled": 7.721215189726142e-6,
+            }
+            headroom["summary_sha256"] = rol._canonical_sha256(headroom)
+            au.seal_run(headroom_dir, {"offline_grpo_headroom.json": headroom})
+
+            draft_path = Path(__file__).resolve().parents[1] / ".scratch" / "sparse-rewiring-offline-grpo" / "launch-record-offgrpo-rehearsal-draft.yaml"
+            out_path = root / "sealed-rehearsal.json"
+            sealed_path = rol.seal_offgrpo_draft(
+                draft_path=draft_path,
+                out_path=out_path,
+                artifact_root=str(artifact_root),
+                bundle=str(bundle_path),
+                model_dir=str(base_dir),
+                work_dir=str(root / "work"),
+                val128_grpo_pool=str(val_pool_path),
+                headroom_summary=str(headroom_dir / "offline_grpo_headroom.json"),
+                pod_id="pod-test",
+                code_identity={"code_commit": "0" * 40, "executable_sha256": k2p.executable_code_sha256()},
+            )
+            loaded = json.loads(sealed_path.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(loaded["objective"]["l0_lambda"], 7.721215189726142e-6, places=12)
+
 
 if __name__ == "__main__":
     unittest.main()

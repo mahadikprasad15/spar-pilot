@@ -46,7 +46,7 @@ objective:
   tis_cap: 2.0
   beta_kl: 0.0
   lambda_regime: scaled
-  l0_lambda: 1.5e-4
+  l0_lambda: null
   l0_term: once-per-step-expected-active-gated
   survivor_min: 4
   survivor_max: 40

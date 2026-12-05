@@ -481,7 +481,11 @@ def evaluate_offgrpo_references(
         'final_step': int(final_step),
     }
     if use_child_process:
-        return reval.run_in_child_process(_offgrpo_reference_child_worker, payload, timeout=timeout_s)
+        return reval.run_in_child_process(
+            'pilot_eval.rewire_offgrpo_launch',
+            '_offgrpo_reference_child_worker',
+            payload,
+        )
     return _evaluate_offgrpo_references_impl(**payload)
 
 
