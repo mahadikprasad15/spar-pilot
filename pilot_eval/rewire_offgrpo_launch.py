@@ -714,6 +714,11 @@ def verify_gate_receipt(
     expected_lambda: float | None = None,
     expected_run_id: str | None = None,
     expected_summary_sha256: str | None = None,
+    expected_min_survivors: int | None = None,
+    expected_max_survivors: int | None = None,
+    expected_factor: float | None = None,
+    expected_seed: int | None = None,
+    expected_arm: str | None = None,
     expected_plan: Mapping[str, Any] | None = None,
     require_exact_plan_sha: bool = False,
     expected_final_step: int | None = None,
@@ -742,12 +747,28 @@ def verify_gate_receipt(
     if receipt.get('receipt_sha256') != expected_sha:
         raise ValueError(f'{label}: receipt_sha256 mismatch')
 
+    if expected_arm is not None and receipt.get('arm') != expected_arm:
+        raise ValueError(f'{label}: arm {receipt.get("arm")!r} != expected {expected_arm!r}')
+    if expected_seed is not None and int(receipt.get('seed', -1)) != int(expected_seed):
+        raise ValueError(f'{label}: seed {receipt.get("seed")!r} != expected {expected_seed!r}')
+
+    min_surv = int(expected_min_survivors if expected_min_survivors is not None else receipt['survivor_min'])
+    max_surv = int(expected_max_survivors if expected_max_survivors is not None else receipt['survivor_max'])
+    factor = float(expected_factor if expected_factor is not None else receipt['conditional_lambda_factor'])
+    if int(receipt['survivor_min']) != min_surv or int(receipt['survivor_max']) != max_surv or not math.isclose(
+        float(receipt['conditional_lambda_factor']), factor, rel_tol=1e-9, abs_tol=1e-12
+    ):
+        raise ValueError(
+            f'{label}: receipt gate thresholds/factor ({receipt["survivor_min"]}, {receipt["survivor_max"]}, '
+            f'{receipt["conditional_lambda_factor"]}) differ from expected ({min_surv}, {max_surv}, {factor})'
+        )
+
     recomputed = ogp.classify_scout_gate(
         int(receipt['survivor_count']),
         current_lambda=float(receipt['current_lambda']),
-        min_survivors=int(receipt['survivor_min']),
-        max_survivors=int(receipt['survivor_max']),
-        factor=float(receipt['conditional_lambda_factor']),
+        min_survivors=min_surv,
+        max_survivors=max_surv,
+        factor=factor,
     )
     if receipt.get('decision') != recomputed['decision']:
         raise ValueError(
@@ -780,9 +801,9 @@ def verify_gate_receipt(
             expected_inputs_sha256=expected_inputs_sha256,
             expected_code_commit=expected_code_commit,
             expected_executable_sha256=expected_executable_sha256,
-            min_survivors=int(receipt['survivor_min']),
-            max_survivors=int(receipt['survivor_max']),
-            factor=float(receipt['conditional_lambda_factor']),
+            min_survivors=min_surv,
+            max_survivors=max_surv,
+            factor=factor,
             headroom_summary=headroom_summary,
             summary_sha256=receipt.get('summary_sha256'),
             run_id=receipt.get('run_id'),
@@ -864,18 +885,32 @@ def resolve_production_arms(
     if s42 is None or s43 is None:
         raise LaunchRefused('production OG-D4 requires both seed-42 and seed-43 arms')
 
-    regime = str(record['objective']['lambda_regime'])
+    obj = record['objective']
+    regime = str(obj['lambda_regime'])
+    min_surv = int(obj['survivor_min'])
+    max_surv = int(obj['survivor_max'])
+    factor = float(obj['conditional_lambda_factor'])
     resolved_headroom = headroom_summary or record['routing']['headroom_summary']
     final_step = int(record['training']['steps'])
-    lam = float(record['objective']['l0_lambda'])
+    lam = float(obj['l0_lambda'])
 
     if regime in ('run-b1-lower', 'run-b2-higher'):
         routing_gate = record['routing'].get('gate_receipt')
         if not routing_gate or routing_gate == 'none':
             raise LaunchRefused(f'regime {regime!r} requires routing.gate_receipt from verified Run A seed 42')
         expected_decision = 'trigger-run-b1-lower' if regime == 'run-b1-lower' else 'trigger-run-b2-higher'
+        headroom_info = verify_headroom_summary(
+            resolved_headroom,
+            expected_pool_sha256=data['val_pool']['file_sha256'],
+        )
         verified_b_gate = verify_gate_receipt(
             routing_gate,
+            expected_lambda=float(headroom_info['lambda_scaled']),
+            expected_summary_sha256=headroom_info['summary_sha256'],
+            expected_min_survivors=min_surv,
+            expected_max_survivors=max_surv,
+            expected_factor=factor,
+            expected_seed=42,
             expected_final_step=final_step,
             expected_inputs_sha256=data['arm_plans'][s42].get('inputs'),
             expected_code_commit=record['code_commit'],
@@ -883,6 +918,11 @@ def resolve_production_arms(
             headroom_summary=resolved_headroom,
             require_completed_arm=True,
         )
+        arm_str = str(verified_b_gate['arm'])
+        if int(verified_b_gate['seed']) != 42 or ('-b1-' in arm_str or '-b2-' in arm_str):
+            raise LaunchRefused(
+                f'regime {regime!r} must originate from Run A seed-42 scout, got arm={arm_str!r}, seed={verified_b_gate["seed"]}'
+            )
         if verified_b_gate['decision'] != expected_decision:
             raise LaunchRefused(
                 f'regime {regime!r} refused by Run A seed-42 gate decision {verified_b_gate["decision"]!r}'
@@ -903,6 +943,11 @@ def resolve_production_arms(
     verified_s42 = verify_gate_receipt(
         gate_receipt,
         expected_lambda=lam,
+        expected_arm=s42,
+        expected_seed=42,
+        expected_min_survivors=min_surv,
+        expected_max_survivors=max_surv,
+        expected_factor=factor,
         expected_plan=data['arm_plans'][s42],
         require_exact_plan_sha=True,
         expected_final_step=final_step,
@@ -1452,6 +1497,39 @@ class _CPUTestBackend:
         return self._tokenizer.decode(list(ids), skip_special_tokens=True)
 
 
+def _verify_train_headroom_binding(
+    *,
+    mode: str,
+    lambda_regime: str,
+    plan_lambda: float,
+    factor: float,
+    headroom: Mapping[str, Any],
+    expected_pool_file_sha256: str,
+) -> None:
+    """Verify training lambda and Stage-1 headroom calibration agree on the exact same validation pool."""
+    if headroom.get('val128_pool_file_sha256') != expected_pool_file_sha256:
+        raise LaunchRefused(
+            f'headroom val128_pool_file_sha256 {headroom.get("val128_pool_file_sha256")!r} != '
+            f'record val128_grpo_pool {expected_pool_file_sha256!r}'
+        )
+    if mode != 'production':
+        return
+    lam_scaled = float(headroom['lambda_scaled'])
+    if lambda_regime == 'scaled':
+        expected_lam = lam_scaled
+    elif lambda_regime == 'run-b1-lower':
+        expected_lam = lam_scaled / float(factor)
+    elif lambda_regime == 'run-b2-higher':
+        expected_lam = lam_scaled * float(factor)
+    else:
+        raise LaunchRefused(f'unexpected lambda_regime {lambda_regime!r}')
+    if not math.isclose(float(plan_lambda), expected_lam, rel_tol=1e-9, abs_tol=1e-12):
+        raise LaunchRefused(
+            f'sealed l0_lambda={plan_lambda} disagrees with Stage-1 headroom {lambda_regime} '
+            f'expected_lambda={expected_lam}'
+        )
+
+
 def build_chain(
     record: Mapping[str, Any],
     *,
@@ -1518,23 +1596,34 @@ def build_chain(
     stages: dict[str, Callable[[Any], dict[str, Any]]] = {}
 
     def _preflight(ctx: Any) -> dict[str, Any]:
-        del ctx
         probs = backend.precision_problems()
         if probs:
             raise LaunchRefused(f'precision check failed: {probs}')
-        pre_dir = local / rc.PREFLIGHT_DIR
+        identity = {
+            'runtime': backend.runtime(),
+            'base_model_sha256': base_hash_fn(),
+            'pool_handoff_sha256': data['pool_meta']['handoff_sha256'],
+            'pool_windows_sha256': data['pool_meta']['windows_sha256'],
+            'val128_pool_file_sha256': data['val_pool']['file_sha256'],
+            'dense_adapter_sha256': base_hash_once_dir(data['dense_dir']),
+            'code_commit': code_commit,
+            'executable_sha256': str(record['executable_sha256']),
+        }
+        attempt_rel = f'{rc.PREFLIGHT_DIR}/{ctx.attempt}'
+        pre_dir = local / attempt_rel
         au.seal_run(
             pre_dir,
             {
                 'preflight.json': {
                     'ok': True,
+                    'identity': identity,
                     'pool_meta': data['pool_meta'],
                     'val_pool_sha256': data['val_pool']['pool_sha256'],
                     'arms': arms,
                 }
             },
         )
-        return {'ok': True, 'outputs': [rc.PREFLIGHT_DIR]}
+        return {'ok': True, 'identity': identity, 'outputs': [attempt_rel]}
 
     def _qualification(ctx: Any) -> dict[str, Any]:
         del ctx
@@ -1584,7 +1673,18 @@ def build_chain(
             arm_dir = _arm_dir(local, arm_name)
             arm_dir.mkdir(parents=True, exist_ok=True)
             headroom_path = references_dir(local) / 'offline_grpo_headroom.json'
-            headroom = verify_headroom_summary(headroom_path)
+            headroom = verify_headroom_summary(
+                headroom_path,
+                expected_pool_sha256=data['val_pool']['file_sha256'],
+            )
+            _verify_train_headroom_binding(
+                mode=str(record['mode']),
+                lambda_regime=str(record['objective']['lambda_regime']),
+                plan_lambda=float(plan['settings']['objective']['l0_lambda']),
+                factor=float(record['objective']['conditional_lambda_factor']),
+                headroom=headroom,
+                expected_pool_file_sha256=data['val_pool']['file_sha256'],
+            )
 
             model = AutoModelForCausalLM.from_pretrained(
                 record['inputs']['model_dir'],
@@ -1833,8 +1933,10 @@ def seal_offgrpo_draft(
 
     ident = dict(code_identity) if code_identity is not None else k2p.verified_code_identity(require_clean=True)
     raw = yaml.safe_load(Path(draft_path).read_text(encoding='utf-8'))
-    regime = str((raw.get('objective') or {}).get('lambda_regime') or '')
-    headroom = verify_headroom_summary(headroom_summary)
+    obj = raw.get('objective') or {}
+    regime = str(obj.get('lambda_regime') or '')
+    val_pool_sha = file_hash(val128_grpo_pool)
+    headroom = verify_headroom_summary(headroom_summary, expected_pool_sha256=val_pool_sha)
     calibrated_lam = float(headroom['lambda_scaled'])
 
     if regime == 'scaled':
@@ -1846,6 +1948,10 @@ def seal_offgrpo_draft(
             gate_receipt,
             expected_lambda=calibrated_lam,
             expected_summary_sha256=headroom['summary_sha256'],
+            expected_min_survivors=int(obj['survivor_min']),
+            expected_max_survivors=int(obj['survivor_max']),
+            expected_factor=float(obj['conditional_lambda_factor']),
+            expected_seed=42,
             expected_code_commit=ident['code_commit'],
             expected_executable_sha256=ident['executable_sha256'],
             scout_arm_dir=scout_arm_dir,

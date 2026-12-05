@@ -1124,5 +1124,346 @@ class TestReviewRegressionFindings(unittest.TestCase):
                 self.assertEqual(spy_calls, [])
 
 
+class TestRound2ReviewFindings(unittest.TestCase):
+    def test_round2_finding1_seal_refuses_mismatched_pool_and_train_checks_headroom_lambda(self) -> None:
+        from pilot_eval import attribution_units as au
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = _tiny_qwen_model(root / "base", seed=21)
+            tok = AutoTokenizer.from_pretrained(str(base_dir))
+            prompt_ids = tok.encode("Question: What is 2 + 3 ? Answer:", add_special_tokens=False)
+            good_ids = tok.encode("Reasoning step #### 5", add_special_tokens=False)
+            dense_dir = _create_dense_grpo_adapter_or_dir(base_dir, root / "dense", prompt_ids, good_ids)
+            val_pool_path = root / "val_pool.json"
+            gen_pool.generate_val128_grpo_pool(
+                questions=[
+                    {"id": "v0", "prompt": "Question: What is 2 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "5"},
+                    {"id": "v1", "prompt": "Question: What is 4 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "7"},
+                ],
+                generator=mock.MagicMock(
+                    generate_draws=lambda row, num_draws, seed: [
+                        {"text": f"Reasoning step #### {row['gold']}", "token_ids": list(good_ids), "stop_reason": "eos"}
+                        for _ in range(num_draws)
+                    ]
+                ),
+                out_path=val_pool_path,
+                draws_per_prompt=8,
+                seed=42,
+                model_id=str(base_dir),
+                model_sha256="tiny",
+            )
+            headroom_doc = {
+                "schema": rol.HEADROOM_SCHEMA,
+                "val128_pool_file_sha256": "0" * 64,  # intentionally from a DIFFERENT pool file
+                "val128_pool_sha256": "poolsha",
+                "base_model_sha256": "base",
+                "dense_adapter_sha256": "dense",
+                "tis_cap": 2.0,
+                "j_untuned": 0.1,
+                "j_dense": 0.1 + ogp.GOLD_VAL_CE_HEADROOM,
+                "delta_j_offgrpo": ogp.GOLD_VAL_CE_HEADROOM,
+                "gold_headroom": ogp.GOLD_VAL_CE_HEADROOM,
+                "headroom_ratio": 1.0,
+                "lambda_matched_ref": ogp.GOLD_MATCHED_LAMBDA,
+                "lambda_scaled": ogp.GOLD_MATCHED_LAMBDA,
+                "untuned_kl_k3": 0.0,
+                "dense_kl_k3": 0.01,
+                "greedy": {},
+            }
+            headroom_doc["summary_sha256"] = rol._canonical_sha256(headroom_doc)
+            au.seal_run(root / "refs", {"offline_grpo_headroom.json": headroom_doc})
+
+            draft_path = Path(__file__).resolve().parents[1] / ".scratch" / "sparse-rewiring-offline-grpo" / "launch-record-offgrpo-scaled-draft.yaml"
+            with self.assertRaises(ValueError):
+                rol.seal_offgrpo_draft(
+                    draft_path,
+                    root / "out.json",
+                    artifact_root=str(root / "art"),
+                    bundle=str(root / "bundle.json"),
+                    model_dir=str(base_dir),
+                    work_dir=str(root),
+                    val128_grpo_pool=str(val_pool_path),
+                    headroom_summary=str(root / "refs"),
+                    pod_id="pod-1",
+                    code_identity={"code_commit": "0" * 40, "executable_sha256": "e" * 64},
+                )
+
+            # Also verify train-time headroom lambda check refuses stale/mismatched sealed lambda in production.
+            headroom_ok = dict(headroom_doc)
+            headroom_ok["val128_pool_file_sha256"] = rol.file_hash(val_pool_path)
+            with self.assertRaises(rol.LaunchRefused):
+                rol._verify_train_headroom_binding(
+                    mode="production",
+                    lambda_regime="scaled",
+                    plan_lambda=1.5e-4,
+                    factor=3.0,
+                    headroom=headroom_ok,
+                    expected_pool_file_sha256=headroom_ok["val128_pool_file_sha256"],
+                )
+
+    def test_round2_finding2_receipt_thresholds_factor_and_run_b_scout_identity(self) -> None:
+        from pilot_eval import attribution_units as au
+        from pilot_eval import rewire_checkpoint as rckpt
+        from pilot_eval import rewire_grpo_training as rgrpo
+        from pilot_eval import rewire_module as rm
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prod_draft = Path(__file__).resolve().parents[1] / ".scratch" / "sparse-rewiring-offline-grpo" / "launch-record-offgrpo-scaled-draft.yaml"
+            rec = yaml.safe_load(prod_draft.read_text(encoding="utf-8"))
+            rec["code_commit"] = "0" * 40
+            rec["executable_sha256"] = k2p.executable_code_sha256()
+            rec["pod_id"] = "pod-1"
+            rec["objective"]["l0_lambda"] = ogp.GOLD_MATCHED_LAMBDA
+            rec["routing"]["headroom_summary"] = str(root / "refs")
+            rec["inputs"]["artifact_root"] = str(root / "art")
+            rec["inputs"]["bundle"] = str(root / "bundle.json")
+            rec["inputs"]["model_dir"] = str(root / "base")
+            rec["inputs"]["work_dir"] = str(root)
+            rec["inputs"]["offline_grpo_adapter"] = str(root / "dense")
+            rec["inputs"]["val128_grpo_pool"] = str(root / "val.json")
+
+            base_dir = _tiny_qwen_model(root / "base", seed=22)
+            tok = AutoTokenizer.from_pretrained(str(base_dir))
+            pool_dir, _ = _build_offline_pool(root / "pool", tok, num_windows=2, prompts_per_window=4)
+            wins, pmeta = ogp.load_verified_offline_pool(pool_dir, require_full_512=False)
+
+            rec["mode"] = "rehearsal"
+            rec["data"].update({"total_questions": 8, "steps_per_epoch": 2, "prompts_per_step": 4, "prompts_per_mask": 2, "microbatch_draws": 2})
+            rec["training"].update({"steps": 2, "warmup_steps": 1, "freeze_after_step": 1})
+            rec["checkpoints"] = [0, 1, 2]
+            rec["cadences"].update({"validation_ce_every": 2, "gate_snapshot_every": 2, "settle": {"first": 1, "every": 1, "jaccard_min": 0.99, "expected_change_max": 0.02}})
+            rec["evaluation"]["cohort150"]["steps"] = [2]
+            rec["evaluation"]["eos_token_id"] = int(tok.eos_token_id)
+            rec["qualification"].update({"disposable_steps": 1, "greedy_questions": 1, "cached_vs_forced_rows": 1})
+
+            plan42 = rol._adapt_plan_for_local_model(
+                ogp.plan_from_pool(rec, "sparse-offgrpo-r1-scaled-s42", wins, pool_meta=pmeta, extra_inputs_sha256={"h": "1"}),
+                base_dir,
+            )
+            plan43 = rol._adapt_plan_for_local_model(
+                ogp.plan_from_pool(rec, "sparse-offgrpo-r1-scaled-s43", wins, pool_meta=pmeta, extra_inputs_sha256={"h": "1"}),
+                base_dir,
+            )
+            rec["mode"] = "production"
+
+            # Genuine completed s42 checkpoint with ONLY 2 binary survivors (< record survivor_min=4).
+            s42_dir = root / "s42_two_surv"
+            model = AutoModelForCausalLM.from_pretrained(str(base_dir))
+            rm.install(model, rank=1, seed=42, mask_init=1.0)
+            for m in rm.modules(model):
+                with torch.no_grad():
+                    m.rewire_log_alpha.fill_(-20.0)
+                    if m.layer == 0:
+                        m.rewire_log_alpha[:2].fill_(20.0)
+            ref_lp = rgrpo.precompute_base_log_probs(model, wins, pad_token_id=int(tok.pad_token_id), batch_size=4)
+            src = rgrpo.OfflinePoolWindowSource(wins, [s["ids"] for s in plan42["steps"]], ref_lp, prompts_per_mask=2)
+            base_sha = rol.frozen_base_hash_once(None, model_dir=base_dir, verify_bundle=False)()
+            rckpt.run_arm(
+                s42_dir,
+                plan42,
+                model_factory=lambda: model,
+                train=lambda m, p, sink: rgrpo.train_rewire_grpo(
+                    m, src, s42_dir, plan=p, d_const_tokens=float(pmeta["d_const_tokens"]),
+                    sink=sink, pad_token_id=int(tok.pad_token_id), model_context_limit=64,
+                    expected_base_sha256=base_sha, execution_kind="cpu-fixture", gradient_checkpointing=False,
+                ),
+                runtime_sha256="rt0",
+                code_commit=rec["code_commit"],
+            )
+            (s42_dir / "plan.json").write_bytes(json.dumps(plan42).encode("utf-8"))
+
+            headroom_doc = {
+                "schema": rol.HEADROOM_SCHEMA,
+                "val128_pool_file_sha256": "poolfile",
+                "val128_pool_sha256": "poolsha",
+                "base_model_sha256": "base",
+                "dense_adapter_sha256": "dense",
+                "tis_cap": 2.0,
+                "j_untuned": 0.1,
+                "j_dense": 0.1 + ogp.GOLD_VAL_CE_HEADROOM,
+                "delta_j_offgrpo": ogp.GOLD_VAL_CE_HEADROOM,
+                "gold_headroom": ogp.GOLD_VAL_CE_HEADROOM,
+                "headroom_ratio": 1.0,
+                "lambda_matched_ref": ogp.GOLD_MATCHED_LAMBDA,
+                "lambda_scaled": ogp.GOLD_MATCHED_LAMBDA,
+                "untuned_kl_k3": 0.0,
+                "dense_kl_k3": 0.01,
+                "greedy": {},
+            }
+            headroom_doc["summary_sha256"] = rol._canonical_sha256(headroom_doc)
+            au.seal_run(root / "refs", {"offline_grpo_headroom.json": headroom_doc})
+
+            # Craft self-consistent receipt with survivor_min=1 (claim 2 survivors == 'pass').
+            loose_receipt = rol.check_scout_gate(
+                s42_dir,
+                expected_plan=plan42,
+                require_exact_plan_sha=True,
+                expected_final_step=2,
+                expected_inputs_sha256=plan42["inputs"],
+                expected_code_commit=rec["code_commit"],
+                expected_executable_sha256=rec["executable_sha256"],
+                min_survivors=1,
+                max_survivors=40,
+                factor=3.0,
+                headroom_summary=root / "refs",
+                write_receipt=root / "loose_gate.json",
+            )
+            self.assertEqual(loose_receipt["decision"], "pass")
+            self.assertEqual(loose_receipt["survivor_count"], 2)
+
+            real_data = {
+                "arm_plans": {"sparse-offgrpo-r1-scaled-s42": plan42, "sparse-offgrpo-r1-scaled-s43": plan43},
+                "val_pool": {"file_sha256": "poolfile"},
+            }
+            # Direct verify_gate_receipt AND resolve_production_arms must refuse survivor_min=1 against record's min=4.
+            with self.assertRaises((ValueError, rol.LaunchRefused)):
+                rol.verify_gate_receipt(
+                    root / "loose_gate.json",
+                    expected_min_survivors=4,
+                    expected_max_survivors=40,
+                    expected_factor=3.0,
+                )
+            with self.assertRaises((ValueError, rol.LaunchRefused)):
+                rol.resolve_production_arms(
+                    rec,
+                    data=real_data,
+                    only_arm="sparse-offgrpo-r1-scaled-s43",
+                    gate_receipt=root / "loose_gate.json",
+                )
+
+            # Valid receipt built at record's [4, 40] correctly says trigger-run-b1-lower; Run B must refuse wrong seed (seed=43).
+            rec_b1 = json.loads(json.dumps(rec))
+            rec_b1["objective"]["lambda_regime"] = "run-b1-lower"
+            rec_b1["objective"]["l0_lambda"] = ogp.GOLD_MATCHED_LAMBDA / 3.0
+            rec_b1["routing"]["gate_receipt"] = str(root / "wrong_seed_b1.json")
+            wrong_seed_receipt = rol.build_gate_receipt(
+                arm="sparse-offgrpo-r1-scaled-s43",
+                seed=43,
+                survivor_count=2,
+                current_lambda=ogp.GOLD_MATCHED_LAMBDA,
+                run_id="run-0",
+                summary_sha256=headroom_doc["summary_sha256"],
+                arm_dir=s42_dir,
+                arm_plan_sha256=plan42["plan_sha256"],
+                training_complete_sha256="tc",
+                final_state_sha256="fs",
+            )
+            (root / "wrong_seed_b1.json").write_text(json.dumps(wrong_seed_receipt), encoding="utf-8")
+            with self.assertRaises((ValueError, rol.LaunchRefused)):
+                rol.resolve_production_arms(rec_b1, data=real_data, only_arm=None)
+
+    def test_round2_finding3_preflight_identity_and_resume_refuses_changed_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_root = root / "local"
+            volume_root = root / "volume"
+            local_root.mkdir()
+            volume_root.mkdir()
+
+            base_dir = _tiny_qwen_model(local_root / "base", seed=23)
+            tok = AutoTokenizer.from_pretrained(str(base_dir))
+            prompt_ids = tok.encode("Question: What is 2 + 3 ? Answer:", add_special_tokens=False)
+            good_ids = tok.encode("Reasoning step #### 5", add_special_tokens=False)
+            dense_dir = _create_dense_grpo_adapter_or_dir(base_dir, local_root / "dense", prompt_ids, good_ids)
+            pool_dir, _ = _build_offline_pool(volume_root / "pool", tok, num_windows=2, prompts_per_window=4)
+            val_pool_path = local_root / "val.json"
+            questions = [
+                {"id": "v0", "prompt": "Question: What is 2 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "5"},
+                {"id": "v1", "prompt": "Question: What is 4 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "7"},
+            ]
+            gen_pool.generate_val128_grpo_pool(
+                questions=questions,
+                generator=mock.MagicMock(
+                    generate_draws=lambda row, num_draws, seed: [
+                        {"text": f"Reasoning step #### {row['gold']}", "token_ids": list(good_ids), "stop_reason": "eos"}
+                        for _ in range(num_draws)
+                    ]
+                ),
+                out_path=val_pool_path,
+                draws_per_prompt=8,
+                seed=42,
+                model_id=str(base_dir),
+                model_sha256="tinybase",
+            )
+            art = local_root / "art"
+            art.mkdir()
+            (art / "tok.json").write_text((base_dir / "tokenizer.json").read_text())
+            (art / "gen.json").write_text(json.dumps({"eos_token_id": int(tok.eos_token_id)}))
+            bundle_path = art / "bundle.json"
+            bundle_path.write_text(json.dumps({"schema": "r", "files": [
+                {"role": "tokenizer:tokenizer.json", "path": "tok.json", "sha256": _sha256_file(art / "tok.json")},
+                {"role": "generation-config", "path": "gen.json", "sha256": _sha256_file(art / "gen.json")},
+            ]}))
+            draft_path = Path(__file__).resolve().parents[1] / ".scratch" / "sparse-rewiring-offline-grpo" / "launch-record-offgrpo-rehearsal-draft.yaml"
+            draft = yaml.safe_load(draft_path.read_text(encoding="utf-8"))
+            draft["arms"] = {"scout_r1_s42": {"run_id": "sparse-offgrpo-r1-rehearsal-s42", "rank": 1, "read_lr": 1.5e-3, "seed": 42}}
+            draft["data"].update({"total_questions": 8, "steps_per_epoch": 2, "prompts_per_step": 4, "prompts_per_mask": 2, "microbatch_draws": 2})
+            draft["training"].update({"steps": 4, "warmup_steps": 1, "freeze_after_step": 3})
+            draft["checkpoints"] = [0, 2, 3, 4]
+            draft["cadences"].update({"validation_ce_every": 2, "gate_snapshot_every": 2, "settle": {"first": 2, "every": 2, "jaccard_min": 0.99, "expected_change_max": 0.02}})
+            draft["evaluation"]["validation"]["questions"] = 2
+            draft["evaluation"]["cohort150"]["steps"] = [4]
+            draft["evaluation"]["eos_token_id"] = int(tok.eos_token_id)
+            draft["evaluation"]["cap"] = 16
+            draft["evaluation"]["batch_size"] = 2
+            draft["qualification"].update({"disposable_steps": 2, "greedy_questions": 1, "cached_vs_forced_rows": 2})
+            draft["inputs"]["offline_pool_dir"] = str(pool_dir)
+            draft["inputs"]["offline_grpo_adapter"] = str(dense_dir)
+            dfile = local_root / "d.yaml"
+            dfile.write_text(yaml.safe_dump(draft, sort_keys=False))
+            rpath = local_root / "r.json"
+            ogp.finalize_draft(
+                dfile, rpath, code_commit="0" * 40, executable_sha256=k2p.executable_code_sha256(),
+                pod_id="cpu-test-pod",
+                fill={
+                    "objective.l0_lambda": 1.5e-4, "routing.gate_receipt": "none",
+                    "routing.headroom_summary": str(rol.references_dir(volume_root) / "offline_grpo_headroom.json"),
+                    "inputs.artifact_root": str(art), "inputs.bundle": str(bundle_path),
+                    "inputs.model_dir": str(base_dir), "inputs.work_dir": str(local_root),
+                    "inputs.val128_grpo_pool": str(val_pool_path),
+                },
+            )
+            record = ogp.load_launch_record(rpath, code_commit="0" * 40, executable_sha256=k2p.executable_code_sha256())
+            run_id = rc.chain_run_id(record)
+
+            # Attempt 1: fail intentionally during references so preflight + qualification finish and save qualified_identity.
+            with (
+                mock.patch.object(rol, "_current_git_commit", return_value="0" * 40),
+                mock.patch.object(rol, "evaluate_offgrpo_references", side_effect=RuntimeError("stop-after-qual")),
+            ):
+                chain1 = rol.build_chain(
+                    record, local_root=local_root, volume_root=volume_root,
+                    pod_id="cpu-test-pod", volume_identity="sl-0", cpu_test_mode=True,
+                    exporter=lambda *args, **kwargs: {"repo": "stub", "verified": True, "revision": "1" * 40},
+                )
+                sum1 = chain1.run()
+            self.assertEqual(sum1["state"], "failed")
+            state_path = cc.run_root(volume_root, run_id) / cc.STATE_FILE
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+            q_ident = saved_state.get("qualified_identity")
+            self.assertIsInstance(q_ident, dict)
+            for key in ("runtime", "base_model_sha256", "pool_handoff_sha256", "val128_pool_file_sha256", "dense_adapter_sha256"):
+                self.assertIn(key, q_ident)
+
+            # Attempt 2 on fresh local_root with altered runtime version MUST refuse to reuse qualification!
+            local_root2 = root / "local2"
+            local_root2.mkdir()
+            orig_runtime = rol._CPUTestBackend.runtime
+            with (
+                mock.patch.object(rol, "_current_git_commit", return_value="0" * 40),
+                mock.patch.object(rol._CPUTestBackend, "runtime", lambda self: {**orig_runtime(self), "torch": "9.9.9-changed"}),
+            ):
+                chain2 = rol.build_chain(
+                    record, local_root=local_root2, volume_root=volume_root,
+                    pod_id="cpu-test-pod", volume_identity="sl-0", cpu_test_mode=True,
+                    exporter=lambda *args, **kwargs: {"repo": "stub", "verified": True, "revision": "1" * 40},
+                )
+                sum2 = chain2.run()
+            self.assertEqual(sum2["state"], "stopped")
+            self.assertIn("qualified", sum2["stop_reason"])
+
+
 if __name__ == "__main__":
     unittest.main()
