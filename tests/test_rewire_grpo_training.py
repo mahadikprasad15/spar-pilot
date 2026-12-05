@@ -434,6 +434,90 @@ class TestRewireGRPOTraining(unittest.TestCase):
                 z = hc.deterministic_gate(mod.rewire_log_alpha)
                 self.assertTrue(bool(((z == 0.0) | (z == 1.0)).all().item()))
 
+    def test_length_sorted_chunking_reduces_padding_and_matches_singleton(self) -> None:
+        torch.use_deterministic_algorithms(True)
+        model = _tiny_qwen2(seed=41, rank=1)
+        for mod in rm.modules(model):
+            with torch.no_grad():
+                mod.rewire_B_gate.fill_(0.02)
+                mod.rewire_B_up.fill_(-0.015)
+
+        # Build a skewed window alternating short (len 4) and long (len 28) completions.
+        prompt = [5, 6, 7]
+        win = []
+        for p_idx in range(4):
+            qid = f'skew:{p_idx}'
+            draws = []
+            for d_idx in range(8):
+                comp_len = 28 if (d_idx % 2 == 0) else 4
+                draws.append({
+                    'group_id': qid,
+                    'draw_index': d_idx,
+                    'draw_id': f'{qid}:draw:{d_idx}',
+                    'generated_token_ids': [10 + ((p_idx + d_idx + t) % 20) for t in range(comp_len)],
+                    'completion_mask': [1] * comp_len,
+                    'reward_v3': 1 if d_idx < 4 else 0,
+                    'capped': False,
+                    'stop_reason': 'eos',
+                    'origin': 'test-skew',
+                    'seed': d_idx,
+                })
+            win.append({'id': qid, 'prompt': qid, 'gold': '1', 'input_ids': list(prompt), 'draws': draws})
+
+        # Verify precompute_base_log_probs matches batch_size=1 and preserves key order.
+        ref_b1 = rgt.precompute_base_log_probs(model, [win], pad_token_id=0, batch_size=1)
+        ref_b4 = rgt.precompute_base_log_probs(model, [win], pad_token_id=0, batch_size=4)
+        self.assertEqual(list(ref_b1.keys()), list(ref_b4.keys()))
+        for did in ref_b1:
+            for a, b in zip(ref_b1[did], ref_b4[did]):
+                self.assertAlmostEqual(a, b, places=5)
+
+        # Verify evaluate_tis_surrogate matches batch_size=1 and pads strictly less than unsorted.
+        padded_tokens = 0
+        orig_pad = rgt._right_pad_sequences
+
+        def _counting_pad(items, *, pad_token_id, device):
+            nonlocal padded_tokens
+            ids, att, pos, spans = orig_pad(items, pad_token_id=pad_token_id, device=device)
+            padded_tokens += int((att == 0).sum().item())
+            return ids, att, pos, spans
+
+        ev_b1 = rgt.evaluate_tis_surrogate(model, [win], ref_b1, pad_token_id=0, batch_size=1)
+        rgt._right_pad_sequences = _counting_pad
+        try:
+            ev_b4 = rgt.evaluate_tis_surrogate(model, [win], ref_b1, pad_token_id=0, batch_size=4)
+        finally:
+            rgt._right_pad_sequences = orig_pad
+        self.assertAlmostEqual(ev_b1['tis_surrogate'], ev_b4['tis_surrogate'], places=5)
+        self.assertAlmostEqual(ev_b1['kl_k3'], ev_b4['kl_k3'], places=5)
+        # Sorted alternating [4, 28] chunks of 4 have 0 pad tokens (vs. 16 * 24 = 384 unsorted).
+        self.assertEqual(padded_tokens, 0)
+
+        # Verify backward_mask_group with microbatch_draws=4 matches microbatch_draws=1 gradients.
+        src = rgt.OfflinePoolWindowSource([win], [[q['id'] for q in win]], ref_b1, prompts_per_mask=4)
+        shapes = {m.layer: tuple(m.rewire_log_alpha.shape) for m in rm.modules(model)}
+        wb = src.get_window(1, model, hc.SharedMaskCache(seed=1042, group_size=4, device=torch.device('cpu')))
+
+        def _grads_for(mb: int) -> tuple[float, list[torch.Tensor]]:
+            cache = hc.SharedMaskCache(seed=1042, group_size=4, device=torch.device('cpu'))
+            rm.set_gate(model, cache.gate)
+            model.zero_grad(set_to_none=True)
+            cache.begin_step(1, len(wb.prompt_ids))
+            cache.draw_group(shapes, dtype=torch.float32)
+            st = rgt.backward_mask_group(
+                model, wb, p_start=0, p_end=len(wb.prompt_ids),
+                d_const_tokens=100.0, microbatch_draws=mb, pad_token_id=0,
+            )
+            cache.clear()
+            return st['pg_loss'], [p.grad.detach().clone() for p in model.parameters() if p.grad is not None]
+
+        loss_1, grads_1 = _grads_for(1)
+        loss_4, grads_4 = _grads_for(4)
+        self.assertAlmostEqual(loss_1, loss_4, places=5)
+        self.assertEqual(len(grads_1), len(grads_4))
+        for g1, g4 in zip(grads_1, grads_4):
+            self.assertTrue(torch.allclose(g1, g4, atol=1e-5, rtol=1e-4))
+
 
 if __name__ == '__main__':
     unittest.main()

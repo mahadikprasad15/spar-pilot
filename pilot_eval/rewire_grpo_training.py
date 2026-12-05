@@ -245,13 +245,14 @@ def precompute_base_log_probs(
     except ValueError:
         has_rewire = False
 
-    out: dict[str, list[float]] = {}
+    ordered = sorted(flat, key=lambda x: len(x[1]) + len(x[2]))
+    raw_out: dict[str, list[float]] = {}
     try:
         model.eval()
         ctx = rm.off(model) if has_rewire else _NullContext()
         with ctx, torch.inference_mode():
-            for start in range(0, len(flat), int(batch_size)):
-                chunk = flat[start:start + int(batch_size)]
+            for start in range(0, len(ordered), int(batch_size)):
+                chunk = ordered[start:start + int(batch_size)]
                 pairs = [(p, c) for _, p, c in chunk]
                 ids, att, pos, spans = _right_pad_sequences(pairs, pad_token_id=pad_token_id, device=device)
                 logits = model(input_ids=ids, attention_mask=att, position_ids=pos, use_cache=False).logits
@@ -259,10 +260,10 @@ def precompute_base_log_probs(
                 for (did, _, _), lp in zip(chunk, lps):
                     if not bool(torch.isfinite(lp).all().item()):
                         raise ValueError(f'nonfinite base log_prob for draw {did}')
-                    out[did] = [float(x) for x in lp.cpu().tolist()]
+                    raw_out[did] = [float(x) for x in lp.cpu().tolist()]
     finally:
         _restore_rng_and_modes(rng, modes)
-    return out
+    return {did: raw_out[did] for did, _, _ in flat}
 
 
 class _NullContext:
@@ -330,11 +331,12 @@ def evaluate_tis_surrogate(
     upper_clip_tok = 0
     low_rho_tok = 0
 
+    ordered = sorted(flat, key=lambda x: len(x[1]) + len(x[2]))
     try:
         model.eval()
         with torch.inference_mode():
-            for start in range(0, len(flat), int(batch_size)):
-                chunk = flat[start:start + int(batch_size)]
+            for start in range(0, len(ordered), int(batch_size)):
+                chunk = ordered[start:start + int(batch_size)]
                 pairs = [(p, c) for _, p, c, _, _ in chunk]
                 ids, att, pos, spans = _right_pad_sequences(pairs, pad_token_id=pad_token_id, device=device)
                 logits = model(input_ids=ids, attention_mask=att, position_ids=pos, use_cache=False).logits
@@ -416,8 +418,9 @@ def backward_mask_group(
     low_rho_tokens = 0
     active_tokens = 0
 
-    for start in range(0, len(items), int(microbatch_draws)):
-        chunk = items[start:start + int(microbatch_draws)]
+    ordered = sorted(items, key=lambda x: len(x[0]) + len(x[1]))
+    for start in range(0, len(ordered), int(microbatch_draws)):
+        chunk = ordered[start:start + int(microbatch_draws)]
         pairs = [(p, c) for p, c, _, _ in chunk]
         ids, att, pos, spans = _right_pad_sequences(pairs, pad_token_id=pad_token_id, device=device)
         logits = model(input_ids=ids, attention_mask=att, position_ids=pos, use_cache=False).logits
