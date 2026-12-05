@@ -32,7 +32,7 @@ PROGRESS_SCHEMA = 'spar.val128_grpo_pool.progress.v1'
 DEFAULT_RECIPE: dict[str, Any] = {
     'draws_per_prompt': 8,
     'cap_tokens': 1024,
-    'temperature': 0.6,
+    'temperature': 1.0,
     'top_p': 1.0,
     'top_k': 0,
     'repetition_penalty': 1.0,
@@ -76,7 +76,7 @@ class HFUntunedPoolGenerator:
         eos_token_id: int,
         pad_token_id: int | None = None,
         cap_tokens: int = 1024,
-        temperature: float = 0.6,
+        temperature: float = 1.0,
         top_p: float = 1.0,
         top_k: int = 0,
         repetition_penalty: float = 1.0,
@@ -100,10 +100,9 @@ class HFUntunedPoolGenerator:
     def generate_draws(self, row: Mapping[str, Any], *, num_draws: int, seed: int) -> list[dict[str, Any]]:
         import torch
 
-        prompt_ids = row.get('input_ids') or row.get('prompt_token_ids')
-        if prompt_ids is None:
-            prompt_ids = self.tokenizer.encode(str(row['prompt']), add_special_tokens=False)
-        prompt_ids = [int(t) for t in prompt_ids]
+        prompt_ids = extract_prompt_token_ids(row, self.tokenizer)
+        if not prompt_ids:
+            raise ValueError(f'question {row.get("id")!r}: could not extract non-empty prompt_ids')
         prompt_len = len(prompt_ids)
         input_tensor = torch.tensor([prompt_ids], dtype=torch.long, device=self.engine.device)
         attention_mask = torch.ones_like(input_tensor)
@@ -157,15 +156,37 @@ def _load_progress(progress_path: Path) -> dict[str, dict[str, Any]]:
     return done
 
 
-def _resolve_prompt_ids(row: Mapping[str, Any], generator: Any) -> list[int]:
-    if row.get('input_ids') is not None:
-        return [int(t) for t in row['input_ids']]
+def extract_prompt_token_ids(row: Mapping[str, Any], tokenizer: Any = None) -> list[int]:
+    """Extract prompt-only token IDs, never feeding supervised gold completions as prompt."""
     if row.get('prompt_token_ids') is not None:
-        return [int(t) for t in row['prompt_token_ids']]
-    tok = getattr(generator, 'tokenizer', None)
-    if tok is not None:
-        return [int(t) for t in tok.encode(str(row['prompt']), add_special_tokens=False)]
+        ids = [int(t) for t in row['prompt_token_ids']]
+        if row.get('prompt_tokens') is not None and len(ids) != int(row['prompt_tokens']):
+            raise ValueError(
+                f'question {row.get("id")!r}: prompt_token_ids len {len(ids)} != prompt_tokens {row["prompt_tokens"]}'
+            )
+        return ids
+    if row.get('input_ids') is not None:
+        raw_ids = list(row['input_ids'])
+        if 'prompt_tokens' in row and row['prompt_tokens'] is not None:
+            ptok = int(row['prompt_tokens'])
+            if not (0 < ptok <= len(raw_ids)):
+                raise ValueError(
+                    f'question {row.get("id")!r}: invalid prompt_tokens={ptok} for len(input_ids)={len(raw_ids)}'
+                )
+            return [int(t) for t in raw_ids[:ptok]]
+        if 'labels' in row:
+            raise ValueError(
+                f'question {row.get("id")!r}: row contains labels without prompt_tokens; '
+                'refusing supervised sequence containing gold completion'
+            )
+        return [int(t) for t in raw_ids]
+    if tokenizer is not None:
+        return [int(t) for t in tokenizer.encode(str(row['prompt']), add_special_tokens=False)]
     return []
+
+
+def _resolve_prompt_ids(row: Mapping[str, Any], generator: Any) -> list[int]:
+    return extract_prompt_token_ids(row, getattr(generator, 'tokenizer', None))
 
 
 def _build_question_item(
@@ -214,6 +235,7 @@ def _build_question_item(
         'group_id': qid,
         'prompt': str(row['prompt']),
         'input_ids': prompt_ids,
+        'prompt_tokens': len(prompt_ids),
         'gold': str(row['gold']),
         'draws': draws_out,
     }

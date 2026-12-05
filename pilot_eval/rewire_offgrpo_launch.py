@@ -92,7 +92,7 @@ def _sealed_copyfile_tree(src_dir: str | Path, dst_dir: str | Path) -> None:
 
 
 def base_hash_once_dir(model_dir: str | Path) -> str:
-    """Compute a deterministic content hash over all regular files in a local checkpoint directory."""
+    """Compute a deterministic content hash over all regular files in a checkpoint directory (for non-base adapters)."""
     mdir = Path(model_dir)
     if not mdir.is_dir():
         raise LaunchRefused(f'checkpoint directory does not exist: {mdir}')
@@ -102,6 +102,34 @@ def base_hash_once_dir(model_dir: str | Path) -> str:
         if p.is_file()
     }
     return _canonical_sha256(manifest)
+
+
+def frozen_base_hash_once(
+    backend: Any = None,
+    *,
+    model_dir: str | Path,
+    verify_bundle: bool = True,
+) -> Callable[[], str]:
+    """Return a cached callable yielding ``sft_backend.frozen_weight_hash`` for the pinned base model."""
+    if verify_bundle and backend is not None and hasattr(backend, 'bundle'):
+        return rl.base_hash_once(backend)
+
+    cache: dict[str, str] = {}
+
+    def _compute() -> str:
+        if 'sha' not in cache:
+            from transformers import AutoModelForCausalLM
+
+            mdl = AutoModelForCausalLM.from_pretrained(
+                str(model_dir),
+                local_files_only=True,
+                torch_dtype=torch.float32,
+                attn_implementation='eager',
+            )
+            cache['sha'] = sb.frozen_weight_hash(mdl, trained=rm.is_rewire_parameter)
+        return cache['sha']
+
+    return _compute
 
 
 def _load_bundle_for_record(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -131,6 +159,9 @@ def load_val128_grpo_pool(
     *,
     expected_sha256: str | None = None,
     expected_ids: Sequence[str] | None = None,
+    expected_prompt_ids: Mapping[str, Sequence[int]] | None = None,
+    require_qualified_recipe: bool = True,
+    require_prod_recipe: bool = False,
 ) -> dict[str, Any]:
     """Load and cryptographically verify a sealed ``val128_grpo_pool.json`` file."""
     pool_path = Path(path)
@@ -144,6 +175,31 @@ def load_val128_grpo_pool(
     raw = json.loads(pool_path.read_text(encoding='utf-8'))
     if raw.get('schema') != gen_pool.VAL128_GRPO_POOL_SCHEMA:
         raise ValueError(f'{pool_path}: unexpected schema {raw.get("schema")!r}')
+
+    if require_qualified_recipe:
+        recipe = raw.get('recipe')
+        if not isinstance(recipe, Mapping):
+            raise ValueError(f'{pool_path}: missing recipe mapping')
+        expected_recipe: dict[str, Any] = {
+            'draws_per_prompt': 8,
+            'temperature': 1.0,
+            'top_p': 1.0,
+            'top_k': 0,
+            'repetition_penalty': 1.0,
+            'scorer': 'flexible-v3',
+        }
+        if require_prod_recipe:
+            expected_recipe['cap_tokens'] = 1024
+        for key, want in expected_recipe.items():
+            got = recipe.get(key)
+            if isinstance(want, float):
+                ok = got is not None and not isinstance(got, bool) and math.isclose(
+                    float(got), want, rel_tol=1e-9, abs_tol=1e-12
+                )
+            else:
+                ok = (got == want and type(got) is type(want))
+            if not ok:
+                raise ValueError(f'{pool_path}: recipe.{key}={got!r}, expected {want!r}')
 
     windows = raw.get('windows')
     if not isinstance(windows, list) or not windows:
@@ -171,9 +227,18 @@ def load_val128_grpo_pool(
         if not qid:
             raise ValueError(f'{pool_path}: item {idx} missing id/group_id')
         seen_ids.append(qid)
-        prompt_ids = item.get('input_ids') if item.get('input_ids') is not None else item.get('prompt_token_ids')
-        if not isinstance(prompt_ids, list) or not prompt_ids:
-            raise ValueError(f'{pool_path}: item {qid} missing input_ids/prompt_token_ids')
+        prompt_ids = gen_pool.extract_prompt_token_ids(item)
+        if not prompt_ids:
+            raise ValueError(f'{pool_path}: item {qid} missing prompt input_ids')
+        if expected_prompt_ids is not None:
+            if qid not in expected_prompt_ids:
+                raise ValueError(f'{pool_path}: item {qid} not in expected validation prompts')
+            want_pids = [int(t) for t in expected_prompt_ids[qid]]
+            if prompt_ids != want_pids:
+                raise ValueError(
+                    f'{pool_path}: item {qid} prompt input_ids len={len(prompt_ids)} differ from '
+                    f'frozen prompt-only len={len(want_pids)} (possible gold-completion contamination)'
+                )
         draws = item.get('draws')
         if not isinstance(draws, list) or not draws:
             raise ValueError(f'{pool_path}: item {qid} missing draws')
@@ -194,7 +259,8 @@ def load_val128_grpo_pool(
             norm_draws.append(norm_draw)
         norm_item = dict(item)
         norm_item['id'] = qid
-        norm_item['input_ids'] = [int(t) for t in prompt_ids]
+        norm_item['input_ids'] = prompt_ids
+        norm_item['prompt_tokens'] = len(prompt_ids)
         norm_item['draws'] = norm_draws
         normalized_windows.append(norm_item)
 
@@ -346,7 +412,7 @@ def _evaluate_offgrpo_references_impl(
                     eos_token_id=int(eos_token_id),
                     cap=int(cap),
                     batch_size=int(batch_size),
-                    final_step=int(final_step),
+                    final_step=step_num,
                     mode=mode,
                 )
                 greedy_metrics[name]['cohort150_accuracy'] = gc150['scores']['accuracy']
@@ -457,6 +523,23 @@ def verify_headroom_summary(
 
 # --- Two-sided scout gate routing (OG-D3) -----------------------------------------------------------
 
+def _arm_by_seed(record: Mapping[str, Any], seed: int) -> str | None:
+    for arm, cfg in record.get('arms', {}).items():
+        if int(cfg['seed']) == int(seed):
+            return str(arm)
+    return None
+
+
+def chain_record(record: Mapping[str, Any], *, only_arm: str | None = None) -> dict[str, Any]:
+    """Scope chain ``run_id`` and ``arms`` to ``only_arm`` when executing one production arm."""
+    base_id = rc.chain_run_id(record)
+    if only_arm is not None:
+        if only_arm not in record['arms']:
+            raise LaunchRefused(f'unknown --only-arm {only_arm!r}; valid arms: {list(record["arms"])}')
+        return dict(record, arms={only_arm: record['arms'][only_arm]}, run_id=f'{base_id}-{only_arm}')
+    return dict(record, run_id=base_id)
+
+
 def build_gate_receipt(
     *,
     arm: str,
@@ -467,6 +550,16 @@ def build_gate_receipt(
     min_survivors: int = ogp.SURVIVOR_MIN,
     max_survivors: int = ogp.SURVIVOR_MAX,
     factor: float = ogp.CONDITIONAL_LAMBDA_FACTOR,
+    seed: int = 42,
+    arm_dir: str | Path | None = None,
+    arm_plan_sha256: str | None = None,
+    training_complete_sha256: str | None = None,
+    arm_evidence_complete_sha256: str | None = None,
+    final_step: int | None = None,
+    final_state_sha256: str | None = None,
+    inputs_sha256: Mapping[str, Any] | None = None,
+    code_commit: str | None = None,
+    executable_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Create a cryptographically self-sealed scout gate receipt encoding ``[4, 40]`` routing."""
     gate = ogp.classify_scout_gate(
@@ -489,6 +582,7 @@ def build_gate_receipt(
     receipt: dict[str, Any] = {
         'schema': GATE_RECEIPT_SCHEMA,
         'arm': str(arm),
+        'seed': int(seed),
         'run_id': str(run_id),
         'summary_sha256': str(summary_sha256),
         'survivor_count': int(survivor_count),
@@ -499,8 +593,118 @@ def build_gate_receipt(
         'decision': decision,
         'authorized_next_arm': authorized_next_arm,
         'next_lambda': float(gate['next_lambda']),
+        'arm_dir': str(Path(arm_dir).resolve()) if arm_dir is not None else None,
+        'arm_plan_sha256': arm_plan_sha256,
+        'training_complete_sha256': training_complete_sha256,
+        'arm_evidence_complete_sha256': arm_evidence_complete_sha256,
+        'final_step': int(final_step) if final_step is not None else None,
+        'final_state_sha256': final_state_sha256,
+        'inputs_sha256': dict(inputs_sha256) if inputs_sha256 is not None else None,
+        'code_commit': code_commit,
+        'executable_sha256': executable_sha256,
     }
     receipt['receipt_sha256'] = _canonical_sha256(receipt)
+    return receipt
+
+
+def check_scout_gate(
+    arm_dir: str | Path,
+    *,
+    expected_plan: Mapping[str, Any] | None = None,
+    require_exact_plan_sha: bool = False,
+    expected_final_step: int | None = None,
+    expected_inputs_sha256: Mapping[str, Any] | None = None,
+    expected_code_commit: str | None = None,
+    expected_executable_sha256: str | None = None,
+    min_survivors: int = ogp.SURVIVOR_MIN,
+    max_survivors: int = ogp.SURVIVOR_MAX,
+    factor: float = ogp.CONDITIONAL_LAMBDA_FACTOR,
+    headroom_summary: str | Path | None = None,
+    summary_sha256: str | None = None,
+    run_id: str | None = None,
+    write_receipt: str | Path | None = None,
+) -> dict[str, Any]:
+    """Independently verify a completed scout arm's checkpoint & gate survivors, then build its bound receipt."""
+    from safetensors.torch import load_file
+
+    root = Path(arm_dir)
+    ev_dir = root / rc.ARM_EVIDENCE_DIR
+    ev_seal_sha = None
+    if (ev_dir / 'complete.json').is_file():
+        au.verify_run(ev_dir)
+        rc.restore_arm_evidence(root)
+        ev_seal_sha = file_hash(ev_dir / 'complete.json')
+
+    plan_path = root / 'plan.json'
+    arm_seal_path = root / rckpt.ARM_SEAL
+    if not plan_path.is_file() or not arm_seal_path.is_file():
+        raise LaunchRefused(f'{root}: missing plan.json or {rckpt.ARM_SEAL} (incomplete scout arm)')
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    arm_seal = json.loads(arm_seal_path.read_text(encoding='utf-8'))
+
+    if expected_plan is not None:
+        if plan.get('arm') != expected_plan.get('arm') or int(plan['seed']) != int(expected_plan['seed']):
+            raise LaunchRefused(
+                f'{root}: plan arm/seed {(plan.get("arm"), plan.get("seed"))} != expected '
+                f'{(expected_plan.get("arm"), expected_plan.get("seed"))}'
+            )
+        if require_exact_plan_sha and plan.get('plan_sha256') != expected_plan.get('plan_sha256'):
+            raise LaunchRefused(f'{root}: plan_sha256 differs from expected registered plan')
+
+    if expected_code_commit is not None and arm_seal.get('code_commit') != expected_code_commit:
+        raise LaunchRefused(f'{root}: arm code_commit differs from {expected_code_commit}')
+    if expected_executable_sha256 is not None and plan.get('executable_sha256') != expected_executable_sha256:
+        raise LaunchRefused(f'{root}: arm executable_sha256 differs from {expected_executable_sha256}')
+    if expected_inputs_sha256 is not None and plan.get('inputs') != dict(expected_inputs_sha256):
+        raise LaunchRefused(f'{root}: arm inputs digest mismatch vs current launch record')
+
+    rckpt.verify_arm(root, plan, runtime_sha256=arm_seal.get('runtime_sha256'), code_commit=arm_seal.get('code_commit'))
+    final_step = int(expected_final_step if expected_final_step is not None else plan['checkpoints'][-1])
+    state_path = rckpt.checkpoint_dir(root, final_step) / rckpt.STATE_FILE
+    if not state_path.is_file():
+        raise LaunchRefused(f'{root}: missing final checkpoint state {state_path}')
+
+    tensors = load_file(str(state_path))
+    la_map = {int(k.split('.')[2]): t for k, t in tensors.items() if k.endswith('.rewire_log_alpha')}
+    hc_cfg = plan['settings']['hard_concrete']
+    counts = hc.count_gates(
+        la_map,
+        frozen=True,
+        beta=float(hc_cfg['beta']),
+        gamma=float(hc_cfg['gamma']),
+        zeta=float(hc_cfg['zeta']),
+    )
+    survivors_n = int(counts['total']['binary_survivors'])
+
+    resolved_summary_sha = summary_sha256 or ''
+    if headroom_summary is not None:
+        headroom_info = verify_headroom_summary(headroom_summary)
+        resolved_summary_sha = headroom_info['summary_sha256']
+
+    receipt = build_gate_receipt(
+        arm=str(plan['arm']),
+        survivor_count=survivors_n,
+        current_lambda=float(plan['settings']['objective']['l0_lambda']),
+        run_id=str(run_id or plan['run_id']),
+        summary_sha256=resolved_summary_sha,
+        min_survivors=int(min_survivors),
+        max_survivors=int(max_survivors),
+        factor=float(factor),
+        seed=int(plan['seed']),
+        arm_dir=root,
+        arm_plan_sha256=str(plan['plan_sha256']),
+        training_complete_sha256=file_hash(arm_seal_path),
+        arm_evidence_complete_sha256=ev_seal_sha,
+        final_step=final_step,
+        final_state_sha256=file_hash(state_path),
+        inputs_sha256=plan.get('inputs'),
+        code_commit=arm_seal.get('code_commit'),
+        executable_sha256=plan.get('executable_sha256'),
+    )
+    if write_receipt is not None:
+        out_p = Path(write_receipt)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     return receipt
 
 
@@ -509,8 +713,18 @@ def verify_gate_receipt(
     *,
     expected_lambda: float | None = None,
     expected_run_id: str | None = None,
+    expected_summary_sha256: str | None = None,
+    expected_plan: Mapping[str, Any] | None = None,
+    require_exact_plan_sha: bool = False,
+    expected_final_step: int | None = None,
+    expected_inputs_sha256: Mapping[str, Any] | None = None,
+    expected_code_commit: str | None = None,
+    expected_executable_sha256: str | None = None,
+    scout_arm_dir: str | Path | None = None,
+    headroom_summary: str | Path | None = None,
+    require_completed_arm: bool = False,
 ) -> dict[str, Any]:
-    """Verify integrity and gate classification of a scout gate receipt."""
+    """Verify integrity, gate classification, and optional live-arm binding of a scout gate receipt."""
     if isinstance(path_or_dict, Mapping):
         receipt = dict(path_or_dict)
         label = '<receipt-dict>'
@@ -549,7 +763,47 @@ def verify_gate_receipt(
         )
     if expected_run_id is not None and receipt.get('run_id') != expected_run_id:
         raise ValueError(f'{label}: run_id {receipt.get("run_id")!r} != expected {expected_run_id!r}')
+    if expected_summary_sha256 is not None and receipt.get('summary_sha256') != expected_summary_sha256:
+        raise ValueError(f'{label}: summary_sha256 mismatch')
+
+    if require_completed_arm:
+        target_dir = scout_arm_dir if scout_arm_dir is not None else receipt.get('arm_dir')
+        if not target_dir or not receipt.get('arm_plan_sha256') or not receipt.get('training_complete_sha256') or not receipt.get('final_state_sha256'):
+            raise LaunchRefused(
+                f'{label}: receipt lacks completed scout arm cryptographic bindings (arm_dir/plan/seal/state)'
+            )
+        live = check_scout_gate(
+            target_dir,
+            expected_plan=expected_plan,
+            require_exact_plan_sha=require_exact_plan_sha,
+            expected_final_step=expected_final_step,
+            expected_inputs_sha256=expected_inputs_sha256,
+            expected_code_commit=expected_code_commit,
+            expected_executable_sha256=expected_executable_sha256,
+            min_survivors=int(receipt['survivor_min']),
+            max_survivors=int(receipt['survivor_max']),
+            factor=float(receipt['conditional_lambda_factor']),
+            headroom_summary=headroom_summary,
+            summary_sha256=receipt.get('summary_sha256'),
+            run_id=receipt.get('run_id'),
+        )
+        for key in (
+            'arm', 'seed', 'arm_plan_sha256', 'training_complete_sha256', 'final_state_sha256',
+            'survivor_count', 'decision', 'current_lambda', 'inputs_sha256', 'summary_sha256',
+        ):
+            if live.get(key) != receipt.get(key):
+                raise LaunchRefused(f'{label}: live scout arm {key} differs from gate receipt')
+        return live
+
     return receipt
+
+
+def _is_gated_next_arm(canonical: str, record: Mapping[str, Any] | None = None) -> bool:
+    if canonical in ('r1_s43', 'r1_s42_b1', 'r1_s42_b2') or canonical.endswith('-s43'):
+        return True
+    if record is not None and canonical in record.get('arms', {}) and int(record['arms'][canonical]['seed']) == 43:
+        return True
+    return False
 
 
 def resolve_arm_order(
@@ -557,22 +811,28 @@ def resolve_arm_order(
     *,
     gate_receipt: Mapping[str, Any] | str | Path | None = None,
     available_arms: Sequence[str] | None = None,
+    record: Mapping[str, Any] | None = None,
 ) -> str:
-    """Resolve and gate-authorize the arm requested for execution (OG-D3, OG-D4)."""
+    """Resolve and gate-authorize a requested arm identifier (supports production & alias names)."""
     if available_arms and requested_arm in available_arms:
+        canonical = requested_arm
+    elif record is not None and requested_arm in record.get('arms', {}):
         canonical = requested_arm
     else:
         canonical = ARM_ALIASES.get(requested_arm, requested_arm)
 
-    if canonical in ('scout_r1_s42',) or (available_arms and canonical == available_arms[0] and canonical not in ('r1_s43', 'r1_s42_b1', 'r1_s42_b2')):
-        return canonical
-
-    if canonical in ('r1_s43', 'r1_s42_b1', 'r1_s42_b2'):
+    if _is_gated_next_arm(canonical, record=record):
         if gate_receipt is None:
             raise ValueError(f'arm {canonical!r} requires a verified scout gate receipt')
         verified = verify_gate_receipt(gate_receipt)
         authorized = verified['authorized_next_arm']
-        if canonical != authorized:
+        if canonical in ('r1_s42_b1', 'r1_s42_b2'):
+            if canonical != authorized:
+                raise ValueError(
+                    f'arm {canonical!r} is refused by scout gate decision {verified["decision"]!r} '
+                    f'(authorized={authorized!r}, survivors={verified["survivor_count"]})'
+                )
+        elif verified['decision'] != 'pass':
             raise ValueError(
                 f'arm {canonical!r} is refused by scout gate decision {verified["decision"]!r} '
                 f'(authorized={authorized!r}, survivors={verified["survivor_count"]})'
@@ -580,6 +840,85 @@ def resolve_arm_order(
         return canonical
 
     return canonical
+
+
+def resolve_production_arms(
+    record: Mapping[str, Any],
+    *,
+    data: Mapping[str, Any],
+    only_arm: str | None = None,
+    gate_receipt: Mapping[str, Any] | str | Path | None = None,
+    scout_arm_dir: str | Path | None = None,
+    headroom_summary: str | Path | None = None,
+) -> list[str]:
+    """Enforce OG-D3 / OG-D4 on every production entry point: seed 42 first, seed 43 & Run B strictly gated."""
+    arms = list(record['arms'].keys())
+    if only_arm is not None and only_arm not in record['arms']:
+        raise LaunchRefused(f'unknown --only-arm {only_arm!r}; valid arms: {arms}')
+
+    if record['mode'] == 'rehearsal':
+        return [only_arm] if only_arm is not None else arms
+
+    s42 = _arm_by_seed(record, 42)
+    s43 = _arm_by_seed(record, 43)
+    if s42 is None or s43 is None:
+        raise LaunchRefused('production OG-D4 requires both seed-42 and seed-43 arms')
+
+    regime = str(record['objective']['lambda_regime'])
+    resolved_headroom = headroom_summary or record['routing']['headroom_summary']
+    final_step = int(record['training']['steps'])
+    lam = float(record['objective']['l0_lambda'])
+
+    if regime in ('run-b1-lower', 'run-b2-higher'):
+        routing_gate = record['routing'].get('gate_receipt')
+        if not routing_gate or routing_gate == 'none':
+            raise LaunchRefused(f'regime {regime!r} requires routing.gate_receipt from verified Run A seed 42')
+        expected_decision = 'trigger-run-b1-lower' if regime == 'run-b1-lower' else 'trigger-run-b2-higher'
+        verified_b_gate = verify_gate_receipt(
+            routing_gate,
+            expected_final_step=final_step,
+            expected_inputs_sha256=data['arm_plans'][s42].get('inputs'),
+            expected_code_commit=record['code_commit'],
+            expected_executable_sha256=record['executable_sha256'],
+            headroom_summary=resolved_headroom,
+            require_completed_arm=True,
+        )
+        if verified_b_gate['decision'] != expected_decision:
+            raise LaunchRefused(
+                f'regime {regime!r} refused by Run A seed-42 gate decision {verified_b_gate["decision"]!r}'
+            )
+        if not math.isclose(lam, float(verified_b_gate['next_lambda']), rel_tol=1e-9, abs_tol=1e-12):
+            raise LaunchRefused(
+                f'objective.l0_lambda ({lam}) differs from Run A gate next_lambda ({verified_b_gate["next_lambda"]})'
+            )
+
+    if only_arm is None or only_arm == s42:
+        return [s42]
+
+    # Running seed-43 replication strictly requires a completed, bound seed-42 scout receipt with decision == 'pass'.
+    if gate_receipt is None:
+        raise LaunchRefused(
+            f'running production {only_arm!r} requires a verified gate receipt from completed {s42!r}'
+        )
+    verified_s42 = verify_gate_receipt(
+        gate_receipt,
+        expected_lambda=lam,
+        expected_plan=data['arm_plans'][s42],
+        require_exact_plan_sha=True,
+        expected_final_step=final_step,
+        expected_inputs_sha256=data['arm_plans'][s42].get('inputs'),
+        expected_code_commit=record['code_commit'],
+        expected_executable_sha256=record['executable_sha256'],
+        scout_arm_dir=scout_arm_dir,
+        headroom_summary=resolved_headroom,
+        require_completed_arm=True,
+    )
+    if verified_s42['decision'] != 'pass':
+        raise LaunchRefused(
+            f'production {s43!r} refused by scout {s42!r} gate decision {verified_s42["decision"]!r} '
+            f'(survivors={verified_s42["survivor_count"]})'
+        )
+    return [s43]
 
 
 # --- Qualification suite ----------------------------------------------------------------------------
@@ -597,6 +936,7 @@ class OffGRPOQualification:
         val_pool_windows: Sequence[Sequence[Mapping[str, Any]]],
         arm_plans: Mapping[str, Mapping[str, Any]],
         local_root: Path,
+        base_hash_fn: Callable[[], str] | None = None,
         cpu_test_mode: bool = False,
     ) -> None:
         self.record = dict(record)
@@ -607,6 +947,11 @@ class OffGRPOQualification:
         self.arm_plans = arm_plans
         self.local_root = Path(local_root)
         self.cpu_test_mode = bool(cpu_test_mode)
+        self.base_hash_fn = base_hash_fn or frozen_base_hash_once(
+            backend,
+            model_dir=self.record['inputs']['model_dir'],
+            verify_bundle=(not self.cpu_test_mode and hasattr(backend, 'bundle')),
+        )
 
     def _fresh_rewired_model(self, *, rank: int = 1, seed: int = 42) -> Any:
         from transformers import AutoModelForCausalLM
@@ -852,7 +1197,7 @@ class OffGRPOQualification:
 
         pad_id = self._pad_id()
         d_const = float(self.pool_meta['d_const_tokens'])
-        exp_sha = None if self.cpu_test_mode else base_hash_once_dir(self.record['inputs']['model_dir'])
+        exp_sha = self.base_hash_fn()
         exec_kind = 'cpu-fixture' if self.cpu_test_mode else 'real-cuda'
         grad_ckpt = not self.cpu_test_mode
         limit = self._model_context_limit()
@@ -973,9 +1318,22 @@ def _decode_fn(model_dir: str | Path) -> Callable[[Sequence[int]], str]:
     return lambda ids: tok.decode(list(ids), skip_special_tokens=True)
 
 
-def load_offgrpo_inputs(record: Mapping[str, Any], *, cpu_test_mode: bool = False) -> dict[str, Any]:
+def _encode_fn(model_dir: str | Path) -> Callable[[str], list[int]]:
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    return lambda prompt: [int(t) for t in tok(str(prompt), add_special_tokens=False)['input_ids']]
+
+
+def load_offgrpo_inputs(
+    record: Mapping[str, Any],
+    *,
+    cpu_test_mode: bool = False,
+    encode: Callable[[str], Sequence[int]] | None = None,
+) -> dict[str, Any]:
     """Load and verify Offline-GRPO pool, val128 pool, bundle, dense adapter, and frozen arm plans."""
     inputs = record['inputs']
+    artifact_root = Path(inputs['artifact_root'])
     bundle = _load_bundle_for_record(record)
     is_prod = record['mode'] == 'production'
 
@@ -985,8 +1343,32 @@ def load_offgrpo_inputs(record: Mapping[str, Any], *, cpu_test_mode: bool = Fals
         require_full_512=bool(is_prod or int(record['data']['total_questions']) == 512),
     )
 
+    expected_val_ids: list[str] | None = None
+    expected_prompt_ids: dict[str, list[int]] | None = None
+    if is_prod:
+        gold_val_items = rb.check_validation(
+            bundle, artifact_root, questions=record['evaluation']['validation']['questions']
+        )
+        expected_val_ids = [str(i['id']) for i in gold_val_items]
+        expected_prompt_ids = {
+            str(i['id']): gen_pool.extract_prompt_token_ids(i) for i in gold_val_items
+        }
+    else:
+        val_entry = next((e for e in bundle.get('files', []) if e.get('role') == 'validation:items'), None)
+        if val_entry is not None:
+            vitems = json.loads((artifact_root / val_entry['path']).read_text(encoding='utf-8'))
+            if vitems and all(('prompt_token_ids' in r or 'input_ids' in r) for r in vitems):
+                expected_val_ids = [str(r['id']) for r in vitems]
+                expected_prompt_ids = {str(r['id']): gen_pool.extract_prompt_token_ids(r) for r in vitems}
+
     val_pool_path = Path(inputs['val128_grpo_pool'])
-    val_pool = load_val128_grpo_pool(val_pool_path)
+    val_pool = load_val128_grpo_pool(
+        val_pool_path,
+        expected_ids=expected_val_ids,
+        expected_prompt_ids=expected_prompt_ids,
+        require_qualified_recipe=True,
+        require_prod_recipe=is_prod,
+    )
     val_questions = {
         str(item['id']): {'prompt_ids': list(item['input_ids']), 'gold': str(item['gold'])}
         for item in val_pool['windows']
@@ -1006,8 +1388,9 @@ def load_offgrpo_inputs(record: Mapping[str, Any], *, cpu_test_mode: bool = Fals
     cohort150_questions = None
     cohort150_question_ids = None
     if is_prod:
-        c150_items = rb.check_cohort150(bundle, Path(inputs['artifact_root']))
-        cohort150_questions, cohort150_question_ids = rl.cohort150_questions(c150_items)
+        c150_items = rb.check_cohort150(bundle, artifact_root)
+        enc = encode or _encode_fn(inputs['model_dir'])
+        cohort150_questions, cohort150_question_ids = rl.cohort150_questions(c150_items, enc)
 
     extra_sha = {
         'val128_grpo_pool_file_sha256': val_pool['file_sha256'],
@@ -1075,8 +1458,10 @@ def build_chain(
     local_root: str | Path,
     volume_root: str | Path,
     pod_id: str | None = None,
+    current_pod: str | None = None,
     only_arm: str | None = None,
     gate_receipt: Mapping[str, Any] | str | Path | None = None,
+    scout_arm_dir: str | Path | None = None,
     headroom_summary: str | Path | None = None,
     stop_pod: bool = False,
     cpu_test_mode: bool = False,
@@ -1085,15 +1470,8 @@ def build_chain(
     volume_identity: str | None = None,
 ) -> cc.Chain:
     """Build the complete ``c_attribution_chain.Chain`` for Offline GRPO sparse rewiring."""
-    del headroom_summary  # verified cleanly when references stage runs or pre-sealed
     local = Path(local_root)
     volume = Path(volume_root)
-    crec = rl.chain_record(dict(record))
-    if only_arm is not None:
-        resolved_arm = resolve_arm_order(only_arm, gate_receipt=gate_receipt, available_arms=list(record['arms']))
-        arms = [resolved_arm]
-    else:
-        arms = list(record['arms'])
 
     device = 'cpu' if cpu_test_mode else 'cuda'
     backend: Any = (
@@ -1101,7 +1479,22 @@ def build_chain(
         if cpu_test_mode
         else rc.RewireBackend(dict(record), volume, device=device)
     )
-    data = load_offgrpo_inputs(record, cpu_test_mode=cpu_test_mode)
+    data = load_offgrpo_inputs(
+        record,
+        cpu_test_mode=cpu_test_mode,
+        encode=getattr(backend, 'encode', None),
+    )
+    arms = resolve_production_arms(
+        record,
+        data=data,
+        only_arm=only_arm,
+        gate_receipt=gate_receipt,
+        scout_arm_dir=scout_arm_dir,
+        headroom_summary=headroom_summary,
+    )
+    scoped_only = arms[0] if len(arms) == 1 and len(record['arms']) > 1 else only_arm
+    crec = chain_record(dict(record), only_arm=scoped_only)
+
     pad_id = _resolve_pad_token_id(record['inputs']['model_dir'], record['evaluation']['eos_token_id'])
     eos_id = int(record['evaluation']['eos_token_id'])
     decode = _decode_fn(record['inputs']['model_dir'])
@@ -1110,7 +1503,11 @@ def build_chain(
     ctx_limit = int(getattr(model_cfg, 'max_position_embeddings', 32768))
     rt_sha = _hash(backend.runtime())
     code_commit = str(record['code_commit'])
-    exp_base_sha = None if cpu_test_mode else base_hash_once_dir(record['inputs']['model_dir'])
+    base_hash_fn = frozen_base_hash_once(
+        backend,
+        model_dir=record['inputs']['model_dir'],
+        verify_bundle=(not cpu_test_mode and hasattr(backend, 'bundle')),
+    )
     exec_kind = 'cpu-fixture' if cpu_test_mode else 'real-cuda'
     grad_ckpt = not cpu_test_mode
 
@@ -1149,6 +1546,7 @@ def build_chain(
             val_pool_windows=[data['val_pool']['windows']],
             arm_plans=data['arm_plans'],
             local_root=local,
+            base_hash_fn=base_hash_fn,
             cpu_test_mode=cpu_test_mode,
         )
         return qual.run(local / rc.QUALIFICATION_DIR)
@@ -1240,7 +1638,7 @@ def build_chain(
                     sink=sink,
                     pad_token_id=pad_id,
                     model_context_limit=ctx_limit,
-                    expected_base_sha256=exp_base_sha,
+                    expected_base_sha256=base_hash_fn(),
                     execution_kind=exec_kind,
                     gradient_checkpointing=grad_ckpt,
                     val_fn=_val_fn,
@@ -1250,22 +1648,28 @@ def build_chain(
             )
 
             final_step = int(record['training']['steps'])
+            (arm_dir / 'plan.json').write_bytes(au._encode(plan))
             final_surv_path = arm_dir / 'masks' / f'step-{final_step}' / f'{final_step}.json'
             shutil.copyfile(final_surv_path, arm_dir / 'survivors.json')
             surv_data = json.loads(final_surv_path.read_text(encoding='utf-8'))
             survivors_n = int(surv_data['counts']['total']['binary_survivors'])
 
-            receipt = build_gate_receipt(
-                arm=arm_name,
-                survivor_count=survivors_n,
-                current_lambda=float(plan['settings']['objective']['l0_lambda']),
-                run_id=crec['run_id'],
-                summary_sha256=headroom['summary_sha256'],
+            receipt = check_scout_gate(
+                arm_dir,
+                expected_plan=plan,
+                require_exact_plan_sha=True,
+                expected_final_step=final_step,
+                expected_inputs_sha256=plan.get('inputs'),
+                expected_code_commit=code_commit,
+                expected_executable_sha256=plan.get('executable_sha256'),
                 min_survivors=int(record['objective']['survivor_min']),
                 max_survivors=int(record['objective']['survivor_max']),
                 factor=float(record['objective']['conditional_lambda_factor']),
+                summary_sha256=headroom['summary_sha256'],
+                run_id=crec['run_id'],
+                write_receipt=arm_dir / 'gate_receipt.json',
             )
-            (arm_dir / 'gate_receipt.json').write_bytes(au._encode(receipt))
+            survivors_n = int(receipt['survivor_count'])
 
             ev_dir = arm_dir / rc.ARM_EVIDENCE_DIR
             ev_files: dict[str, Any] = {'plan.json': dict(plan)}
@@ -1390,13 +1794,14 @@ def build_chain(
         stages[f'train:{arm}'] = _make_train(arm)
         stages[f'eval:{arm}'] = _make_eval(arm)
 
+    observed_pod = current_pod if current_pod is not None else pod_id
     return cc.Chain(
         crec,
         local_root=local,
         volume=volume,
         stages=stages,
-        volume_identity=volume_identity or record['volume_identity'],
-        current_pod=pod_id or record['pod_id'],
+        volume_identity=volume_identity,
+        current_pod=observed_pod,
         stage_order=stage_order,
         stop_pod=stop_pod,
         exporter=exporter,
@@ -1419,6 +1824,7 @@ def seal_offgrpo_draft(
     headroom_summary: str,
     l0_lambda: float | None = None,
     gate_receipt: str | None = None,
+    scout_arm_dir: str | None = None,
     pod_id: str | None = None,
     code_identity: Mapping[str, Any] | None = None,
 ) -> Path:
@@ -1436,7 +1842,16 @@ def seal_offgrpo_draft(
     elif regime in ('run-b1-lower', 'run-b2-higher'):
         if not gate_receipt or gate_receipt == 'none':
             raise LaunchRefused(f'sealing regime {regime!r} requires --gate-receipt from verified scout')
-        verified_gate = verify_gate_receipt(gate_receipt, expected_lambda=calibrated_lam)
+        verified_gate = verify_gate_receipt(
+            gate_receipt,
+            expected_lambda=calibrated_lam,
+            expected_summary_sha256=headroom['summary_sha256'],
+            expected_code_commit=ident['code_commit'],
+            expected_executable_sha256=ident['executable_sha256'],
+            scout_arm_dir=scout_arm_dir,
+            headroom_summary=headroom_summary,
+            require_completed_arm=True,
+        )
         expected_decision = 'trigger-run-b1-lower' if regime == 'run-b1-lower' else 'trigger-run-b2-higher'
         if verified_gate['decision'] != expected_decision:
             raise LaunchRefused(
@@ -1481,6 +1896,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         seal.add_argument(f'--{key}', required=True)
     seal.add_argument('--l0-lambda', type=float, default=None)
     seal.add_argument('--gate-receipt', default=None)
+    seal.add_argument('--scout-arm-dir', default=None)
 
     gate_p = sub.add_parser('gate-check')
     gate_p.add_argument('--receipt', required=True)
@@ -1495,6 +1911,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.add_argument('--only-arm', default=None)
         if name == 'run':
             p.add_argument('--gate-receipt', default=None)
+            p.add_argument('--scout-arm-dir', default=None)
             p.add_argument('--stop-pod', action='store_true')
 
     args = parser.parse_args(argv)
@@ -1510,6 +1927,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             l0_lambda=args.l0_lambda,
             headroom_summary=args.headroom_summary,
             gate_receipt=args.gate_receipt,
+            scout_arm_dir=args.scout_arm_dir,
             pod_id=os.environ.get('RUNPOD_POD_ID'),
         )
         print(out)
@@ -1526,7 +1944,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     record = ogp.load_launch_record(
         args.record, code_commit=ident['code_commit'], executable_sha256=ident['executable_sha256']
     )
-    crec = rl.chain_record(record)
+    default_only = args.only_arm
+    if default_only is None and record['mode'] == 'production':
+        default_only = _arm_by_seed(record, 42)
+    scoped_only = default_only if (default_only is not None and len(record['arms']) > 1) else args.only_arm
+    crec = chain_record(record, only_arm=scoped_only)
     root = cc.run_root(args.volume, crec['run_id'])
     if args.command == 'paths':
         print(json.dumps({
@@ -1563,6 +1985,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         volume_root=args.volume,
         only_arm=args.only_arm,
         gate_receipt=args.gate_receipt,
+        scout_arm_dir=args.scout_arm_dir,
         stop_pod=args.stop_pod,
         volume_identity=identity,
     )

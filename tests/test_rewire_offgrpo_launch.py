@@ -643,6 +643,7 @@ class TestFullCPUChainExecution(unittest.TestCase):
                     local_root=local_root,
                     volume_root=volume_root,
                     pod_id="cpu-test-pod",
+                    volume_identity="sl-0",
                     cpu_test_mode=True,
                     exporter=lambda *args, **kwargs: {"repo": "stub", "verified": True, "revision": "1" * 40},
                 )
@@ -677,6 +678,450 @@ class TestFullCPUChainExecution(unittest.TestCase):
             self.assertIn("survivors.json", restored)
             self.assertTrue((restore_target / "logs" / "steps.jsonl").exists())
             self.assertTrue((restore_target / "training-complete.json").exists())
+
+
+class TestReviewRegressionFindings(unittest.TestCase):
+    def test_finding1a_cohort150_loader_passes_encode(self) -> None:
+        from pilot_eval import c_attribution_bundle as cb
+        from pilot_eval import rewire_bundle as rb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = _tiny_qwen_model(root / "base", seed=2)
+            tok = AutoTokenizer.from_pretrained(str(base_dir))
+            prompt = "Question: What is 2 + 3 ? Answer:"
+            prompt_ids = tok.encode(prompt, add_special_tokens=False)
+            good_ids = tok.encode("Reasoning step #### 5", add_special_tokens=False)
+            dense_dir = _create_dense_grpo_adapter_or_dir(base_dir, root / "dense", prompt_ids, good_ids)
+            (dense_dir / "adapter_model.safetensors").touch(exist_ok=True)
+            pool_dir, _ = _build_offline_pool(root / "pool", tok, num_windows=2, prompts_per_window=4)
+            val_pool_path = root / "val_pool.json"
+            gen_pool.generate_val128_grpo_pool(
+                questions=[
+                    {"id": "v0", "prompt": prompt, "input_ids": list(prompt_ids), "gold": "5"},
+                    {"id": "v1", "prompt": prompt, "input_ids": list(prompt_ids), "gold": "7"},
+                ],
+                generator=mock.MagicMock(
+                    generate_draws=lambda row, num_draws, seed: [
+                        {"text": "Reasoning step #### 5", "token_ids": list(good_ids), "stop_reason": "eos"}
+                        for _ in range(num_draws)
+                    ]
+                ),
+                out_path=val_pool_path,
+                draws_per_prompt=8,
+                seed=42,
+                model_id=str(base_dir),
+                model_sha256="tiny",
+            )
+            art = root / "art"
+            art.mkdir()
+            bundle_path = art / "bundle.json"
+            bundle_path.write_text(json.dumps({"schema": "prod-stub", "files": []}), encoding="utf-8")
+
+            prod_draft = Path(__file__).resolve().parents[1] / ".scratch" / "sparse-rewiring-offline-grpo" / "launch-record-offgrpo-scaled-draft.yaml"
+            rec = yaml.safe_load(prod_draft.read_text(encoding="utf-8"))
+            rec["code_commit"] = "0" * 40
+            rec["executable_sha256"] = k2p.executable_code_sha256()
+            rec["pod_id"] = "pod-1"
+            rec["objective"]["l0_lambda"] = 6.0e-4
+            rec["routing"]["headroom_summary"] = str(root / "refs")
+            rec["inputs"]["artifact_root"] = str(art)
+            rec["inputs"]["bundle"] = str(bundle_path)
+            rec["inputs"]["model_dir"] = str(base_dir)
+            rec["inputs"]["work_dir"] = str(root)
+            rec["inputs"]["offline_pool_dir"] = str(pool_dir)
+            rec["inputs"]["offline_grpo_adapter"] = str(dense_dir)
+            rec["inputs"]["val128_grpo_pool"] = str(val_pool_path)
+            rec["data"]["total_questions"] = 8
+            rec["data"]["steps_per_epoch"] = 2
+            rec["data"]["prompts_per_step"] = 4
+            rec["evaluation"]["validation"]["questions"] = 2
+
+            fake_val = [
+                {"id": "v0", "input_ids": prompt_ids + good_ids, "prompt_tokens": len(prompt_ids), "gold": "5"},
+                {"id": "v1", "input_ids": prompt_ids + good_ids, "prompt_tokens": len(prompt_ids), "gold": "7"},
+            ]
+            fake_c150 = [{"id": "gsm8k:test:0", "prompt": prompt, "gold": "5"}]
+            with (
+                mock.patch.object(cb, "verify", return_value=None),
+                mock.patch.object(ogp, "load_verified_offline_pool", return_value=(json.loads((pool_dir / "windows.json").read_text()), {"handoff_sha256": "a", "windows_sha256": "b", "d_const_tokens": 10.0})),
+                mock.patch.object(rol, "file_hash", return_value=ogp.OFFLINE_GRPO_ADAPTER_WEIGHTS_SHA256),
+                mock.patch.object(rb, "check_validation", return_value=fake_val),
+                mock.patch.object(rb, "check_cohort150", return_value=fake_c150),
+            ):
+                loaded = rol.load_offgrpo_inputs(rec, cpu_test_mode=True)
+            self.assertEqual(loaded["cohort150_question_ids"], ["gsm8k:test:0"])
+            self.assertEqual(loaded["cohort150_questions"]["gsm8k:test:0"]["prompt_ids"], prompt_ids)
+
+    def test_finding1b_frozen_base_tensor_hash_matches_trainer(self) -> None:
+        from pilot_eval import rewire_module as rm
+        from pilot_eval import sft_backend as sb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = _tiny_qwen_model(Path(tmp) / "base", seed=5)
+            model = AutoModelForCausalLM.from_pretrained(str(base_dir))
+            rm.install(model, rank=1, seed=42, mask_init=1.0)
+            fn = rol.frozen_base_hash_once(None, model_dir=base_dir, verify_bundle=False)
+            tensor_sha = fn()
+            self.assertEqual(tensor_sha, sb.frozen_weight_hash(model, trained=rm.is_rewire_parameter))
+            self.assertNotEqual(tensor_sha, rol.base_hash_once_dir(base_dir))
+
+    def test_finding1c_reference_cohort150_step0_and_step64_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = _tiny_qwen_model(root / "base", seed=6)
+            tok = AutoTokenizer.from_pretrained(str(base_dir))
+            prompt_ids = tok.encode("Question: What is 2 + 3 ? Answer:", add_special_tokens=False)
+            good_ids = tok.encode("Reasoning step #### 5", add_special_tokens=False)
+            bad_ids = tok.encode("Reasoning step #### 4", add_special_tokens=False)
+            dense_dir = _create_dense_grpo_adapter_or_dir(base_dir, root / "dense", prompt_ids, good_ids)
+
+            pool_items = []
+            for idx in range(2):
+                draws = []
+                for d_idx in range(8):
+                    ok = (d_idx % 2 == 0)
+                    g = list(good_ids if ok else bad_ids)
+                    draws.append({
+                        "group_id": f"v{idx}", "draw_id": f"v{idx}:draw:{d_idx}", "draw_index": d_idx,
+                        "generated_token_ids": g, "completion_mask": [1] * len(g),
+                        "reward_v3": 1 if ok else 0, "capped": False,
+                    })
+                pool_items.append({"id": f"v{idx}", "prompt": "Question: What is 2 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "5", "draws": draws})
+            val_pool_path = root / "val.json"
+            payload = {"schema": gen_pool.VAL128_GRPO_POOL_SCHEMA, "recipe": dict(gen_pool.DEFAULT_RECIPE, temperature=1.0), "windows": pool_items, "pool_sha256": _canonical_json_sha256(pool_items)}
+            payload["payload_sha256"] = _canonical_json_sha256(payload)
+            val_pool_path.write_text(json.dumps(payload), encoding="utf-8")
+
+            summary = rol.evaluate_offgrpo_references(
+                base_model_dir=base_dir,
+                dense_adapter_dir=dense_dir,
+                val128_pool_path=val_pool_path,
+                out_dir=root / "refs",
+                tis_cap=2.0,
+                batch_size=2,
+                pad_token_id=int(tok.pad_token_id),
+                eos_token_id=int(tok.eos_token_id),
+                val_questions={"v0": {"prompt_ids": prompt_ids, "gold": "5"}},
+                val_question_ids=["v0"],
+                cohort150_questions={"c0": {"prompt_ids": prompt_ids, "gold": "5"}},
+                cohort150_question_ids=["c0"],
+                cap=8,
+                mode="production",
+                final_step=1024,
+            )
+            self.assertIn("cohort150_accuracy", summary["greedy"]["untuned"])
+            self.assertIn("cohort150_accuracy", summary["greedy"]["dense_grpo"])
+
+    def test_finding2_val128_no_gold_leakage_and_temp_1_enforced(self) -> None:
+        self.assertEqual(gen_pool.DEFAULT_RECIPE["temperature"], 1.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = _tiny_qwen_model(root / "base", seed=9)
+            tok = AutoTokenizer.from_pretrained(str(base_dir))
+            model = AutoModelForCausalLM.from_pretrained(str(base_dir))
+            prompt_ids = [3, 4, 5, 6, 7, 8, 9, 10]
+            gold_ids = [11, 12, 13, 14]
+            supervised_row = {
+                "id": "v0",
+                "prompt": "Question: What is 2 + 3 ? Answer:",
+                "input_ids": prompt_ids + gold_ids,
+                "prompt_tokens": len(prompt_ids),
+                "labels": [-100] * len(prompt_ids) + gold_ids,
+                "gold": "5",
+            }
+            seen_prompts: list[list[int]] = []
+
+            def _spy_generate(*, input_ids, **kwargs):
+                seen_prompts.append(input_ids[0].tolist())
+                return torch.cat([input_ids, torch.tensor([[11, 12, 13, 14, int(tok.eos_token_id)]])], dim=1)
+
+            gen = gen_pool.HFUntunedPoolGenerator(model, tok, eos_token_id=int(tok.eos_token_id), cap_tokens=8)
+            self.assertEqual(gen.engine.temperature, 1.0)
+            with mock.patch.object(model, "generate", side_effect=_spy_generate):
+                res = gen_pool.generate_val128_grpo_pool(
+                    questions=[supervised_row],
+                    generator=gen,
+                    out_path=root / "val.json",
+                    draws_per_prompt=8,
+                    seed=42,
+                    model_id=str(base_dir),
+                    model_sha256="tiny",
+                )
+            self.assertEqual(len(seen_prompts), 8)
+            for seen in seen_prompts:
+                self.assertEqual(seen, prompt_ids)
+            self.assertEqual(res["windows"][0]["input_ids"], prompt_ids)
+
+            with self.assertRaises(ValueError):
+                gen_pool.extract_prompt_token_ids({"id": "bad", "input_ids": prompt_ids + gold_ids, "labels": [-100] * 12})
+
+            # Reject T=0.6 pool.
+            bad_t = json.loads((root / "val.json").read_text())
+            bad_t["recipe"]["temperature"] = 0.6
+            del bad_t["payload_sha256"]
+            bad_t["payload_sha256"] = _canonical_json_sha256(bad_t)
+            bad_t_path = root / "bad_temp.json"
+            bad_t_path.write_text(json.dumps(bad_t), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rol.load_val128_grpo_pool(bad_t_path)
+
+            # Reject gold-contaminated prompt IDs against frozen validation prompt_ids.
+            with self.assertRaises(ValueError):
+                rol.load_val128_grpo_pool(root / "val.json", expected_prompt_ids={"v0": [3, 4, 5]})
+
+    def test_finding3_production_scout_gate_and_bound_receipt(self) -> None:
+        with self.assertRaises(ValueError):
+            rol.resolve_arm_order("sparse-offgrpo-r1-scaled-s43")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prod_draft = Path(__file__).resolve().parents[1] / ".scratch" / "sparse-rewiring-offline-grpo" / "launch-record-offgrpo-scaled-draft.yaml"
+            rec = yaml.safe_load(prod_draft.read_text(encoding="utf-8"))
+            rec["code_commit"] = "0" * 40
+            rec["executable_sha256"] = k2p.executable_code_sha256()
+            rec["pod_id"] = "pod-1"
+            rec["objective"]["l0_lambda"] = 6.0e-4
+            rec["routing"]["headroom_summary"] = str(root / "refs")
+            rec["inputs"]["artifact_root"] = str(root / "art")
+            rec["inputs"]["bundle"] = str(root / "bundle.json")
+            rec["inputs"]["model_dir"] = str(root / "base")
+            rec["inputs"]["work_dir"] = str(root)
+            rec["inputs"]["offline_grpo_adapter"] = str(root / "dense")
+            rec["inputs"]["val128_grpo_pool"] = str(root / "val.json")
+
+            fake_data = {
+                "arm_plans": {
+                    "sparse-offgrpo-r1-scaled-s42": {"arm": "sparse-offgrpo-r1-scaled-s42", "plan_sha256": "p42", "seed": 42, "settings": {"objective": {"l0_lambda": 6.0e-4}}, "inputs": {"a": "1"}},
+                    "sparse-offgrpo-r1-scaled-s43": {"arm": "sparse-offgrpo-r1-scaled-s43", "plan_sha256": "p43", "seed": 43, "settings": {"objective": {"l0_lambda": 6.0e-4}}, "inputs": {"a": "1"}},
+                }
+            }
+            # Without --only-arm, production schedules s42 only.
+            self.assertEqual(
+                rol.resolve_production_arms(rec, data=fake_data, only_arm=None),
+                ["sparse-offgrpo-r1-scaled-s42"],
+            )
+            # Without receipt, s43 is refused.
+            with self.assertRaises(rol.LaunchRefused):
+                rol.resolve_production_arms(rec, data=fake_data, only_arm="sparse-offgrpo-r1-scaled-s43")
+
+            # A spoofed receipt lacking verified completed scout arm bindings is refused.
+            spoof = rol.build_gate_receipt(
+                arm="sparse-offgrpo-r1-scaled-s42",
+                survivor_count=12,
+                current_lambda=6.0e-4,
+                run_id=rc.chain_run_id(rec),
+                summary_sha256="sumsha",
+            )
+            spoof_path = root / "spoof_receipt.json"
+            spoof_path.write_text(json.dumps(spoof), encoding="utf-8")
+            with self.assertRaises((ValueError, rol.LaunchRefused)):
+                rol.resolve_production_arms(rec, data=fake_data, only_arm="sparse-offgrpo-r1-scaled-s43", gate_receipt=spoof_path)
+
+            # Build a genuine completed tiny s42 arm with [4, 40] binary survivors -> authorizes s43, rejects tamper.
+            from pilot_eval import rewire_checkpoint as rckpt
+            from pilot_eval import rewire_grpo_training as rgrpo
+            from pilot_eval import rewire_module as rm
+            from pilot_eval import sparse_rewiring_plan as sp
+
+            base_dir = _tiny_qwen_model(root / "base", seed=13)
+            tok = AutoTokenizer.from_pretrained(str(base_dir))
+            prompt_ids = tok.encode("Question: What is 2 + 3 ? Answer:", add_special_tokens=False)
+            good_ids = tok.encode("Reasoning step #### 5", add_special_tokens=False)
+            pool_dir, _ = _build_offline_pool(root / "pool", tok, num_windows=2, prompts_per_window=4)
+            wins, pmeta = ogp.load_verified_offline_pool(pool_dir, require_full_512=False)
+            rec["mode"] = "rehearsal"
+            rec["data"].update({"total_questions": 8, "steps_per_epoch": 2, "prompts_per_step": 4, "prompts_per_mask": 2, "microbatch_draws": 2})
+            rec["training"].update({"steps": 2, "warmup_steps": 1, "freeze_after_step": 1})
+            rec["checkpoints"] = [0, 1, 2]
+            rec["cadences"].update({"validation_ce_every": 2, "gate_snapshot_every": 2, "settle": {"first": 1, "every": 1, "jaccard_min": 0.99, "expected_change_max": 0.02}})
+            rec["evaluation"]["cohort150"]["steps"] = [2]
+            rec["evaluation"]["eos_token_id"] = int(tok.eos_token_id)
+            rec["qualification"].update({"disposable_steps": 1, "greedy_questions": 1, "cached_vs_forced_rows": 1})
+            plan42 = rol._adapt_plan_for_local_model(
+                ogp.plan_from_pool(rec, "sparse-offgrpo-r1-scaled-s42", wins, pool_meta=pmeta, extra_inputs_sha256={"h": "1"}),
+                base_dir,
+            )
+            plan43 = rol._adapt_plan_for_local_model(
+                ogp.plan_from_pool(rec, "sparse-offgrpo-r1-scaled-s43", wins, pool_meta=pmeta, extra_inputs_sha256={"h": "1"}),
+                base_dir,
+            )
+            rec["mode"] = "production"
+            s42_dir = root / "s42_arm"
+            model = AutoModelForCausalLM.from_pretrained(str(base_dir))
+            rm.install(model, rank=1, seed=42, mask_init=1.0)
+            # Freeze exactly 10 survivors in layer 0 so count_gates(frozen=True) == 10 (inside [4, 40]).
+            for m in rm.modules(model):
+                with torch.no_grad():
+                    m.rewire_log_alpha.fill_(-20.0)
+                    if m.layer == 0:
+                        m.rewire_log_alpha[:10].fill_(20.0)
+            ref_lp = rgrpo.precompute_base_log_probs(model, wins, pad_token_id=int(tok.pad_token_id), batch_size=4)
+            src = rgrpo.OfflinePoolWindowSource(wins, [s["ids"] for s in plan42["steps"]], ref_lp, prompts_per_mask=2)
+            base_sha = rol.frozen_base_hash_once(None, model_dir=base_dir, verify_bundle=False)()
+            rckpt.run_arm(
+                s42_dir,
+                plan42,
+                model_factory=lambda: model,
+                train=lambda m, p, sink: rgrpo.train_rewire_grpo(
+                    m, src, s42_dir, plan=p, d_const_tokens=float(pmeta["d_const_tokens"]),
+                    sink=sink, pad_token_id=int(tok.pad_token_id), model_context_limit=64,
+                    expected_base_sha256=base_sha, execution_kind="cpu-fixture", gradient_checkpointing=False,
+                ),
+                runtime_sha256="rt0",
+                code_commit=rec["code_commit"],
+            )
+            (s42_dir / "plan.json").write_bytes(json.dumps(plan42).encode("utf-8"))
+            from pilot_eval import attribution_units as au
+            headroom_doc = {
+                "schema": rol.HEADROOM_SCHEMA,
+                "val128_pool_file_sha256": "poolfile",
+                "val128_pool_sha256": "poolsha",
+                "base_model_sha256": "base",
+                "dense_adapter_sha256": "dense",
+                "tis_cap": 2.0,
+                "j_untuned": 0.1,
+                "j_dense": 0.1 + ogp.GOLD_VAL_CE_HEADROOM,
+                "delta_j_offgrpo": ogp.GOLD_VAL_CE_HEADROOM,
+                "gold_headroom": ogp.GOLD_VAL_CE_HEADROOM,
+                "headroom_ratio": 1.0,
+                "lambda_matched_ref": ogp.GOLD_MATCHED_LAMBDA,
+                "lambda_scaled": ogp.GOLD_MATCHED_LAMBDA,
+                "untuned_kl_k3": 0.0,
+                "dense_kl_k3": 0.01,
+                "greedy": {},
+            }
+            headroom_doc["summary_sha256"] = rol._canonical_sha256(headroom_doc)
+            au.seal_run(root / "refs", {"offline_grpo_headroom.json": headroom_doc})
+            real_data = {"arm_plans": {"sparse-offgrpo-r1-scaled-s42": plan42, "sparse-offgrpo-r1-scaled-s43": plan43}}
+            real_receipt = rol.check_scout_gate(
+                s42_dir,
+                expected_plan=plan42,
+                require_exact_plan_sha=True,
+                expected_final_step=2,
+                expected_inputs_sha256=plan42["inputs"],
+                expected_code_commit=rec["code_commit"],
+                expected_executable_sha256=rec["executable_sha256"],
+                headroom_summary=root / "refs",
+                write_receipt=root / "real_gate.json",
+            )
+            self.assertEqual(real_receipt["decision"], "pass")
+            self.assertGreaterEqual(real_receipt["survivor_count"], 4)
+            self.assertLessEqual(real_receipt["survivor_count"], 40)
+            self.assertEqual(
+                rol.resolve_production_arms(rec, data=real_data, only_arm="sparse-offgrpo-r1-scaled-s43", gate_receipt=root / "real_gate.json"),
+                ["sparse-offgrpo-r1-scaled-s43"],
+            )
+            # Mismatched lambda or tampered survivor_count against completed arm must be refused.
+            rec_wrong_lam = json.loads(json.dumps(rec))
+            rec_wrong_lam["objective"]["l0_lambda"] = 9.0e-4
+            with self.assertRaises((ValueError, rol.LaunchRefused)):
+                rol.resolve_production_arms(rec_wrong_lam, data=real_data, only_arm="sparse-offgrpo-r1-scaled-s43", gate_receipt=root / "real_gate.json")
+            tampered_r = dict(real_receipt, survivor_count=15)
+            del tampered_r["receipt_sha256"]
+            tampered_r["receipt_sha256"] = rol._canonical_sha256(tampered_r)
+            (root / "tampered_real_gate.json").write_text(json.dumps(tampered_r), encoding="utf-8")
+            with self.assertRaises((ValueError, rol.LaunchRefused)):
+                rol.resolve_production_arms(rec, data=real_data, only_arm="sparse-offgrpo-r1-scaled-s43", gate_receipt=root / "tampered_real_gate.json")
+
+    def test_finding4_stop_pod_refuses_missing_or_wrong_runpod_pod_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_root = root / "local"
+            volume_root = root / "volume"
+            local_root.mkdir()
+            volume_root.mkdir()
+            base_dir = _tiny_qwen_model(local_root / "base", seed=11)
+            tok = AutoTokenizer.from_pretrained(str(base_dir))
+            prompt_ids = tok.encode("Question: What is 2 + 3 ? Answer:", add_special_tokens=False)
+            good_ids = tok.encode("Reasoning step #### 5", add_special_tokens=False)
+            dense_dir = _create_dense_grpo_adapter_or_dir(base_dir, local_root / "dense", prompt_ids, good_ids)
+            pool_dir, _ = _build_offline_pool(volume_root / "pool", tok, num_windows=2, prompts_per_window=4)
+            val_pool_path = local_root / "val.json"
+            questions = [
+                {"id": "v0", "prompt": "Question: What is 2 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "5"},
+                {"id": "v1", "prompt": "Question: What is 4 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "7"},
+            ]
+            gen_pool.generate_val128_grpo_pool(
+                questions=questions,
+                generator=mock.MagicMock(
+                    generate_draws=lambda row, num_draws, seed: [
+                        {"text": f"Reasoning step #### {row['gold']}", "token_ids": list(good_ids), "stop_reason": "eos"}
+                        for _ in range(num_draws)
+                    ]
+                ),
+                out_path=val_pool_path,
+                draws_per_prompt=8,
+                seed=42,
+                model_id=str(base_dir),
+                model_sha256="tinybase",
+            )
+            art = local_root / "art"
+            art.mkdir()
+            (art / "tok.json").write_text((base_dir / "tokenizer.json").read_text())
+            (art / "gen.json").write_text(json.dumps({"eos_token_id": int(tok.eos_token_id)}))
+            bundle_path = art / "bundle.json"
+            bundle_path.write_text(json.dumps({"schema": "r", "files": [
+                {"role": "tokenizer:tokenizer.json", "path": "tok.json", "sha256": _sha256_file(art / "tok.json")},
+                {"role": "generation-config", "path": "gen.json", "sha256": _sha256_file(art / "gen.json")},
+            ]}))
+            draft_path = Path(__file__).resolve().parents[1] / ".scratch" / "sparse-rewiring-offline-grpo" / "launch-record-offgrpo-rehearsal-draft.yaml"
+            draft = yaml.safe_load(draft_path.read_text(encoding="utf-8"))
+            draft["arms"] = {"scout_r1_s42": {"run_id": "sparse-offgrpo-r1-rehearsal-s42", "rank": 1, "read_lr": 1.5e-3, "seed": 42}}
+            draft["data"].update({"total_questions": 8, "steps_per_epoch": 2, "prompts_per_step": 4, "prompts_per_mask": 2, "microbatch_draws": 2})
+            draft["training"].update({"steps": 4, "warmup_steps": 1, "freeze_after_step": 3})
+            draft["checkpoints"] = [0, 2, 3, 4]
+            draft["cadences"].update({"validation_ce_every": 2, "gate_snapshot_every": 2, "settle": {"first": 2, "every": 2, "jaccard_min": 0.99, "expected_change_max": 0.02}})
+            draft["evaluation"]["validation"]["questions"] = 2
+            draft["evaluation"]["cohort150"]["steps"] = [4]
+            draft["evaluation"]["eos_token_id"] = int(tok.eos_token_id)
+            draft["evaluation"]["cap"] = 16
+            draft["evaluation"]["batch_size"] = 2
+            draft["qualification"].update({"disposable_steps": 2, "greedy_questions": 1, "cached_vs_forced_rows": 2})
+            draft["inputs"]["offline_pool_dir"] = str(pool_dir)
+            draft["inputs"]["offline_grpo_adapter"] = str(dense_dir)
+            dfile = local_root / "d.yaml"
+            dfile.write_text(yaml.safe_dump(draft, sort_keys=False))
+            rpath = local_root / "r.json"
+            ogp.finalize_draft(
+                dfile, rpath, code_commit="0" * 40, executable_sha256=k2p.executable_code_sha256(),
+                pod_id="pod-in-record",
+                fill={
+                    "objective.l0_lambda": 1.5e-4, "routing.gate_receipt": "none",
+                    "routing.headroom_summary": str(rol.references_dir(volume_root) / "offline_grpo_headroom.json"),
+                    "inputs.artifact_root": str(art), "inputs.bundle": str(bundle_path),
+                    "inputs.model_dir": str(base_dir), "inputs.work_dir": str(local_root),
+                    "inputs.val128_grpo_pool": str(val_pool_path),
+                },
+            )
+            record = ogp.load_launch_record(rpath, code_commit="0" * 40, executable_sha256=k2p.executable_code_sha256())
+            spy_calls: list[object] = []
+
+            def _spy_runner(*args, **kwargs):
+                spy_calls.append((args, kwargs))
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            # Unset RUNPOD_POD_ID and wrong RUNPOD_POD_ID must both refuse without calling stop runner.
+            for idx, env_pod in enumerate((None, "wrong-pod")):
+                env_patch = {"RUNPOD_POD_ID": env_pod} if env_pod is not None else {}
+                clean_env = {k: v for k, v in os.environ.items() if k != "RUNPOD_POD_ID"}
+                clean_env.update(env_patch)
+                attempt_local = local_root / f"attempt_{idx}"
+                attempt_vol = volume_root / f"attempt_{idx}"
+                attempt_local.mkdir(parents=True, exist_ok=True)
+                attempt_vol.mkdir(parents=True, exist_ok=True)
+                with (
+                    mock.patch.dict(os.environ, clean_env, clear=True),
+                    mock.patch.object(rol, "_current_git_commit", return_value="0" * 40),
+                ):
+                    chain = rol.build_chain(
+                        record, local_root=attempt_local, volume_root=attempt_vol,
+                        volume_identity="sl-0", stop_pod=True, cpu_test_mode=True, runner=_spy_runner,
+                    )
+                    summary = chain.run()
+                self.assertEqual(summary["state"], "failed")
+                self.assertFalse(chain.pod_confirmed)
+                self.assertEqual(spy_calls, [])
 
 
 if __name__ == "__main__":
