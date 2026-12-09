@@ -4,7 +4,7 @@
 # 5-epoch horizon (320 steps), and mid-run greedy + KL circuit breaker.
 schema: sparse-rewiring-offgrpo/launch-record-v2
 mode: production
-label: production-offgrpo-phase-c-scaled
+label: production-offgrpo-phase-c-scaled-r2
 code_commit: null
 executable_sha256: null
 

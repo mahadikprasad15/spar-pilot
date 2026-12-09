@@ -1843,9 +1843,14 @@ def build_chain(
                         final_step=int(record['training']['steps']),
                         mode=str(record['mode']),
                     )
+                    scores = gv['scores']
+                    tokens_mean = scores.get('tokens_mean')
+                    if tokens_mean is None:
+                        tokens_mean = scores.get('mean_completion_tokens', 0.0)
                     return {
-                        'accuracy': float(gv['scores']['accuracy']),
-                        'tokens_mean': float(gv['scores'].get('mean_completion_tokens', 0.0) or 0.0),
+                        'accuracy': float(scores['accuracy']),
+                        'tokens_mean': float(tokens_mean or 0.0),
+                        'capped': int(scores.get('capped', 0) or 0),
                         'questions': len(probe_ids),
                     }
 

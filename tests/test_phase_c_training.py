@@ -532,6 +532,12 @@ class TestPhaseCTrainerMechanics(unittest.TestCase):
                 )
                 summary = chain.run()
             self.assertEqual(summary["state"], "complete", summary.get("failures"))
+            probe_logs = list(run_local.glob("c-attribution/sparse-rewiring/arms/*/logs/greedy_probes.jsonl"))
+            self.assertEqual(len(probe_logs), 1)
+            probe_rows = [json.loads(ln) for ln in probe_logs[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertTrue(probe_rows)
+            self.assertGreater(float(probe_rows[-1]["tokens_mean"]), 0.0)
+            self.assertIn("capped", probe_rows[-1])
 
 
 if __name__ == "__main__":
