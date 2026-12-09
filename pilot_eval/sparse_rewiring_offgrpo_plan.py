@@ -454,6 +454,8 @@ def validate(
             raise LaunchRefused(f"v2 objective.kl_mode must be in {VALID_KL_MODES_V2}, got {obj['kl_mode']!r}")
         if obj['loss_type'] == 'one-sided-tis-cispo' and float(obj['beta_kl']) <= 0.0:
             raise LaunchRefused('Phase C (v2) TIS-CISPO requires objective.beta_kl > 0.0 (refusing beta_kl=0 collapse)')
+        if obj['loss_type'] == 'forward-kl-distill' and float(obj['beta_kl']) > 0.0:
+            raise LaunchRefused('Phase C (v2) forward-kl-distill forbids objective.beta_kl > 0.0 (teacher KL and base KL must not be mixed)')
         if float(obj['beta_kl']) < 0.0:
             raise LaunchRefused('objective.beta_kl must be non-negative')
         if float(obj['lambda_scale']) <= 0.0:
@@ -467,10 +469,17 @@ def validate(
         if not (0 <= l0r <= freeze - mfu):
             raise LaunchRefused(f'need 0 <= training.l0_ramp_steps ({l0r}) <= freeze_after_step - mask_freeze_until_step ({freeze - mfu})')
         cb = record['circuit_breaker']
-        if not (0.5 <= float(cb['min_mean_rho']) < 1.0):
-            raise LaunchRefused('circuit_breaker.min_mean_rho must be in [0.5, 1.0)')
-        if not (0.0 < float(cb['max_exact_kl']) <= 1.0):
-            raise LaunchRefused('circuit_breaker.max_exact_kl must be in (0, 1.0]')
+        if obj['loss_type'] == 'forward-kl-distill':
+            if float(cb['min_mean_rho']) != 0.0 or float(cb['max_exact_kl']) != 0.0:
+                raise LaunchRefused(
+                    'Phase C (v2) forward-kl-distill requires circuit_breaker.min_mean_rho == 0.0 and '
+                    'max_exact_kl == 0.0 (base-anchored rho/KL breakers do not apply to teacher distillation; guard via greedy probe)'
+                )
+        else:
+            if not (0.5 <= float(cb['min_mean_rho']) < 1.0):
+                raise LaunchRefused('circuit_breaker.min_mean_rho must be in [0.5, 1.0)')
+            if not (0.0 < float(cb['max_exact_kl']) <= 1.0):
+                raise LaunchRefused('circuit_breaker.max_exact_kl must be in (0, 1.0]')
         if int(cb['greedy_probe_every']) < 1 or not (1 <= int(cb['greedy_probe_questions']) <= record['evaluation']['validation']['questions']):
             raise LaunchRefused('circuit_breaker greedy probe cadence/questions out of range')
         if not (0.0 <= float(cb['min_greedy_acc']) <= 1.0) or float(cb['max_greedy_tokens']) <= 0.0:
@@ -778,7 +787,7 @@ def plan_from_pool(
                 lr_multiplier=sp.lr_multiplier(s, warmup=warmup, total=total),
                 mask_lr_multiplier=phase_c_mask_lr_multiplier(s, mask_freeze_until=mfu, freeze_after=freeze),
                 l0_multiplier=phase_c_l0_multiplier(s, mask_freeze_until=mfu, l0_ramp_steps=l0r, freeze_after=freeze),
-                masks='warmup-open' if s <= mfu else ('trainable' if s <= freeze else 'frozen-binary'),
+                masks='warmup-fixed' if s <= mfu else ('trainable' if s <= freeze else 'frozen-binary'),
             )
             for s, ids in enumerate(order, 1)
         ]

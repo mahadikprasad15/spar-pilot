@@ -89,9 +89,9 @@ cadences:
 
 circuit_breaker:
   min_step: 16
-  min_mean_rho: 0.80
-  max_exact_kl: 0.20
-  greedy_probe_every: 64
+  min_mean_rho: 0.0
+  max_exact_kl: 0.0
+  greedy_probe_every: 32
   greedy_probe_questions: 32
   min_greedy_acc: 0.72
   max_greedy_tokens: 400.0
@@ -135,11 +135,11 @@ decisions:
   OG-D7: '[user 2026-12-05] Linear warmup + cosine schedule with z_det>0 binary freeze'
   OG-D8: '[user 2026-12-05] 4 prompts per mask and microbatch_draws=4 gated by qualification parity'
   OG-D9: '[user 2026-12-05] Export all Rank-1 artifacts to Prasadmahadik/spar-sparse-rewiring-artifacts'
-  PC-D1: '[user 2026-12-09] Exact full-vocab forward-KL distillation KL(pi_Dense-OffGRPO || pi_theta) over 512-q pool'
-  PC-D2: '[user 2026-12-09] Two-phase warmup: hold masks open for 32 steps before gentle L0 pruning'
+  PC-D1: '[user 2026-12-09] Exact full-vocab forward-KL distillation KL(pi_Dense-OffGRPO || pi_theta) over 512-q pool (beta_kl=0)'
+  PC-D2: '[user 2026-12-09] Two-phase warmup: hold log_alpha=1.0 fixed (stochastic gates) for 32 steps before gentle L0 pruning'
   PC-D3: '[user 2026-12-09] Gentle mask_lr=0.03 + 96-step L0 ramp + read_lr=1.0e-3'
   PC-D4: '[user 2026-12-09] 4-epoch horizon (256 steps, freeze at 224) with explicit calibrated lambda'
-  PC-D5: '[user 2026-12-09] Mid-run circuit breaker on mean_rho, exact_kl, and 32-q greedy val128 probe'
+  PC-D5: '[user 2026-12-09] Mid-run circuit breaker via every-32-step 32-q greedy val128 probe (base rho/KL disabled for teacher distill)'
 
 inputs:
   artifact_root: null

@@ -92,7 +92,7 @@ circuit_breaker:
   min_step: 16
   min_mean_rho: 0.85
   max_exact_kl: 0.15
-  greedy_probe_every: 64
+  greedy_probe_every: 32
   greedy_probe_questions: 32
   min_greedy_acc: 0.72
   max_greedy_tokens: 400.0
@@ -136,11 +136,11 @@ decisions:
   OG-D7: '[user 2026-12-05] Linear warmup + cosine schedule with z_det>0 binary freeze before final polish'
   OG-D8: '[user 2026-12-05] 4 prompts per mask (2 draws/step) and microbatch_draws=4 gated by qualification parity'
   OG-D9: '[user 2026-12-05] Export all Rank-1 artifacts to Prasadmahadik/spar-sparse-rewiring-artifacts'
-  PC-D1: '[user 2026-12-09] Exact full-vocab reverse KL anchor via rm.off(model) calibrated from D1/references KL*'
-  PC-D2: '[user 2026-12-09] Two-phase warmup: hold masks open during Epoch 1 (64 steps) to kill B=0 step-45 cliff'
+  PC-D1: '[user 2026-12-09] Exact full-vocab reverse KL over ALL window draws (incl. adv=0) with beta_kl starting scale from references'
+  PC-D2: '[user 2026-12-09] Two-phase warmup: hold log_alpha=1.0 fixed (stochastic gates) during Epoch 1 (64 steps) to kill B=0 step-45 cliff'
   PC-D3: '[user 2026-12-09] Gentle mask_lr=0.025 + 128-step L0 ramp + lambda_scale=0.5 + read_lr=1.0e-3'
   PC-D4: '[user 2026-12-09] Shorter static-pool horizon (5 epochs = 320 steps, freeze at 288) to prevent stale-pool drift'
-  PC-D5: '[user 2026-12-09] Mid-run circuit breaker (mean_rho>=0.85, exact_kl<=0.15, 32-q greedy acc>=72%, len<=400)'
+  PC-D5: '[user 2026-12-09] Mid-run circuit breaker (mean_rho>=0.85, exact_kl<=0.15, every-32-step 32-q greedy acc>=72%, len<=400)'
 
 inputs:
   artifact_root: null

@@ -1222,7 +1222,15 @@ class OffGRPOQualification:
                     microbatch_draws=mb_draws, pad_token_id=pad_id, skip_zero_advantage=True,
                 )
                 cache.clear()
-                zero_ok = (z_stats['active_draws'] == 0) and all(p.grad is None for p in model.parameters())
+                if float(beta_kl) > 0.0 or kl_mode in ('exact_reverse', 'exact_forward', 'exact_symmetric'):
+                    # KL anchor covers all 8 zero-advantage draws; at step 0 (pi_theta == pi_base), KL gradient is 0
+                    # up to FP32 softmax rounding (1 - sum(p) ~ 1e-7) scaled by beta_kl.
+                    zero_tol = max(1e-5, 1e-5 * abs(float(beta_kl)))
+                    zero_ok = (z_stats['active_draws'] == 0) and (z_stats['kl_draws'] == 8) and all(
+                        p.grad is None or float(p.grad.abs().max().item()) <= zero_tol for p in model.parameters()
+                    )
+                else:
+                    zero_ok = (z_stats['active_draws'] == 0) and all(p.grad is None for p in model.parameters())
 
             # Step-1 push: apply AdamW step and check parameter update moved.
             read_params, mask_params = rgrpo.rt.split_read_and_mask_parameters(model)
@@ -1737,7 +1745,6 @@ def build_chain(
 
     def _make_train(arm_name: str) -> Callable[[Any], dict[str, Any]]:
         def _train(ctx: Any) -> dict[str, Any]:
-            del ctx
             from transformers import AutoModelForCausalLM
 
             plan = dict(data['arm_plans'][arm_name])
@@ -1844,30 +1851,44 @@ def build_chain(
 
                 greedy_probe_fn = _greedy_probe
 
-            train_summary = rckpt.run_arm(
-                arm_dir,
-                plan,
-                model_factory=lambda: model,
-                train=lambda m, p, sink: rgrpo.train_rewire_grpo(
-                    m,
-                    win_source,
+            try:
+                train_summary = rckpt.run_arm(
                     arm_dir,
-                    plan=p,
-                    d_const_tokens=float(data['pool_meta']['d_const_tokens']),
-                    sink=sink,
-                    teacher_model=teacher_model,
-                    pad_token_id=pad_id,
-                    model_context_limit=ctx_limit,
-                    expected_base_sha256=base_hash_fn(),
-                    execution_kind=exec_kind,
-                    gradient_checkpointing=grad_ckpt,
-                    val_fn=_val_fn,
-                    greedy_probe_fn=greedy_probe_fn,
-                    circuit_breaker=cb_cfg,
-                ),
-                runtime_sha256=rt_sha,
-                code_commit=code_commit,
-            )
+                    plan,
+                    model_factory=lambda: model,
+                    train=lambda m, p, sink: rgrpo.train_rewire_grpo(
+                        m,
+                        win_source,
+                        arm_dir,
+                        plan=p,
+                        d_const_tokens=float(data['pool_meta']['d_const_tokens']),
+                        sink=sink,
+                        teacher_model=teacher_model,
+                        pad_token_id=pad_id,
+                        model_context_limit=ctx_limit,
+                        expected_base_sha256=base_hash_fn(),
+                        execution_kind=exec_kind,
+                        gradient_checkpointing=grad_ckpt,
+                        val_fn=_val_fn,
+                        greedy_probe_fn=greedy_probe_fn,
+                        circuit_breaker=cb_cfg,
+                    ),
+                    runtime_sha256=rt_sha,
+                    code_commit=code_commit,
+                )
+            except rgrpo.CircuitBreakerTripped as exc:
+                cb_ev_dir = arm_dir / 'circuit_breaker_evidence'
+                cb_files: dict[str, Any] = {
+                    'plan.json': dict(plan),
+                    'trip.json': {'arm': arm_name, 'step': exc.step, 'reason': exc.reason, 'details': exc.details},
+                }
+                for rel in ('logs/circuit_breaker.json', 'logs/steps.jsonl', 'logs/validation.jsonl', 'logs/greedy_probes.jsonl'):
+                    p = arm_dir / rel
+                    if p.is_file():
+                        cb_files[rel] = p.read_bytes()
+                au.seal_run(cb_ev_dir, cb_files)
+                ctx.expect(str(cb_ev_dir.relative_to(local)))
+                raise cc.StopBeforeProduction(str(exc)) from exc
 
             final_step = int(record['training']['steps'])
             (arm_dir / 'plan.json').write_bytes(au._encode(plan))

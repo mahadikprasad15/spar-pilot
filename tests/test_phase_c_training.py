@@ -85,11 +85,23 @@ class TestPhaseCSchemaAndDrafts(unittest.TestCase):
         with self.assertRaises(LaunchRefused):
             ogp.validate(bad_mlr, code_commit="0" * 40, executable_sha256=exec_sha)
 
-        # Approach B distill draft validates cleanly with beta_kl == 0.0
+        # Approach B distill draft validates cleanly with beta_kl == 0.0 and base rho/KL breakers disabled
         distill_raw = yaml.safe_load((DRAFT_DIR / "launch-record-offgrpo-phase-c-distill-draft.yaml").read_text(encoding="utf-8"))
         distill = _fill(distill_raw)
         distill["objective"]["beta_kl"] = 0.0
         ogp.validate(distill, code_commit="0" * 40, executable_sha256=exec_sha)
+
+        # Finding #4: distill MUST refuse beta_kl > 0.0 and MUST refuse nonzero base rho/KL breakers
+        bad_distill_kl = _fill(distill_raw)
+        bad_distill_kl["objective"]["beta_kl"] = 0.02
+        with self.assertRaises(LaunchRefused):
+            ogp.validate(bad_distill_kl, code_commit="0" * 40, executable_sha256=exec_sha)
+
+        bad_distill_cb = _fill(distill_raw)
+        bad_distill_cb["objective"]["beta_kl"] = 0.0
+        bad_distill_cb["circuit_breaker"]["min_mean_rho"] = 0.80
+        with self.assertRaises(LaunchRefused):
+            ogp.validate(bad_distill_cb, code_commit="0" * 40, executable_sha256=exec_sha)
 
 
 class TestPhaseCTrainerMechanics(unittest.TestCase):
@@ -118,7 +130,15 @@ class TestPhaseCTrainerMechanics(unittest.TestCase):
         raw["evaluation"]["cap"] = 16
         raw["evaluation"]["batch_size"] = 2
         raw["qualification"].update({"disposable_steps": 2, "greedy_questions": 1, "cached_vs_forced_rows": 2})
-        raw["circuit_breaker"].update({"min_step": 1, "min_mean_rho": 0.5, "max_exact_kl": 1.0, "greedy_probe_every": 2, "greedy_probe_questions": 2, "min_greedy_acc": 0.0, "max_greedy_tokens": 1000.0})
+        raw["circuit_breaker"].update({
+            "min_step": 1,
+            "min_mean_rho": 0.0 if loss_type == "forward-kl-distill" else 0.5,
+            "max_exact_kl": 0.0 if loss_type == "forward-kl-distill" else 1.0,
+            "greedy_probe_every": 2,
+            "greedy_probe_questions": 2,
+            "min_greedy_acc": 0.0,
+            "max_greedy_tokens": 1000.0,
+        })
         raw["routing"]["headroom_summary"] = "/tmp/h.json"
         raw["inputs"].update({
             "artifact_root": str(root), "bundle": str(root / "b.json"),
@@ -245,8 +265,164 @@ class TestPhaseCTrainerMechanics(unittest.TestCase):
             self.assertEqual(summary["successful_steps"], 6)
             # Every draw is active in forward-kl-distill (32 draws per 4-prompt window)
             self.assertEqual(summary["final_step_record"]["active_draws"], 32)
+            # Finding #4: distill KL is logged separately from base exact_kl_reverse!
+            self.assertIsNone(summary["final_step_record"]["exact_kl_reverse"])
+            self.assertIsNotNone(summary["final_step_record"]["distill_kl_forward"])
+            self.assertGreater(summary["final_step_record"]["distill_kl_forward"], 0.0)
             self.assertGreater(losses[0], 0.0)
             self.assertTrue(all(torch.isfinite(torch.tensor(losses))))
+
+            # Finding #4: backward_mask_group refuses forward-kl-distill with beta_kl > 0
+            wb = src.get_window(1, model, mock.MagicMock())
+            with self.assertRaises(ValueError):
+                rgrpo.backward_mask_group(
+                    model, wb, p_start=0, p_end=2, d_const_tokens=float(pmeta["d_const_tokens"]),
+                    beta_kl=0.05, kl_mode="exact_forward", loss_type="forward-kl-distill",
+                    teacher_model=teacher, pad_token_id=int(tok.pad_token_id),
+                )
+
+    def test_finding1_exact_kl_anchors_zero_advantage_groups_and_computes_full_window_kl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir, _, tok, wins, pmeta, _, plan = self._build_tiny_v2_fixture(root, beta_kl=0.05, kl_mode="exact_reverse")
+            model = AutoModelForCausalLM.from_pretrained(str(base_dir))
+            rm.install(model, rank=1, seed=42, mask_init=1.0)
+            ref_lp = rgrpo.precompute_base_log_probs(model, wins, pad_token_id=int(tok.pad_token_id), batch_size=4)
+            src = rgrpo.OfflinePoolWindowSource(wins, [s["ids"] for s in plan["steps"]], ref_lp, prompts_per_mask=2)
+            wb = src.get_window(1, model, mock.MagicMock())
+
+            # Perturb reads off base so pi_theta != pi_base, then feed an ALL-ZERO-ADVANTAGE window (all-correct group!)
+            with torch.no_grad():
+                for m in rm.modules(model):
+                    m.rewire_B_gate.fill_(0.05)
+                    m.rewire_B_up.fill_(0.05)
+            zero_wb = rgrpo.GRPOWindowBatch(
+                step=1,
+                prompt_ids=wb.prompt_ids[:2],
+                prompt_token_ids=wb.prompt_token_ids[:2],
+                completion_token_ids=wb.completion_token_ids[:16],
+                advantages=[0.0] * 16,
+                ref_log_probs=wb.ref_log_probs[:16],
+                dead_group_fraction=1.0,
+                active_group_fraction=0.0,
+                mask_groups=[(0, 2)],
+                pre_drawn_u=None,
+            )
+            model.zero_grad(set_to_none=True)
+            st = rgrpo.backward_mask_group(
+                model,
+                zero_wb,
+                p_start=0,
+                p_end=2,
+                d_const_tokens=float(pmeta["d_const_tokens"]),
+                beta_kl=0.05,
+                kl_mode="exact_reverse",
+                loss_type="one-sided-tis-cispo",
+                microbatch_draws=4,
+                pad_token_id=int(tok.pad_token_id),
+                skip_zero_advantage=True,
+            )
+            # Policy gradient skipped on all 16 zero-advantage draws, YET exact KL anchored all 16 draws!
+            self.assertEqual(st["active_draws"], 0)
+            self.assertEqual(st["kl_draws"], 16)
+            self.assertGreater(st["kl_tokens"], 0)
+            self.assertIsNotNone(st["exact_kl_rev_sum"])
+            self.assertGreater(st["exact_kl_rev_sum"], 0.0)
+            max_read_grad = max(
+                float(p.grad.abs().max().item())
+                for n, p in rm.trainable_parameters(model)
+                if "rewire_B_" in n and p.grad is not None
+            )
+            self.assertGreater(max_read_grad, 0.0)
+
+    def test_chain_handles_circuit_breaker_as_clean_stopped_state_and_seals_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local_root = root / "local"
+            volume_root = root / "volume"
+            local_root.mkdir()
+            volume_root.mkdir()
+            base_dir = tlaunch._tiny_qwen_model(local_root / "base", seed=41)
+            tok = AutoTokenizer.from_pretrained(str(base_dir))
+            prompt_ids = tok.encode("Question: What is 2 + 3 ? Answer:", add_special_tokens=False)
+            good_ids = tok.encode("Reasoning step #### 5", add_special_tokens=False)
+            bad_ids = tok.encode("Wrong #### 99", add_special_tokens=False)
+            dense_dir = tlaunch._create_dense_grpo_adapter_or_dir(base_dir, local_root / "dense", prompt_ids, good_ids)
+            pool_dir, _ = tlaunch._build_offline_pool(volume_root / "pool", tok, num_windows=2, prompts_per_window=4)
+            val_pool_path = local_root / "val128_grpo_pool.json"
+            questions = [
+                {"id": "v0", "prompt": "Question: What is 2 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "5"},
+                {"id": "v1", "prompt": "Question: What is 4 + 3 ? Answer:", "input_ids": list(prompt_ids), "gold": "7"},
+            ]
+            gen_pool.generate_val128_grpo_pool(
+                questions=questions,
+                generator=mock.MagicMock(
+                    generate_draws=lambda row, num_draws, seed: [
+                        {"text": f"Reasoning step #### {row['gold']}", "token_ids": list(good_ids), "stop_reason": "eos"}
+                        if i < num_draws // 2
+                        else {"text": "Wrong #### 99", "token_ids": list(bad_ids), "stop_reason": "eos"}
+                        for i in range(num_draws)
+                    ]
+                ),
+                out_path=val_pool_path,
+                draws_per_prompt=8,
+            )
+            refs_dir = local_root / "stage1_refs"
+            rol.evaluate_offgrpo_references(
+                base_model_dir=base_dir, dense_adapter_dir=dense_dir, val128_pool_path=val_pool_path,
+                out_dir=refs_dir, batch_size=2, eos_token_id=int(tok.eos_token_id), device="cpu",
+            )
+            art = local_root / "artifacts"
+            art.mkdir()
+            (art / "val.json").write_text(json.dumps(questions), encoding="utf-8")
+            bundle_path = art / "bundle.json"
+            bundle_path.write_text(
+                json.dumps({"files": [{"role": "validation:items", "path": "val.json", "sha256": rol.file_hash(art / "val.json")}]}),
+                encoding="utf-8",
+            )
+            draft = yaml.safe_load((DRAFT_DIR / "launch-record-offgrpo-phase-c-rehearsal-draft.yaml").read_text(encoding="utf-8"))
+            draft["arms"] = {"scout_r1_s42": {"run_id": "sparse-offgrpo-pc-cbstop-s42", "rank": 1, "read_lr": 1.0e-3, "seed": 42}}
+            draft["data"].update({"total_questions": 8, "steps_per_epoch": 2, "prompts_per_step": 4, "prompts_per_mask": 2, "microbatch_draws": 2})
+            draft["training"].update({"steps": 4, "warmup_steps": 1, "mask_freeze_until_step": 1, "l0_ramp_steps": 1, "freeze_after_step": 3})
+            draft["checkpoints"] = [0, 1, 3, 4]
+            draft["cadences"].update({"validation_ce_every": 2, "gate_snapshot_every": 2, "settle": {"first": 2, "every": 1, "jaccard_min": 0.99, "expected_change_max": 0.02}})
+            draft["evaluation"]["validation"]["questions"] = 2
+            draft["evaluation"]["cohort150"]["steps"] = [4]
+            draft["evaluation"]["eos_token_id"] = int(tok.eos_token_id)
+            draft["evaluation"]["cap"] = 8
+            draft["evaluation"]["batch_size"] = 2
+            draft["qualification"].update({"disposable_steps": 2, "greedy_questions": 1, "cached_vs_forced_rows": 2})
+            # Force guaranteed greedy-probe trip at step 2 (tiny random model cannot hit 100% GSM8K accuracy)
+            draft["circuit_breaker"].update({"min_step": 1, "min_mean_rho": 0.5, "max_exact_kl": 1.0, "greedy_probe_every": 2, "greedy_probe_questions": 1, "min_greedy_acc": 1.0, "max_greedy_tokens": 100.0})
+            draft["inputs"]["offline_pool_dir"] = str(pool_dir)
+            draft["inputs"]["offline_grpo_adapter"] = str(dense_dir)
+            dfile = local_root / "pc_cb_draft.yaml"
+            dfile.write_text(yaml.safe_dump(draft, sort_keys=False), encoding="utf-8")
+
+            sealed_path = local_root / "pc_cb_record.json"
+            ident = {"code_commit": "0" * 40, "executable_sha256": k2p.executable_code_sha256()}
+            rol.seal_offgrpo_draft(
+                dfile, sealed_path, artifact_root=str(art), bundle=str(bundle_path),
+                model_dir=str(base_dir), work_dir=str(local_root / "run"),
+                val128_grpo_pool=str(val_pool_path), headroom_summary=str(refs_dir / "offline_grpo_headroom.json"),
+                pod_id="cpu-test-pod", code_identity=ident,
+            )
+            rec = ogp.load_launch_record(sealed_path, code_commit="0" * 40, executable_sha256=ident["executable_sha256"])
+            run_local = local_root / "run"
+            run_local.mkdir()
+            with mock.patch.object(rol, "_current_git_commit", return_value="0" * 40):
+                chain = rol.build_chain(
+                    rec, local_root=run_local, volume_root=volume_root,
+                    pod_id="cpu-test-pod", volume_identity="sl-0", cpu_test_mode=True,
+                    exporter=lambda *a, **kw: {"repo": "stub", "verified": True, "revision": "1" * 40},
+                )
+                summary = chain.run()
+            self.assertEqual(summary["state"], "stopped")
+            self.assertEqual(summary["failures"], [])
+            self.assertIn("circuit breaker tripped", summary["stop_reason"])
+            ev_dir = run_local / "c-attribution" / "sparse-rewiring" / "arms" / "scout_r1_s42" / "circuit_breaker_evidence"
+            self.assertTrue((ev_dir / "trip.json").is_file())
+            self.assertTrue((ev_dir / "logs" / "circuit_breaker.json").is_file())
 
     def test_end_to_end_v2_seal_and_build_chain_cpu(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

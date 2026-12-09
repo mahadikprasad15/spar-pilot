@@ -8,12 +8,14 @@ in logit/neuron space than SFT) before launching full Phase C training:
          On-GRPO) reporting BOTH:
            (a) Pre-RMSNorm uncentered AND centered PR / d90 / d95 / mean-shift frac / radial frac
            (b) Post-RMSNorm uncentered AND centered PR / d90 / d95 / mean-shift frac
-           (c) Exact full-vocab token KL: KL(pi_dense || pi_base) and KL(pi_base || pi_dense)
-           (d) Analytical Phase C beta_kl = delta_j_offgrpo / (2 * KL*) when headroom is given.
+           (c) Exact full-vocab token KL on the shared base greedy val128 stream.
+         (Note: Phase C's pool-matched beta_kl starting scale comes strictly from
+         ``rewire_offgrpo_launch references``, where delta_j and KL* share the same val128 pool.)
 
   - d2 : Loads Run A's saved pre-cliff checkpoint (default: step 32, where val128 hit 87.50%
          with all 250,880 neurons open), ranks all neurons by exact empirical output write energy
-         (||v_j||_2 * rms_t(Δa_j(t))) on val128 answer tokens, and sweeps top-K truncation
+         (||v_j||_2 * rms_t(Δa_j(t))) — strictly out-of-sample on train-512 completions when
+         ``--rank-pool`` is given (or on val128 if omitted) — and sweeps top-K truncation
          (K in [0, 16, 32, 64, 128, 512, 2048, all]) while keeping each kept neuron's exact
          step-32 deterministic gate value z_det (never rescaling z_det -> 1.0). Logs greedy
          val128 accuracy, length, style markers, and exact full-vocab KL for every K.
@@ -178,8 +180,6 @@ def run_stage_d1_effective_rank(
     model: torch.nn.Module,
     items: Sequence[Mapping[str, Any]],
     dense_adapters: Mapping[str, str | Path],
-    *,
-    delta_j_offgrpo: float | None = None,
 ) -> dict[str, Any]:
     """D1 (B4b): Uncentered & centered pre-RMSNorm + post-RMSNorm spectra and exact full-vocab KL."""
     t0 = time.time()
@@ -292,9 +292,6 @@ def run_stage_d1_effective_rank(
             "kl_reverse_dense_to_base": round(kl_rev_mean, 8),
             "kl_forward_base_to_dense": round(kl_fwd_mean, 8),
         }
-        if arm_name == "dense_offgrpo" and delta_j_offgrpo is not None and kl_rev_mean > 0.0:
-            entry["delta_j_offgrpo_input"] = float(delta_j_offgrpo)
-            entry["beta_kl_analytical"] = round(float(delta_j_offgrpo) / (2.0 * kl_rev_mean), 6)
         arms_out[arm_name] = entry
 
     return {
@@ -466,6 +463,36 @@ def topk_preserve_z_det_mask(
             m.enabled = en
 
 
+def load_rank_items_from_offline_pool(
+    pool_windows_path: str | Path,
+    *,
+    max_prompts: int = 64,
+) -> list[dict[str, Any]]:
+    """Build out-of-sample ranking items from train-512 ``windows.json`` (draw 0 of first ``max_prompts`` prompts)."""
+    p = Path(pool_windows_path)
+    if p.is_dir():
+        p = p / "windows.json"
+    windows = json.loads(p.read_text(encoding="utf-8"))
+    out: list[dict[str, Any]] = []
+    for win in windows:
+        for row in win:
+            prompt_ids = [int(t) for t in row["input_ids"]]
+            draws = sorted(row["draws"], key=lambda d: int(d["draw_index"]))
+            comp_ids = [int(t) for t in draws[0]["generated_token_ids"]]
+            full_ids = prompt_ids + comp_ids
+            labels = ([-100] * len(prompt_ids)) + comp_ids
+            out.append({
+                "id": str(row["id"]),
+                "prompt_ids": prompt_ids,
+                "prompt_tokens": len(prompt_ids),
+                "input_ids": full_ids,
+                "labels": labels,
+            })
+            if len(out) >= int(max_prompts):
+                return out
+    return out
+
+
 def run_stage_d2_step32_truncation(
     model: torch.nn.Module,
     tokenizer: Any,
@@ -473,6 +500,7 @@ def run_stage_d2_step32_truncation(
     kl_items: Sequence[Mapping[str, Any]],
     ckpt_dir: str | Path,
     *,
+    rank_items: Sequence[Mapping[str, Any]] | None = None,
     k_values: Sequence[int | str] = DEFAULT_K_VALUES,
     batch_size: int = 32,
     cap: int = cg.CAP,
@@ -485,7 +513,11 @@ def run_stage_d2_step32_truncation(
     inter = int(mods[0].intermediate_size)
     total_neurons = n_layers * inter
 
-    write_rms, concentration = measure_empirical_neuron_write_energy(model, kl_items)
+    ranking_data = rank_items if rank_items is not None else kl_items
+    ranking_source = "out-of-sample-rank-pool" if rank_items is not None else "val128-in-sample"
+    write_rms, concentration = measure_empirical_neuron_write_energy(model, ranking_data)
+    concentration["ranking_source"] = ranking_source
+    concentration["ranking_items"] = len(ranking_data)
     flat_order = np.argsort(-write_rms.ravel())
 
     resolved_ks: list[tuple[str, int]] = []
@@ -553,7 +585,8 @@ def run_diagnostics(
     k_values: Sequence[int | str] = DEFAULT_K_VALUES,
     batch_size: int = 32,
     cap: int = cg.CAP,
-    delta_j_offgrpo: float | None = None,
+    rank_pool: str | Path | None = None,
+    rank_prompts: int = 64,
     force: bool = False,
     model_and_tokenizer: tuple[torch.nn.Module, Any] | None = None,
 ) -> dict[str, Any]:
@@ -609,9 +642,7 @@ def run_diagnostics(
             results["d1"] = json.loads(d1_path.read_text(encoding="utf-8"))
         else:
             print("[D1] Running centered + post-RMSNorm PR & exact KL across Dense LoRA arms...")
-            res_d1 = run_stage_d1_effective_rank(
-                model, shared_seqs, cfg["dense_adapters"], delta_j_offgrpo=delta_j_offgrpo
-            )
+            res_d1 = run_stage_d1_effective_rank(model, shared_seqs, cfg["dense_adapters"])
             pb.write_json_atomic(d1_path, res_d1)
             results["d1"] = res_d1
 
@@ -622,13 +653,22 @@ def run_diagnostics(
             results["d2"] = json.loads(d2_path.read_text(encoding="utf-8"))
         else:
             ckpt_dir = Path(cfg["step32_ckpt"])
-            print(f"[D2] Running Step-32 empirical write-energy ranking & top-K sweep from {ckpt_dir}...")
+            rank_items = (
+                load_rank_items_from_offline_pool(rank_pool, max_prompts=int(rank_prompts))
+                if rank_pool is not None
+                else None
+            )
+            print(
+                f"[D2] Running Step-32 empirical write-energy ranking "
+                f"({'out-of-sample train pool' if rank_items else 'val128'}) & top-K sweep from {ckpt_dir}..."
+            )
             res_d2 = run_stage_d2_step32_truncation(
                 model,
                 tokenizer,
                 val_items,
                 shared_seqs,
                 ckpt_dir,
+                rank_items=rank_items,
                 k_values=k_values,
                 batch_size=int(batch_size),
                 cap=int(cap),
@@ -656,7 +696,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--stages", default="d1,d2", help="Comma-separated subset of {d1,d2}.")
     parser.add_argument("--step32-ckpt", default=None, help="Override path to saved step-32 checkpoint dir.")
     parser.add_argument("--shared-base-stream", default=None, help="Optional existing shared_base_val128_stream.json.")
-    parser.add_argument("--headroom-summary", default=None, help="Optional offline_grpo_headroom.json for analytical beta_kl.")
+    parser.add_argument("--rank-pool", default=None, help="Optional train-512 offline pool dir/windows.json for out-of-sample D2 neuron ranking.")
+    parser.add_argument("--rank-prompts", type=int, default=64, help="Number of train-pool prompts for out-of-sample D2 ranking.")
     parser.add_argument("--k-values", default="0,16,32,64,128,512,2048,all")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--cap", type=int, default=cg.CAP)
@@ -685,13 +726,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.shared_base_stream:
         cfg["shared_base_stream"] = args.shared_base_stream
 
-    delta_j: float | None = None
-    if args.headroom_summary:
-        hpath = Path(args.headroom_summary)
-        if hpath.is_dir():
-            hpath = hpath / "offline_grpo_headroom.json"
-        hdoc = json.loads(hpath.read_text(encoding="utf-8"))
-        delta_j = float(hdoc["delta_j_offgrpo"])
+    default_train_pool = Path("/workspace/neuron-audit/imports/offline-grpo-v1/runs/offline-grpo/offline-grpo-v1-pool/pool/windows.json")
+    resolved_rank_pool = args.rank_pool or (str(default_train_pool) if default_train_pool.is_file() else None)
 
     stages = {s.strip().lower() for s in args.stages.split(",") if s.strip()}
     unknown = stages - {"d1", "d2"}
@@ -705,7 +741,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         k_values=_parse_k_values(args.k_values),
         batch_size=args.batch_size,
         cap=args.cap,
-        delta_j_offgrpo=delta_j,
+        rank_pool=resolved_rank_pool,
+        rank_prompts=args.rank_prompts,
         force=args.force,
     )
     print(json.dumps({k: {"complete": v["complete"], "elapsed_sec": v["elapsed_sec"]} for k, v in res.items()}, indent=2))

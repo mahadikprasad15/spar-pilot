@@ -466,9 +466,19 @@ def backward_mask_group(
         raise ValueError(f'unknown loss_type {loss_type!r}; expected one of {LOSS_TYPES}')
     if loss_type == 'forward-kl-distill' and teacher_model is None:
         raise ValueError('loss_type="forward-kl-distill" requires teacher_model')
+    if loss_type == 'forward-kl-distill' and float(beta_kl) > 0.0:
+        raise ValueError('loss_type="forward-kl-distill" forbids beta_kl > 0.0 (teacher KL and base KL must not be mixed)')
     device = next(model.parameters()).device
 
-    effective_skip_zero = bool(skip_zero_advantage) and loss_type != 'forward-kl-distill'
+    # Whenever a KL anchor or exact KL tracking is active (or in distillation mode), keep ALL draws in the
+    # microbatch loop (including zero-advantage all-correct/all-wrong groups) so base KL anchors every prompt
+    # in the window; only the TIS-CISPO policy-gradient term is skipped on adv == 0.0 draws.
+    compute_kl_all_draws = (
+        loss_type == 'forward-kl-distill'
+        or float(beta_kl) > 0.0
+        or kl_mode in ('exact_reverse', 'exact_forward', 'exact_symmetric')
+    )
+    effective_skip_zero = bool(skip_zero_advantage) and not compute_kl_all_draws
     items: list[tuple[list[int], list[int], float, list[float]]] = []
     for p_idx in range(int(p_start), int(p_end)):
         prompt = batch.prompt_token_ids[p_idx]
@@ -490,13 +500,19 @@ def backward_mask_group(
     exact_kl_rev_sum = 0.0
     exact_kl_fwd_sum = 0.0
     exact_kl_computed = False
+    distill_kl_rev_sum = 0.0
+    distill_kl_fwd_sum = 0.0
+    distill_kl_computed = False
     rho_values: list[float] = []
     upper_clip_tokens = 0
     low_rho_tokens = 0
     active_tokens = 0
+    kl_tokens = 0
+    active_pg_draws = 0
 
-    use_exact_base_kl = kl_mode in ('exact_reverse', 'exact_forward', 'exact_symmetric') and (
-        float(beta_kl) > 0.0 or loss_type == 'one-sided-tis-cispo'
+    use_exact_base_kl = (
+        loss_type == 'one-sided-tis-cispo'
+        and kl_mode in ('exact_reverse', 'exact_forward', 'exact_symmetric')
     )
     ordered = sorted(items, key=lambda x: len(x[0]) + len(x[1]))
     for start in range(0, len(ordered), int(microbatch_draws)):
@@ -513,18 +529,23 @@ def backward_mask_group(
                 teacher_logits = teacher_model(input_ids=ids, attention_mask=att, position_ids=pos, use_cache=False).logits
             distill_kl, rev_t, fwd_t = _exact_span_kl(logits, teacher_logits, spans, mode='exact_forward')
             chunk_loss = chunk_loss + distill_kl / float(d_const_tokens)
-            exact_kl_rev_sum += rev_t
-            exact_kl_fwd_sum += fwd_t
-            exact_kl_computed = True
+            distill_kl_rev_sum += rev_t
+            distill_kl_fwd_sum += fwd_t
+            distill_kl_computed = True
             del teacher_logits
 
         for (_, _, adv, ref_vals), lp in zip(chunk, lps):
             ref_t = torch.tensor(ref_vals, dtype=torch.float32, device=device)
             log_ratio = (lp - ref_t).clamp(-30.0, 30.0)
             rho = torch.exp(log_ratio)
-            if loss_type == 'one-sided-tis-cispo':
+            n_tok = int(lp.numel())
+            kl_tokens += n_tok
+            if loss_type == 'one-sided-tis-cispo' and adv != 0.0:
                 w = torch.clamp(rho, max=float(tis_cap)).detach()
                 chunk_loss = chunk_loss - (w * float(adv) * lp).sum() / float(d_const_tokens)
+                active_pg_draws += 1
+            elif loss_type == 'forward-kl-distill':
+                active_pg_draws += 1
 
             with torch.no_grad():
                 if adv != 0.0:
@@ -535,7 +556,8 @@ def backward_mask_group(
                 rho_values.extend(float(x) for x in rho_cpu)
                 upper_clip_tokens += int((rho > float(tis_cap)).sum().item())
                 low_rho_tokens += int((rho < 0.1).sum().item())
-                active_tokens += int(lp.numel())
+                if adv != 0.0 or loss_type == 'forward-kl-distill':
+                    active_tokens += n_tok
 
             if float(beta_kl) > 0.0 and kl_mode in ('k3', 'k3_safe'):
                 lr_kl = (lp - ref_t).clamp(-K3_SAFE_CLAMP, K3_SAFE_CLAMP) if kl_mode == 'k3_safe' else log_ratio
@@ -556,7 +578,8 @@ def backward_mask_group(
         if not bool(torch.isfinite(chunk_loss).item()):
             raise ValueError('nonfinite GRPO policy loss')
         pg_loss_val += float(chunk_loss.detach().item())
-        chunk_loss.backward()
+        if chunk_loss.requires_grad:
+            chunk_loss.backward()
         del logits, lps, chunk_loss
 
     return {
@@ -565,11 +588,15 @@ def backward_mask_group(
         'kl_sum': kl_sum,
         'exact_kl_rev_sum': exact_kl_rev_sum if exact_kl_computed else None,
         'exact_kl_fwd_sum': exact_kl_fwd_sum if exact_kl_computed else None,
+        'distill_kl_rev_sum': distill_kl_rev_sum if distill_kl_computed else None,
+        'distill_kl_fwd_sum': distill_kl_fwd_sum if distill_kl_computed else None,
         'rho_values': rho_values,
         'upper_clip_tokens': upper_clip_tokens,
         'low_rho_tokens': low_rho_tokens,
         'active_tokens': active_tokens,
-        'active_draws': len(items),
+        'kl_tokens': kl_tokens,
+        'active_draws': active_pg_draws,
+        'kl_draws': len(items),
     }
 
 
@@ -789,7 +816,7 @@ def train_rewire_grpo(
         pstep = plan_steps[step_idx - 1]
         masks_mode = str(pstep['masks'])
         expected_frozen = masks_mode == 'frozen-binary'
-        mask_warmup_open = masks_mode == 'warmup-open'
+        mask_warmup_open = masks_mode in ('warmup-fixed', 'warmup-open')
         if frozen != expected_frozen:
             raise ValueError(f'step {step_idx}: frozen={frozen} disagrees with plan masks={masks_mode!r}')
         expected_mult = float(pstep['lr_multiplier'])
@@ -817,11 +844,16 @@ def train_rewire_grpo(
         exact_kl_rev_step = 0.0
         exact_kl_fwd_step = 0.0
         has_exact_kl_step = False
+        distill_kl_rev_step = 0.0
+        distill_kl_fwd_step = 0.0
+        has_distill_kl_step = False
         rho_all: list[float] = []
         upper_clip_step = 0
         low_rho_step = 0
         active_tokens_step = 0
+        kl_tokens_step = 0
         active_draws_step = 0
+        kl_draws_step = 0
 
         for group_idx, (p_start, p_end) in enumerate(boundaries):
             if not frozen:
@@ -851,11 +883,17 @@ def train_rewire_grpo(
                 exact_kl_rev_step += float(st['exact_kl_rev_sum'])
                 exact_kl_fwd_step += float(st['exact_kl_fwd_sum'])
                 has_exact_kl_step = True
+            if st['distill_kl_rev_sum'] is not None:
+                distill_kl_rev_step += float(st['distill_kl_rev_sum'])
+                distill_kl_fwd_step += float(st['distill_kl_fwd_sum'])
+                has_distill_kl_step = True
             rho_all.extend(st['rho_values'])
             upper_clip_step += st['upper_clip_tokens']
             low_rho_step += st['low_rho_tokens']
             active_tokens_step += st['active_tokens']
+            kl_tokens_step += st['kl_tokens']
             active_draws_step += st['active_draws']
+            kl_draws_step += st['kl_draws']
         cache.clear()
 
         l0_mult = float(pstep.get('l0_multiplier', 0.0 if mask_warmup_open else 1.0))
@@ -879,7 +917,7 @@ def train_rewire_grpo(
 
         active_params = read_params if (frozen or mask_warmup_open) else (read_params + mask_params)
         active_grads = [p.grad for p in active_params if p.grad is not None]
-        if active_draws_step > 0 or l0_eff > 0.0:
+        if active_draws_step > 0 or (resolved_beta_kl > 0.0 and kl_draws_step > 0) or l0_eff > 0.0:
             if not active_grads or not all(torch.isfinite(g).all().item() for g in active_grads):
                 raise ValueError(f'step {step_idx}: missing or nonfinite training gradients')
 
@@ -922,23 +960,30 @@ def train_rewire_grpo(
         )
         rho_arr = np.asarray(rho_all, dtype=np.float64) if rho_all else np.asarray([], dtype=np.float64)
         mean_rho_val = float(rho_arr.mean()) if rho_arr.size else 1.0
-        exact_kl_rev_val = (exact_kl_rev_step / float(max(active_tokens_step, 1))) if has_exact_kl_step else None
-        exact_kl_fwd_val = (exact_kl_fwd_step / float(max(active_tokens_step, 1))) if has_exact_kl_step else None
+        kl_denom = float(max(kl_tokens_step, 1))
+        exact_kl_rev_val = (exact_kl_rev_step / kl_denom) if has_exact_kl_step else None
+        exact_kl_fwd_val = (exact_kl_fwd_step / kl_denom) if has_exact_kl_step else None
+        distill_kl_rev_val = (distill_kl_rev_step / kl_denom) if has_distill_kl_step else None
+        distill_kl_fwd_val = (distill_kl_fwd_step / kl_denom) if has_distill_kl_step else None
         dyn_row.update({
             'pg_loss': pg_total,
             'tis_surrogate': tis_sum_step / float(d_const_tokens),
             'kl_k3': kl_sum_step / float(d_const_tokens),
             'exact_kl_reverse': exact_kl_rev_val,
             'exact_kl_forward': exact_kl_fwd_val,
+            'distill_kl_reverse': distill_kl_rev_val,
+            'distill_kl_forward': distill_kl_fwd_val,
             'l0_effective_lambda': float(l0_eff),
             'masks_phase': masks_mode,
             'mean_rho': mean_rho_val,
             'p95_rho': float(np.percentile(rho_arr, 95)) if rho_arr.size else 1.0,
-            'upper_clip_frac': upper_clip_step / float(max(active_tokens_step, 1)),
-            'low_rho_frac': low_rho_step / float(max(active_tokens_step, 1)),
+            'upper_clip_frac': upper_clip_step / kl_denom,
+            'low_rho_frac': low_rho_step / kl_denom,
             'dead_group_fraction': wb.dead_group_fraction,
             'active_draws': active_draws_step,
+            'kl_draws': kl_draws_step,
             'active_tokens': active_tokens_step,
+            'kl_tokens': kl_tokens_step,
             'mask_group_log': cache.step_logs[-1],
         })
         rd.append_jsonl(steps_log_path, dyn_row, strict_monotonic_step=True)
@@ -953,13 +998,23 @@ def train_rewire_grpo(
 
         if cb_cfg and step_idx >= int(cb_cfg.get('min_step', 16)):
             min_rho_thr = cb_cfg.get('min_mean_rho')
-            if min_rho_thr is not None and active_tokens_step > 0 and mean_rho_val < float(min_rho_thr):
+            if (
+                min_rho_thr is not None
+                and float(min_rho_thr) > 0.0
+                and kl_tokens_step > 0
+                and mean_rho_val < float(min_rho_thr)
+            ):
                 _trip_breaker(
                     f'mean_rho {mean_rho_val:.4f} < min_mean_rho {float(min_rho_thr):.4f}',
                     {'metric': 'mean_rho', 'value': mean_rho_val, 'threshold': float(min_rho_thr)},
                 )
             max_kl_thr = cb_cfg.get('max_exact_kl')
-            if max_kl_thr is not None and exact_kl_rev_val is not None and exact_kl_rev_val > float(max_kl_thr):
+            if (
+                max_kl_thr is not None
+                and float(max_kl_thr) > 0.0
+                and exact_kl_rev_val is not None
+                and exact_kl_rev_val > float(max_kl_thr)
+            ):
                 _trip_breaker(
                     f'exact_kl_reverse {exact_kl_rev_val:.5f} > max_exact_kl {float(max_kl_thr):.5f}',
                     {'metric': 'exact_kl_reverse', 'value': exact_kl_rev_val, 'threshold': float(max_kl_thr)},

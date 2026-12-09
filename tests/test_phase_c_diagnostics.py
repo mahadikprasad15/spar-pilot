@@ -103,18 +103,13 @@ class TestPhaseCDiagnostics(unittest.TestCase):
                 model,
                 items,
                 {"dense_offgrpo": ad_off, "dense_zero": ad_zero},
-                delta_j_offgrpo=0.00229,
             )
             self.assertTrue(res["complete"])
             off = res["arms"]["dense_offgrpo"]
             self.assertGreater(off["kl_reverse_dense_to_base"], 0.0)
             self.assertGreater(off["kl_forward_base_to_dense"], 0.0)
-            self.assertIn("beta_kl_analytical", off)
-            self.assertAlmostEqual(
-                off["beta_kl_analytical"],
-                0.00229 / (2.0 * off["kl_reverse_dense_to_base"]),
-                places=2,
-            )
+            # Pool-matched beta_kl starting scale lives strictly in references, never greedy D1
+            self.assertNotIn("beta_kl_analytical", off)
             self.assertGreaterEqual(off["pre_norm"]["radial_energy_frac"], 0.0)
             self.assertLessEqual(off["pre_norm"]["radial_energy_frac"], 1.0001)
             self.assertIn("centered", off["post_norm"])
@@ -167,6 +162,29 @@ class TestPhaseCDiagnostics(unittest.TestCase):
             self.assertEqual(sw["0"]["kl_reverse_to_base"], 0.0)
             self.assertGreater(sw["all"]["kl_reverse_to_base"], 0.0)
             self.assertGreater(sw["4"]["kl_reverse_to_base"], 0.7 * sw["all"]["kl_reverse_to_base"])
+
+            # Verify strictly out-of-sample train-pool ranking path
+            pool_win = [[{
+                "id": "train:0",
+                "input_ids": [3, 4, 5],
+                "draws": [{"draw_index": 0, "generated_token_ids": [6, 7, 8]}],
+            }]]
+            pool_path = Path(tmp) / "windows.json"
+            pool_path.write_text(json.dumps(pool_win), encoding="utf-8")
+            rank_items = diag.load_rank_items_from_offline_pool(pool_path, max_prompts=4)
+            res_oos = diag.run_stage_d2_step32_truncation(
+                model,
+                _TinyTokenizer(),
+                items,
+                items,
+                ckpt_dir,
+                rank_items=rank_items,
+                k_values=[0, 4, "all"],
+                batch_size=2,
+                cap=6,
+            )
+            self.assertEqual(res_oos["concentration"]["ranking_source"], "out-of-sample-rank-pool")
+            self.assertEqual(res_oos["concentration"]["ranking_items"], 1)
 
 
 if __name__ == "__main__":
