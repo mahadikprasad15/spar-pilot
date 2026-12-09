@@ -73,16 +73,16 @@ def compute_spectrum_stats(
     total_tok: int,
     total_sq_norm: float,
 ) -> dict[str, Any]:
-    """Compute exact uncentered and centered covariance spectra from float64 sufficient statistics."""
+    """Compute exact uncentered and centered covariance spectra on the tensor's current device."""
     n = max(int(total_tok), 1)
     c_unc = sum_outer.double() / float(n)
     mu = sum_vec.double() / float(n)
     c_cen = c_unc - torch.outer(mu, mu)
 
     def _eig_summary(mat: torch.Tensor) -> dict[str, Any]:
-        # Symmetrize for numerical stability before eigvalsh
+        # Symmetrize and run eigvalsh on mat.device (CUDA in ~3ms; avoids CPU OpenMP/LAPACK spin)
         sym = 0.5 * (mat + mat.T)
-        eigs = torch.linalg.eigvalsh(sym).clamp(min=0.0).flip(0).cpu().numpy()
+        eigs = torch.linalg.eigvalsh(sym).clamp(min=0.0).flip(0).detach().cpu().numpy()
         s1 = float(eigs.sum())
         s2 = float(np.square(eigs).sum())
         pr = (s1 * s1) / max(s2, 1e-18) if s1 > 0.0 else 0.0
@@ -285,9 +285,9 @@ def run_stage_d1_effective_rank(
                             print(f"  [D1] {arm_name}: {idx_it}/{len(items)} items ({time.time() - t_arm:.1f}s)", flush=True)
 
                 n_safe = max(int(n_tok), 1)
-                pre_spec = compute_spectrum_stats(pre_outer.cpu(), pre_sum.cpu(), n_safe, pre_sq)
+                pre_spec = compute_spectrum_stats(pre_outer, pre_sum, n_safe, pre_sq)
                 pre_spec["radial_energy_frac"] = round(float(pre_radial_sq / max(pre_sq, 1e-18)), 4)
-                post_spec = compute_spectrum_stats(post_outer.cpu(), post_sum.cpu(), n_safe, post_sq)
+                post_spec = compute_spectrum_stats(post_outer, post_sum, n_safe, post_sq)
                 kl_rev_mean = float(kl_rev_sum / float(n_safe))
                 kl_fwd_mean = float(kl_fwd_sum / float(n_safe))
                 arms_out[arm_name] = {
