@@ -37,7 +37,13 @@ from pilot_eval.workflow import _hash
 REPO = Path(__file__).resolve().parents[1]
 
 LAUNCH_SCHEMA = 'sparse-rewiring-offgrpo/launch-record-v1'
+LAUNCH_SCHEMA_V2 = 'sparse-rewiring-offgrpo/launch-record-v2'
 PLAN_SCHEMA = 'sparse-rewiring-offgrpo/plan-v1'
+PLAN_SCHEMA_V2 = 'sparse-rewiring-offgrpo/plan-v2'
+
+VALID_LOSS_TYPES_V2 = ('one-sided-tis-cispo', 'forward-kl-distill')
+VALID_KL_MODES_V2 = ('exact_reverse', 'exact_forward', 'exact_symmetric', 'k3_safe')
+REQUIRED_DECISIONS_V2 = tuple(f'OG-D{i}' for i in range(1, 10)) + tuple(f'PC-D{i}' for i in range(1, 6))
 
 GOLD_VAL_CE_HEADROOM = 0.5728 - 0.3951   # 0.1777 nats/token (Gold production report)
 GOLD_MATCHED_LAMBDA = 6.0e-4
@@ -115,6 +121,61 @@ USER_FILLED = (
     'inputs.artifact_root', 'inputs.bundle', 'inputs.model_dir', 'inputs.work_dir', 'inputs.val128_grpo_pool',
 )
 REQUIRED_DECISIONS = tuple(f'OG-D{i}' for i in range(1, 10))
+
+SCHEMA_V2 = {
+    **SCHEMA,
+    'training': {
+        **SCHEMA['training'],
+        'mask_freeze_until_step': INT,
+        'l0_ramp_steps': INT,
+    },
+    'objective': {
+        **SCHEMA['objective'],
+        'kl_mode': TEXT,
+        'lambda_scale': NUM,
+    },
+    'circuit_breaker': {
+        'min_step': INT,
+        'min_mean_rho': NUM,
+        'max_exact_kl': NUM,
+        'greedy_probe_every': INT,
+        'greedy_probe_questions': INT,
+        'min_greedy_acc': NUM,
+        'max_greedy_tokens': NUM,
+    },
+}
+USER_FILLED_V2 = USER_FILLED + ('objective.beta_kl',)
+
+RULES_V2 = {
+    k: v for k, v in {
+        'export_repo': DEFAULT_EXPORT_REPO,
+        'model.layers': sp.LAYERS, 'model.hidden': sp.HIDDEN, 'model.intermediate': sp.INTERMEDIATE,
+        'model.parts': ['gate', 'up'], 'model.positions': 'all-unpadded',
+        'data.recipe': 'offline-grpo-pool', 'data.draws_per_question': 8,
+        'data.epoch1_order': 'offline-grpo-v1-frozen-windows',
+        'data.later_epochs': 'reshuffle-64-windows-per-epoch',
+        'data.denominator': 'pool-mean-window-tokens',
+        'data.zero_advantage_policy': 'skip-backward-identical',
+        'training.schedule': 'linear-warmup-cosine-to-zero', 'training.freeze_rule': 'z_det>0',
+        'objective.tis_cap': DEFAULT_TIS_CAP,
+        'objective.l0_term': 'once-per-step-expected-active-gated',
+        'objective.survivor_min': SURVIVOR_MIN,
+        'objective.survivor_max': SURVIVOR_MAX,
+        'objective.conditional_lambda_factor': CONDITIONAL_LAMBDA_FACTOR,
+        'optimizer.name': 'adamw', 'optimizer.implementation': 'foreach-off', 'optimizer.masks.clip': 'none',
+        'hard_concrete.read_init': 'a~N(0,1)/sqrt(d);b=0',
+        'runtime.dtype': 'float32', 'runtime.precision': 'ieee', 'runtime.attention': 'eager',
+        'runtime.kv_cache': 'off-in-training', 'runtime.gradient_checkpointing': 'non-reentrant',
+        'runtime.determinism': 'full', 'runtime.cublas_workspace': ':4096:8',
+        'storage.checkpoint_contents': ['read_factors', 'log_alpha', 'seal'],
+        'storage.optimizer_state': 'none', 'storage.interruption': 'restart-from-step-0',
+        'storage.gate_snapshot_dtype': 'float16',
+        'evaluation.validation.targets': 'val128-grpo-pool',
+        'evaluation.validation.ce_masks': 'deterministic',
+        'evaluation.validation.greedy_at': 'checkpoints',
+        'evaluation.repetition_penalty': 1.0, 'evaluation.scorer': 'flexible-v3',
+    }.items()
+}
 
 RULES = {
     'export_repo': DEFAULT_EXPORT_REPO,
@@ -249,8 +310,38 @@ def classify_scout_gate(
 
 # --- launch record validation & sealing --------------------------------------------------------------
 
+def _is_v2_record(record: Mapping[str, Any]) -> bool:
+    return record.get('schema') == LAUNCH_SCHEMA_V2
+
+
+def phase_c_mask_lr_multiplier(step: int, *, mask_freeze_until: int, freeze_after: int) -> float:
+    """Two-phase mask LR multiplier: 0 during Phase 1 read warmup, smooth warmup+cosine during Phase 2, 0 after freeze."""
+    if step <= mask_freeze_until or step > freeze_after:
+        return 0.0
+    span = max(int(freeze_after) - int(mask_freeze_until), 1)
+    rel = int(step) - int(mask_freeze_until)
+    mw = min(16, max(1, span // 8))
+    if rel <= mw:
+        return float(rel) / float(mw)
+    if span <= mw:
+        return 1.0
+    progress = float(rel - mw) / float(span - mw)
+    return 0.5 * (1.0 + math.cos(math.pi * min(max(progress, 0.0), 1.0)))
+
+
+def phase_c_l0_multiplier(step: int, *, mask_freeze_until: int, l0_ramp_steps: int, freeze_after: int) -> float:
+    """Two-phase L0 multiplier: 0 during Phase 1 read warmup, linear ramp over l0_ramp_steps, 1.0 until freeze, 0 after."""
+    if step <= mask_freeze_until or step > freeze_after:
+        return 0.0
+    if l0_ramp_steps <= 0:
+        return 1.0
+    rel = int(step) - int(mask_freeze_until)
+    return min(1.0, float(rel) / float(l0_ramp_steps))
+
+
 def _check_arms(record: dict[str, Any]) -> None:
     arms = record['arms']
+    is_v2 = _is_v2_record(record)
     if not arms:
         raise LaunchRefused('arms must be non-empty')
     seen_run_ids, seen_seeds = set(), set()
@@ -259,8 +350,12 @@ def _check_arms(record: dict[str, Any]) -> None:
             raise LaunchRefused(f'{name}: OG-D4 fixes rank == 1 only, got {arm["rank"]}')
         if not arm['read_lr'] > 0:
             raise LaunchRefused(f'{name}.read_lr must be positive')
-        if record['mode'] == 'production' and not sp._same(arm['read_lr'], DEFAULT_R1_READ_LR):
-            raise LaunchRefused(f'{name}: production Rank 1 read_lr must be {DEFAULT_R1_READ_LR} (OG-D5)')
+        if record['mode'] == 'production':
+            if is_v2:
+                if not (0.0 < float(arm['read_lr']) <= 2.0e-3):
+                    raise LaunchRefused(f'{name}: Phase C production Rank 1 read_lr must be in (0, 2e-3], got {arm["read_lr"]}')
+            elif not sp._same(arm['read_lr'], DEFAULT_R1_READ_LR):
+                raise LaunchRefused(f'{name}: production Rank 1 read_lr must be {DEFAULT_R1_READ_LR} (OG-D5)')
         if not str(arm['run_id']).replace('-', '').isalnum():
             raise LaunchRefused(f"run_id {arm['run_id']!r} must be alphanumeric/hyphen")
         if arm['run_id'] in seen_run_ids:
@@ -324,10 +419,12 @@ def validate(
     code_commit: str,
     executable_sha256: str | None = None,
 ) -> dict[str, Any]:
-    problems = cc.typecheck(record, SCHEMA)
+    is_v2 = _is_v2_record(record)
+    schema = SCHEMA_V2 if is_v2 else SCHEMA
+    problems = cc.typecheck(record, schema)
     if problems:
         raise LaunchRefused(f'offgrpo launch record problems: {problems[:10]}')
-    if record['schema'] != LAUNCH_SCHEMA:
+    if record['schema'] not in (LAUNCH_SCHEMA, LAUNCH_SCHEMA_V2):
         raise LaunchRefused('not a sparse-rewiring-offgrpo launch record')
     if record['code_commit'] != code_commit:
         raise LaunchRefused(f"code commit {code_commit} differs from record's {record['code_commit']}")
@@ -344,18 +441,61 @@ def validate(
         raise LaunchRefused('a rehearsal needs a label starting with "rehearsal"')
     if mode == 'production' and not record['label'].startswith('production'):
         raise LaunchRefused('a production record needs a label starting with "production"')
-    for dotted, expected in RULES.items():
+    rules = RULES_V2 if is_v2 else RULES
+    for dotted, expected in rules.items():
         if not sp._same(sp._get(record, dotted), expected):
             raise LaunchRefused(f'{dotted} must be {expected!r} (spec; fixed in every mode)')
-    if mode == 'production':
+
+    obj = record['objective']
+    if is_v2:
+        if obj['loss_type'] not in VALID_LOSS_TYPES_V2:
+            raise LaunchRefused(f"v2 objective.loss_type must be in {VALID_LOSS_TYPES_V2}, got {obj['loss_type']!r}")
+        if obj['kl_mode'] not in VALID_KL_MODES_V2:
+            raise LaunchRefused(f"v2 objective.kl_mode must be in {VALID_KL_MODES_V2}, got {obj['kl_mode']!r}")
+        if obj['loss_type'] == 'one-sided-tis-cispo' and float(obj['beta_kl']) <= 0.0:
+            raise LaunchRefused('Phase C (v2) TIS-CISPO requires objective.beta_kl > 0.0 (refusing beta_kl=0 collapse)')
+        if float(obj['beta_kl']) < 0.0:
+            raise LaunchRefused('objective.beta_kl must be non-negative')
+        if float(obj['lambda_scale']) <= 0.0:
+            raise LaunchRefused('objective.lambda_scale must be positive')
+        tr = record['training']
+        mfu = int(tr['mask_freeze_until_step'])
+        l0r = int(tr['l0_ramp_steps'])
+        freeze = int(tr['freeze_after_step'])
+        if not (0 <= mfu < freeze):
+            raise LaunchRefused(f'need 0 <= training.mask_freeze_until_step ({mfu}) < freeze_after_step ({freeze})')
+        if not (0 <= l0r <= freeze - mfu):
+            raise LaunchRefused(f'need 0 <= training.l0_ramp_steps ({l0r}) <= freeze_after_step - mask_freeze_until_step ({freeze - mfu})')
+        cb = record['circuit_breaker']
+        if not (0.5 <= float(cb['min_mean_rho']) < 1.0):
+            raise LaunchRefused('circuit_breaker.min_mean_rho must be in [0.5, 1.0)')
+        if not (0.0 < float(cb['max_exact_kl']) <= 1.0):
+            raise LaunchRefused('circuit_breaker.max_exact_kl must be in (0, 1.0]')
+        if int(cb['greedy_probe_every']) < 1 or not (1 <= int(cb['greedy_probe_questions']) <= record['evaluation']['validation']['questions']):
+            raise LaunchRefused('circuit_breaker greedy probe cadence/questions out of range')
+        if not (0.0 <= float(cb['min_greedy_acc']) <= 1.0) or float(cb['max_greedy_tokens']) <= 0.0:
+            raise LaunchRefused('circuit_breaker greedy accuracy/token thresholds out of range')
+        if mode == 'production':
+            if record['hardware'] != {'gpu': 'A100-80GB', 'count': 1}:
+                raise LaunchRefused('Phase C production requires 1x A100-80GB')
+            if (record['data']['total_questions'], record['data']['steps_per_epoch'],
+                    record['data']['prompts_per_step'], record['data']['prompts_per_mask']) != (512, 64, 8, 4):
+                raise LaunchRefused('Phase C production requires 512 questions, 64 steps/epoch, 8 prompts/step, 4 prompts/mask')
+            if not (128 <= int(tr['steps']) <= 512):
+                raise LaunchRefused(f"Phase C production training.steps must be in 128..512 (2-8 epochs), got {tr['steps']}")
+            if not (0.0 < float(record['optimizer']['masks']['lr']) <= 0.05):
+                raise LaunchRefused(f"Phase C production optimizer.masks.lr must be in (0, 0.05], got {record['optimizer']['masks']['lr']}")
+            if record['evaluation']['cohort150']['steps'] != [int(tr['steps'])]:
+                raise LaunchRefused('Phase C production evaluation.cohort150.steps must match [training.steps]')
+    elif mode == 'production':
         for dotted, expected in PRODUCTION.items():
             actual = sp._get(record, dotted)
             if not sp._same(actual, expected):
                 raise LaunchRefused(f'production {dotted} must be {expected!r}, got {actual!r}')
 
-    obj = record['objective']
-    if obj['lambda_regime'] not in ('scaled', 'run-b1-lower', 'run-b2-higher'):
-        raise LaunchRefused('objective.lambda_regime must be "scaled", "run-b1-lower", or "run-b2-higher"')
+    valid_regimes = ('scaled', 'run-b1-lower', 'run-b2-higher', 'distill-explicit') if is_v2 else ('scaled', 'run-b1-lower', 'run-b2-higher')
+    if obj['lambda_regime'] not in valid_regimes:
+        raise LaunchRefused(f'objective.lambda_regime must be one of {valid_regimes}')
     if obj['l0_lambda'] <= 0:
         raise LaunchRefused('objective.l0_lambda must be positive')
     routing = record['routing']
@@ -365,7 +505,8 @@ def validate(
         if not routing['gate_receipt'] or routing['gate_receipt'] == 'none':
             raise LaunchRefused(f'regime {obj["lambda_regime"]} requires routing.gate_receipt from verified scout')
 
-    missing = [d for d in REQUIRED_DECISIONS if d not in record['decisions']]
+    req_dec = REQUIRED_DECISIONS_V2 if is_v2 else REQUIRED_DECISIONS
+    missing = [d for d in req_dec if d not in record['decisions']]
     if missing:
         raise LaunchRefused(f'decisions missing: {missing}')
 
@@ -398,8 +539,10 @@ def load_launch_record(
 def draft_problems(draft_path: str | Path) -> list[str]:
     import yaml
     record = yaml.safe_load(Path(draft_path).read_text(encoding='utf-8'))
-    filled = set(USER_FILLED)
-    return [p for p in cc.typecheck(record, SCHEMA)
+    is_v2 = isinstance(record, Mapping) and _is_v2_record(record)
+    schema = SCHEMA_V2 if is_v2 else SCHEMA
+    filled = set(USER_FILLED_V2 if is_v2 else USER_FILLED)
+    return [p for p in cc.typecheck(record, schema)
             if not (p.endswith('(unresolved: null)') and p.split(' ')[0] in filled)]
 
 
@@ -418,10 +561,14 @@ def finalize_draft(
     merged_fill = dict(fill or {})
     merged_fill.setdefault('executable_sha256', exec_sha)
 
+    raw_peek = yaml.safe_load(Path(draft_path).read_text(encoding='utf-8'))
+    fillable = USER_FILLED_V2 if (isinstance(raw_peek, Mapping) and _is_v2_record(raw_peek)) else USER_FILLED
+
     numeric_lambda = merged_fill.pop('objective.l0_lambda', None)
+    numeric_beta_kl = merged_fill.pop('objective.beta_kl', None)
     gate_receipt_override = merged_fill.pop('routing.gate_receipt', None)
-    if numeric_lambda is not None or gate_receipt_override is not None:
-        raw = yaml.safe_load(Path(draft_path).read_text(encoding='utf-8'))
+    if numeric_lambda is not None or numeric_beta_kl is not None or gate_receipt_override is not None:
+        raw = raw_peek
         if numeric_lambda is not None:
             obj = raw.get('objective') if isinstance(raw, dict) else None
             if not isinstance(obj, dict):
@@ -431,6 +578,15 @@ def finalize_draft(
                     f"draft already sets objective.l0_lambda={obj['l0_lambda']!r}; refusing overwrite with {numeric_lambda!r}"
                 )
             obj['l0_lambda'] = float(numeric_lambda)
+        if numeric_beta_kl is not None:
+            obj = raw.get('objective') if isinstance(raw, dict) else None
+            if not isinstance(obj, dict):
+                raise LaunchRefused('draft missing objective mapping')
+            if obj.get('beta_kl') is not None and not sp._same(obj['beta_kl'], float(numeric_beta_kl)):
+                raise LaunchRefused(
+                    f"draft already sets objective.beta_kl={obj['beta_kl']!r}; refusing overwrite with {numeric_beta_kl!r}"
+                )
+            obj['beta_kl'] = float(numeric_beta_kl)
         if gate_receipt_override is not None:
             routing = raw.get('routing') if isinstance(raw, dict) else None
             if not isinstance(routing, dict):
@@ -446,13 +602,13 @@ def finalize_draft(
             return cc.finalize_draft(
                 tmp_draft, out_path, code_commit=code_commit, pod_id=pod_id, fill=merged_fill,
                 validator=lambda r, *, code_commit: validate(r, code_commit=code_commit, executable_sha256=exec_sha),
-                fillable=USER_FILLED,
+                fillable=fillable,
             )
 
     return cc.finalize_draft(
         draft_path, out_path, code_commit=code_commit, pod_id=pod_id, fill=merged_fill,
         validator=lambda r, *, code_commit: validate(r, code_commit=code_commit, executable_sha256=exec_sha),
-        fillable=USER_FILLED,
+        fillable=fillable,
     )
 
 
@@ -607,29 +763,48 @@ def plan_from_pool(
     epoch_steps = int(data['steps_per_epoch'])
     d_const = float(pool_meta['d_const_tokens'])
 
+    is_v2 = _is_v2_record(record)
     order = build_epoch_windows(epoch1_ids, total_steps=total, data_order_base=int(record['seeds']['data_order_base']))
-    steps = [
-        dict(
-            step=s,
-            epoch=(s - 1) // epoch_steps + 1,
-            ids=ids,
-            batch_size=len(ids),
-            mask_groups=sp._groups(len(ids), int(data['prompts_per_mask'])),
-            lr_multiplier=sp.lr_multiplier(s, warmup=warmup, total=total),
-            masks='trainable' if s <= freeze else 'frozen-binary',
-        )
-        for s, ids in enumerate(order, 1)
-    ]
+    if is_v2:
+        mfu = int(training['mask_freeze_until_step'])
+        l0r = int(training['l0_ramp_steps'])
+        steps = [
+            dict(
+                step=s,
+                epoch=(s - 1) // epoch_steps + 1,
+                ids=ids,
+                batch_size=len(ids),
+                mask_groups=sp._groups(len(ids), int(data['prompts_per_mask'])),
+                lr_multiplier=sp.lr_multiplier(s, warmup=warmup, total=total),
+                mask_lr_multiplier=phase_c_mask_lr_multiplier(s, mask_freeze_until=mfu, freeze_after=freeze),
+                l0_multiplier=phase_c_l0_multiplier(s, mask_freeze_until=mfu, l0_ramp_steps=l0r, freeze_after=freeze),
+                masks='warmup-open' if s <= mfu else ('trainable' if s <= freeze else 'frozen-binary'),
+            )
+            for s, ids in enumerate(order, 1)
+        ]
+    else:
+        steps = [
+            dict(
+                step=s,
+                epoch=(s - 1) // epoch_steps + 1,
+                ids=ids,
+                batch_size=len(ids),
+                mask_groups=sp._groups(len(ids), int(data['prompts_per_mask'])),
+                lr_multiplier=sp.lr_multiplier(s, warmup=warmup, total=total),
+                masks='trainable' if s <= freeze else 'frozen-binary',
+            )
+            for s, ids in enumerate(order, 1)
+        ]
 
     arm_seeds = dict(
         data_order_base=int(record['seeds']['data_order_base']),
         read_init_base=arm_seed,
         mask_noise=arm_seed + int(record['seeds']['mask_noise_offset']),
     )
-    settings = {
-        k: record[k]
-        for k in ('model', 'data', 'training', 'objective', 'hard_concrete', 'runtime', 'storage', 'evaluation', 'decisions')
-    }
+    settings_keys = ('model', 'data', 'training', 'objective', 'hard_concrete', 'runtime', 'storage', 'evaluation', 'decisions')
+    if is_v2:
+        settings_keys = settings_keys + ('circuit_breaker',)
+    settings = {k: record[k] for k in settings_keys}
     settings['seeds'] = arm_seeds
 
     inputs_payload: dict[str, Any] = {
@@ -642,7 +817,7 @@ def plan_from_pool(
         inputs_payload.update(dict(extra_inputs_sha256))
 
     plan = dict(
-        schema=PLAN_SCHEMA,
+        schema=PLAN_SCHEMA_V2 if is_v2 else PLAN_SCHEMA,
         arm=arm,
         run_id=arm_record['run_id'],
         rank=arm_record['rank'],

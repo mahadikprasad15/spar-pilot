@@ -1,0 +1,151 @@
+# Phase C Approach B — Forward-KL Distillation from Dense Offline-GRPO (ckpt-64) Production DRAFT (v2).
+# Noise-free compression control: minimizes exact full-vocab KL(pi_Dense-OffGRPO || pi_theta) + L0 on the
+# exact same 512-question rollout pool, cleanly isolating RL gradient noise from intrinsic neuron sparsity.
+schema: sparse-rewiring-offgrpo/launch-record-v2
+mode: production
+label: production-offgrpo-phase-c-distill
+code_commit: null
+executable_sha256: null
+
+pod_id: null
+pod_stop_commands: ['runpodctl stop pod {id}', 'runpodctl pod stop {id}']
+volume_identity: sl-0
+export_repo: Prasadmahadik/spar-sparse-rewiring-artifacts
+hourly_cost_usd: not-tracked
+timeouts_seconds: {copy: 900, export_attempt: 1200, stop_attempt: 120, writer_join: 300}
+marker_stale_seconds: 900
+disk: {min_free_gb: 20, container_total_gb: 80}
+
+hardware: {gpu: A100-80GB, count: 1}
+
+arms:
+  sparse-offgrpo-distill-r1-s42: {run_id: sparse-offgrpo-distill-r1-s42, rank: 1, read_lr: 1.0e-3, seed: 42}
+  sparse-offgrpo-distill-r1-s43: {run_id: sparse-offgrpo-distill-r1-s43, rank: 1, read_lr: 1.0e-3, seed: 43}
+
+model: {layers: 28, hidden: 1536, intermediate: 8960, parts: [gate, up], positions: all-unpadded}
+
+data:
+  recipe: offline-grpo-pool
+  total_questions: 512
+  draws_per_question: 8
+  steps_per_epoch: 64
+  prompts_per_step: 8
+  prompts_per_mask: 4
+  microbatch_draws: 4
+  epoch1_order: offline-grpo-v1-frozen-windows
+  later_epochs: reshuffle-64-windows-per-epoch
+  denominator: pool-mean-window-tokens
+  zero_advantage_policy: skip-backward-identical
+
+training:
+  steps: 256
+  warmup_steps: 16
+  schedule: linear-warmup-cosine-to-zero
+  mask_freeze_until_step: 32
+  l0_ramp_steps: 96
+  freeze_after_step: 224
+  freeze_rule: z_det>0
+
+objective:
+  loss_type: forward-kl-distill
+  tis_cap: 2.0
+  kl_mode: exact_forward
+  beta_kl: 0.0
+  lambda_regime: distill-explicit
+  lambda_scale: 1.0
+  l0_lambda: null
+  l0_term: once-per-step-expected-active-gated
+  survivor_min: 4
+  survivor_max: 40
+  conditional_lambda_factor: 3.0
+
+optimizer:
+  name: adamw
+  implementation: foreach-off
+  reads: {betas: [0.9, 0.99], eps: 1.0e-8, weight_decay: 0.0, clip_norm: 1.0}
+  masks: {lr: 0.03, betas: [0.9, 0.99], eps: 1.0e-8, weight_decay: 0.0, clip: none}
+
+hard_concrete: {beta: 0.6666666666666666, gamma: -0.1, zeta: 1.1, log_alpha_init: 1.0,
+                read_init: 'a~N(0,1)/sqrt(d);b=0'}
+
+seeds: {data_order_base: 42, mask_noise_offset: 1000}
+
+runtime:
+  dtype: float32
+  precision: ieee
+  attention: eager
+  kv_cache: off-in-training
+  gradient_checkpointing: non-reentrant
+  determinism: full
+  cublas_workspace: ':4096:8'
+
+checkpoints: [0, 32, 64, 128, 192, 224, 256]
+
+cadences:
+  step_metrics_every: 1
+  validation_ce_every: 16
+  gate_snapshot_every: 16
+  settle: {first: 160, every: 32, jaccard_min: 0.99, expected_change_max: 0.02}
+
+circuit_breaker:
+  min_step: 16
+  min_mean_rho: 0.80
+  max_exact_kl: 0.20
+  greedy_probe_every: 64
+  greedy_probe_questions: 32
+  min_greedy_acc: 0.72
+  max_greedy_tokens: 400.0
+
+storage:
+  checkpoint_contents: [read_factors, log_alpha, seal]
+  optimizer_state: none
+  interruption: restart-from-step-0
+  gate_snapshot_dtype: float16
+
+evaluation:
+  validation: {questions: 128, targets: val128-grpo-pool, generator_engine: hf-fp32-ieee, ce_masks: deterministic, greedy_at: checkpoints}
+  cohort150: {steps: [256], role: evaluation-only}
+  cap: 1024
+  eos_token_id: 151645
+  repetition_penalty: 1.0
+  scorer: flexible-v3
+  batch_size: 16
+
+qualification:
+  memory_fraction: 0.80
+  disposable_steps: 4
+  greedy_questions: 16
+  cached_vs_forced_rows: 8
+  cached_vs_forced_abs_max: 1.0e-3
+  recompute_rel_max: 1.0e-5
+  step1_push_atol: 1.0e-6
+  step1_push_rtol: 1.0e-4
+
+routing:
+  gate_receipt: none
+  headroom_summary: null
+
+decisions:
+  OG-D1: '[user 2026-12-05] One-Sided TIS-CISPO baseline; Approach B uses exact forward-KL distillation control'
+  OG-D2: '[user 2026-12-05] Validation pool pinned to Stage-1 val128-grpo-pool'
+  OG-D3: '[user 2026-12-05] Two-sided scout survival gate [4, 40]'
+  OG-D4: '[user 2026-12-05] Rank 1 only (no Rank 0): scout seed 42 first, then seed 43'
+  OG-D5: '[user 2026-12-05] Rank-1 read optimizer with clip_norm=1.0 and unclipped masks'
+  OG-D6: '[user 2026-12-05] Fixed pool-mean window token denominator and active-group gated L0'
+  OG-D7: '[user 2026-12-05] Linear warmup + cosine schedule with z_det>0 binary freeze'
+  OG-D8: '[user 2026-12-05] 4 prompts per mask and microbatch_draws=4 gated by qualification parity'
+  OG-D9: '[user 2026-12-05] Export all Rank-1 artifacts to Prasadmahadik/spar-sparse-rewiring-artifacts'
+  PC-D1: '[user 2026-12-09] Exact full-vocab forward-KL distillation KL(pi_Dense-OffGRPO || pi_theta) over 512-q pool'
+  PC-D2: '[user 2026-12-09] Two-phase warmup: hold masks open for 32 steps before gentle L0 pruning'
+  PC-D3: '[user 2026-12-09] Gentle mask_lr=0.03 + 96-step L0 ramp + read_lr=1.0e-3'
+  PC-D4: '[user 2026-12-09] 4-epoch horizon (256 steps, freeze at 224) with explicit calibrated lambda'
+  PC-D5: '[user 2026-12-09] Mid-run circuit breaker on mean_rho, exact_kl, and 32-q greedy val128 probe'
+
+inputs:
+  artifact_root: null
+  bundle: null
+  model_dir: null
+  work_dir: null
+  offline_pool_dir: imports/offline-grpo-v1/runs/offline-grpo/offline-grpo-v1-pool/pool
+  offline_grpo_adapter: imports/offline-grpo-v1/runs/offline-grpo/offline-grpo-v1-training/training/checkpoints/checkpoint-64
+  val128_grpo_pool: null

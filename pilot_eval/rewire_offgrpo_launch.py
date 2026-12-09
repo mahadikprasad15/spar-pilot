@@ -369,7 +369,37 @@ def _evaluate_offgrpo_references_impl(
         deterministic_masks=True,
     )
 
+    # Exact full-vocab KL(pi_dense || pi_base) on the same validation pool for analytical Phase C beta_kl calibration.
+    exact_kl_rev_sum = 0.0
+    exact_kl_fwd_sum = 0.0
+    exact_kl_tok = 0
+    flat_pairs: list[tuple[list[int], list[int]]] = []
+    for win in pool_windows:
+        for row in win:
+            p_ids = [int(t) for t in row['input_ids']]
+            for draw in sorted(row['draws'], key=lambda d: int(d['draw_index'])):
+                flat_pairs.append((p_ids, [int(t) for t in draw['generated_token_ids']]))
+    flat_pairs.sort(key=lambda pair: len(pair[0]) + len(pair[1]))
+    with torch.inference_mode():
+        for start in range(0, len(flat_pairs), int(batch_size)):
+            chunk_pairs = flat_pairs[start:start + int(batch_size)]
+            ids, att, pos, spans = rgrpo._right_pad_sequences(chunk_pairs, pad_token_id=pad_id, device=device)
+            base_logits = base_model(input_ids=ids, attention_mask=att, position_ids=pos, use_cache=False).logits
+            dense_logits = dense_model(input_ids=ids, attention_mask=att, position_ids=pos, use_cache=False).logits
+            _, rev_s, fwd_s = rgrpo._exact_span_kl(dense_logits, base_logits, spans, mode='exact_reverse')
+            exact_kl_rev_sum += rev_s
+            exact_kl_fwd_sum += fwd_s
+            exact_kl_tok += sum(n_tok for _, n_tok in spans)
+            del base_logits, dense_logits
+    dense_exact_kl_rev = exact_kl_rev_sum / float(max(exact_kl_tok, 1))
+    dense_exact_kl_fwd = exact_kl_fwd_sum / float(max(exact_kl_tok, 1))
+
     scaled = ogp.compute_offgrpo_scaled_lambda(untuned_tis['tis_surrogate'], dense_tis['tis_surrogate'])
+    beta_kl_analytical = (
+        float(scaled['delta_j_offgrpo']) / (2.0 * dense_exact_kl_rev)
+        if dense_exact_kl_rev > 1e-12
+        else None
+    )
     greedy_metrics: dict[str, Any] = {}
     if val_questions is not None and val_question_ids is not None and eos_token_id is not None:
         from transformers import AutoTokenizer
@@ -433,6 +463,9 @@ def _evaluate_offgrpo_references_impl(
         'lambda_scaled': float(scaled['lambda_scaled']),
         'untuned_kl_k3': float(untuned_tis['kl_k3']),
         'dense_kl_k3': float(dense_tis['kl_k3']),
+        'dense_exact_kl_reverse': float(dense_exact_kl_rev),
+        'dense_exact_kl_forward': float(dense_exact_kl_fwd),
+        'beta_kl_analytical': float(beta_kl_analytical) if beta_kl_analytical is not None else None,
         'greedy': greedy_metrics,
     }
     summary['summary_sha256'] = _canonical_sha256(summary)
@@ -1047,9 +1080,20 @@ class OffGRPOQualification:
         d_const = float(self.pool_meta['d_const_tokens'])
         tis_cap = float(self.record['objective']['tis_cap'])
         beta_kl = float(self.record['objective']['beta_kl'])
+        kl_mode = str(self.record['objective'].get('kl_mode', 'k3'))
+        loss_type = str(self.record['objective'].get('loss_type', 'one-sided-tis-cispo'))
         mb_draws = int(self.record['data']['microbatch_draws'])
         first_arm = next(iter(self.arm_plans))
         plan = self.arm_plans[first_arm]
+        teacher_model = (
+            _load_causal_policy(
+                self.record['inputs']['model_dir'],
+                self.record['inputs']['offline_grpo_adapter'],
+                device=str(self.backend.device),
+            )
+            if loss_type == 'forward-kl-distill'
+            else None
+        )
 
         model = self._fresh_rewired_model(rank=1, seed=42)
         sample_ids = torch.tensor(
@@ -1104,6 +1148,7 @@ class OffGRPOQualification:
             rgrpo.backward_mask_group(
                 model, wb, p_start=0, p_end=wb.mask_groups[0][1],
                 d_const_tokens=d_const, tis_cap=tis_cap, beta_kl=beta_kl,
+                kl_mode=kl_mode, loss_type=loss_type, teacher_model=teacher_model,
                 microbatch_draws=mb_draws, pad_token_id=pad_id, skip_zero_advantage=True,
             )
             batched_grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
@@ -1114,6 +1159,7 @@ class OffGRPOQualification:
                 rgrpo.backward_mask_group(
                     model, wb, p_start=p_idx, p_end=p_idx + 1,
                     d_const_tokens=d_const, tis_cap=tis_cap, beta_kl=beta_kl,
+                    kl_mode=kl_mode, loss_type=loss_type, teacher_model=teacher_model,
                     microbatch_draws=mb_draws, pad_token_id=pad_id, skip_zero_advantage=True,
                 )
             singleton_grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
@@ -1135,6 +1181,7 @@ class OffGRPOQualification:
             rgrpo.backward_mask_group(
                 model, wb, p_start=0, p_end=wb.mask_groups[0][1],
                 d_const_tokens=d_const, tis_cap=tis_cap, beta_kl=beta_kl,
+                kl_mode=kl_mode, loss_type=loss_type, teacher_model=teacher_model,
                 microbatch_draws=mb_draws, pad_token_id=pad_id, skip_zero_advantage=True,
             )
             ckpt_grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
@@ -1149,29 +1196,33 @@ class OffGRPOQualification:
             if max_rel > float(q['recompute_rel_max']) and max(float(g.abs().max().item()) for g in batched_grads.values()) > 1e-7:
                 recompute_ok = False
 
-            # Zero-update verify (all zero advantages -> zero gradients).
-            zero_wb = rgrpo.GRPOWindowBatch(
-                step=1,
-                prompt_ids=wb.prompt_ids[:1],
-                prompt_token_ids=wb.prompt_token_ids[:1],
-                completion_token_ids=wb.completion_token_ids[:8],
-                advantages=[0.0] * 8,
-                ref_log_probs=wb.ref_log_probs[:8],
-                dead_group_fraction=1.0,
-                active_group_fraction=0.0,
-                mask_groups=[(0, 1)],
-                pre_drawn_u=None,
-            )
-            model.zero_grad(set_to_none=True)
-            cache.begin_step(3, 1)
-            cache.draw_group(layer_shapes, dtype=torch.float32)
-            z_stats = rgrpo.backward_mask_group(
-                model, zero_wb, p_start=0, p_end=1,
-                d_const_tokens=d_const, tis_cap=tis_cap, beta_kl=beta_kl,
-                microbatch_draws=mb_draws, pad_token_id=pad_id, skip_zero_advantage=True,
-            )
-            cache.clear()
-            zero_ok = (z_stats['active_draws'] == 0) and all(p.grad is None for p in model.parameters())
+            # Zero-update verify (all zero advantages -> zero gradients for TIS-CISPO; N/A for distillation).
+            if loss_type == 'forward-kl-distill':
+                zero_ok = True
+            else:
+                zero_wb = rgrpo.GRPOWindowBatch(
+                    step=1,
+                    prompt_ids=wb.prompt_ids[:1],
+                    prompt_token_ids=wb.prompt_token_ids[:1],
+                    completion_token_ids=wb.completion_token_ids[:8],
+                    advantages=[0.0] * 8,
+                    ref_log_probs=wb.ref_log_probs[:8],
+                    dead_group_fraction=1.0,
+                    active_group_fraction=0.0,
+                    mask_groups=[(0, 1)],
+                    pre_drawn_u=None,
+                )
+                model.zero_grad(set_to_none=True)
+                cache.begin_step(3, 1)
+                cache.draw_group(layer_shapes, dtype=torch.float32)
+                z_stats = rgrpo.backward_mask_group(
+                    model, zero_wb, p_start=0, p_end=1,
+                    d_const_tokens=d_const, tis_cap=tis_cap, beta_kl=beta_kl,
+                    kl_mode=kl_mode, loss_type=loss_type, teacher_model=teacher_model,
+                    microbatch_draws=mb_draws, pad_token_id=pad_id, skip_zero_advantage=True,
+                )
+                cache.clear()
+                zero_ok = (z_stats['active_draws'] == 0) and all(p.grad is None for p in model.parameters())
 
             # Step-1 push: apply AdamW step and check parameter update moved.
             read_params, mask_params = rgrpo.rt.split_read_and_mask_parameters(model)
@@ -1179,7 +1230,7 @@ class OffGRPOQualification:
             opt = torch.optim.AdamW(
                 [
                     {'params': read_params, 'lr': float(plan['read_lr']), 'betas': (0.9, 0.99), 'eps': 1e-8, 'weight_decay': 0.0},
-                    {'params': mask_params, 'lr': 0.1, 'betas': (0.9, 0.99), 'eps': 1e-8, 'weight_decay': 0.0},
+                    {'params': mask_params, 'lr': float(self.record['optimizer']['masks']['lr']), 'betas': (0.9, 0.99), 'eps': 1e-8, 'weight_decay': 0.0},
                 ],
                 foreach=False,
             )
@@ -1189,12 +1240,13 @@ class OffGRPOQualification:
             rgrpo.backward_mask_group(
                 model, wb, p_start=0, p_end=wb.mask_groups[0][1],
                 d_const_tokens=d_const, tis_cap=tis_cap, beta_kl=beta_kl,
+                kl_mode=kl_mode, loss_type=loss_type, teacher_model=teacher_model,
                 microbatch_draws=mb_draws, pad_token_id=pad_id, skip_zero_advantage=True,
             )
             cache.clear()
             opt.step()
             moved = max(float((p.detach() - b).abs().max().item()) for p, b in zip(read_params, read_before))
-            step1_ok = moved > 0.0 or not any(abs(a) > 0 for a in wb.advantages)
+            step1_ok = moved > 0.0 or (loss_type != 'forward-kl-distill' and not any(abs(a) > 0 for a in wb.advantages))
         finally:
             rm.set_gate(model, None)
 
@@ -1231,6 +1283,7 @@ class OffGRPOQualification:
         disp_steps = int(q['disposable_steps'])
         disp_plan = dict(base_plan)
         disp_plan['settings'] = dict(base_plan['settings'])
+        disp_plan['settings'].pop('circuit_breaker', None)
         disp_plan['settings']['training'] = dict(
             base_plan['settings']['training'],
             steps=disp_steps,
@@ -1243,6 +1296,17 @@ class OffGRPOQualification:
         disp_plan['gate_snapshot_steps'] = [0, disp_steps]
         disp_plan['settle_steps'] = []
         disp_plan['plan_sha256'] = sp.plan_sha256(disp_plan)
+
+        loss_type = str(self.record['objective'].get('loss_type', 'one-sided-tis-cispo'))
+        teacher_model = (
+            _load_causal_policy(
+                self.record['inputs']['model_dir'],
+                self.record['inputs']['offline_grpo_adapter'],
+                device=str(self.backend.device),
+            )
+            if loss_type == 'forward-kl-distill'
+            else None
+        )
 
         pad_id = self._pad_id()
         d_const = float(self.pool_meta['d_const_tokens'])
@@ -1283,6 +1347,8 @@ class OffGRPOQualification:
                     expected_base_sha256=exp_sha,
                     execution_kind=exec_kind,
                     gradient_checkpointing=grad_ckpt,
+                    teacher_model=teacher_model,
+                    circuit_breaker={},
                 ),
                 runtime_sha256=rt_sha,
                 code_commit=code_commit,
@@ -1509,6 +1575,7 @@ def _verify_train_headroom_binding(
     factor: float,
     headroom: Mapping[str, Any],
     expected_pool_file_sha256: str,
+    lambda_scale: float = 1.0,
 ) -> None:
     """Verify training lambda and Stage-1 headroom calibration agree on the exact same validation pool."""
     if headroom.get('val128_pool_file_sha256') != expected_pool_file_sha256:
@@ -1516,9 +1583,9 @@ def _verify_train_headroom_binding(
             f'headroom val128_pool_file_sha256 {headroom.get("val128_pool_file_sha256")!r} != '
             f'record val128_grpo_pool {expected_pool_file_sha256!r}'
         )
-    if mode != 'production':
+    if mode != 'production' or lambda_regime == 'distill-explicit':
         return
-    lam_scaled = float(headroom['lambda_scaled'])
+    lam_scaled = float(headroom['lambda_scaled']) * float(lambda_scale)
     if lambda_regime == 'scaled':
         expected_lam = lam_scaled
     elif lambda_regime == 'run-b1-lower':
@@ -1688,6 +1755,7 @@ def build_chain(
                 factor=float(record['objective']['conditional_lambda_factor']),
                 headroom=headroom,
                 expected_pool_file_sha256=data['val_pool']['file_sha256'],
+                lambda_scale=float(record['objective'].get('lambda_scale', 1.0)),
             )
 
             model = AutoModelForCausalLM.from_pretrained(
@@ -1698,6 +1766,14 @@ def build_chain(
             ).to(device)
             hc_cfg = record['hard_concrete']
             rm.install(model, rank=int(plan['rank']), seed=int(plan['seed']), mask_init=float(hc_cfg['log_alpha_init']))
+
+            loss_type = str(record['objective'].get('loss_type', 'one-sided-tis-cispo'))
+            kl_mode = str(record['objective'].get('kl_mode', 'k3'))
+            teacher_model = (
+                _load_causal_policy(record['inputs']['model_dir'], data['dense_dir'], device=device)
+                if loss_type == 'forward-kl-distill'
+                else None
+            )
 
             ref_lp = rgrpo.precompute_base_log_probs(
                 model, data['pool_windows'], pad_token_id=pad_id, batch_size=int(record['evaluation']['batch_size'])
@@ -1713,6 +1789,8 @@ def build_chain(
                 prompts_per_mask=int(record['data']['prompts_per_mask']),
             )
 
+            want_exact_val_kl = kl_mode.startswith('exact_') or loss_type == 'forward-kl-distill'
+
             def _val_fn(mdl: Any, step: int) -> dict[str, Any]:
                 del step
                 res = rgrpo.evaluate_tis_surrogate(
@@ -1723,11 +1801,48 @@ def build_chain(
                     pad_token_id=pad_id,
                     batch_size=int(record['evaluation']['batch_size']),
                     deterministic_masks=True,
+                    compute_exact_kl=want_exact_val_kl,
                 )
-                return {
+                out_v: dict[str, Any] = {
                     'tis_surrogate': float(res['tis_surrogate']),
                     'kl_k3': float(res['kl_k3']),
                 }
+                if 'exact_kl_reverse' in res:
+                    out_v['exact_kl_reverse'] = float(res['exact_kl_reverse'])
+                    out_v['exact_kl_forward'] = float(res['exact_kl_forward'])
+                return out_v
+
+            cb_cfg = dict(record.get('circuit_breaker') or {})
+            greedy_probe_fn = None
+            if cb_cfg and int(cb_cfg.get('greedy_probe_every', 0) or 0) > 0:
+                n_probe = min(int(cb_cfg['greedy_probe_questions']), len(data['val_question_ids']))
+                probe_ids = list(data['val_question_ids'][:n_probe])
+                probe_qs = {qid: data['val_questions'][qid] for qid in probe_ids}
+
+                def _greedy_probe(mdl: Any, step: int) -> dict[str, Any]:
+                    gv = reval.evaluate_greedy(
+                        mdl,
+                        probe_qs,
+                        probe_ids,
+                        arm_dir / 'probes' / f'step-{step}',
+                        arm=arm_name,
+                        step=step,
+                        cohort='gsm8k-train-val128',
+                        decode=decode,
+                        pad_token_id=pad_id,
+                        eos_token_id=eos_id,
+                        cap=int(record['evaluation']['cap']),
+                        batch_size=int(record['evaluation']['batch_size']),
+                        final_step=int(record['training']['steps']),
+                        mode=str(record['mode']),
+                    )
+                    return {
+                        'accuracy': float(gv['scores']['accuracy']),
+                        'tokens_mean': float(gv['scores'].get('mean_completion_tokens', 0.0) or 0.0),
+                        'questions': len(probe_ids),
+                    }
+
+                greedy_probe_fn = _greedy_probe
 
             train_summary = rckpt.run_arm(
                 arm_dir,
@@ -1740,12 +1855,15 @@ def build_chain(
                     plan=p,
                     d_const_tokens=float(data['pool_meta']['d_const_tokens']),
                     sink=sink,
+                    teacher_model=teacher_model,
                     pad_token_id=pad_id,
                     model_context_limit=ctx_limit,
                     expected_base_sha256=base_hash_fn(),
                     execution_kind=exec_kind,
                     gradient_checkpointing=grad_ckpt,
                     val_fn=_val_fn,
+                    greedy_probe_fn=greedy_probe_fn,
+                    circuit_breaker=cb_cfg,
                 ),
                 runtime_sha256=rt_sha,
                 code_commit=code_commit,
@@ -1927,24 +2045,31 @@ def seal_offgrpo_draft(
     val128_grpo_pool: str,
     headroom_summary: str,
     l0_lambda: float | None = None,
+    beta_kl: float | None = None,
     gate_receipt: str | None = None,
     scout_arm_dir: str | None = None,
     pod_id: str | None = None,
     code_identity: Mapping[str, Any] | None = None,
 ) -> Path:
-    """Seal an Offline-GRPO YAML draft into a validated JSON launch record."""
+    """Seal an Offline-GRPO YAML draft (v1 or Phase C v2) into a validated JSON launch record."""
     import yaml
 
     ident = dict(code_identity) if code_identity is not None else k2p.verified_code_identity(require_clean=True)
     raw = yaml.safe_load(Path(draft_path).read_text(encoding='utf-8'))
+    is_v2 = isinstance(raw, Mapping) and raw.get('schema') == ogp.LAUNCH_SCHEMA_V2
     obj = raw.get('objective') or {}
     regime = str(obj.get('lambda_regime') or '')
+    lambda_scale = float(obj.get('lambda_scale', 1.0)) if is_v2 else 1.0
     val_pool_sha = file_hash(val128_grpo_pool)
     headroom = verify_headroom_summary(headroom_summary, expected_pool_sha256=val_pool_sha)
-    calibrated_lam = float(headroom['lambda_scaled'])
+    calibrated_lam = float(headroom['lambda_scaled']) * lambda_scale
 
     if regime == 'scaled':
         expected_lam = calibrated_lam
+    elif regime == 'distill-explicit' and is_v2:
+        if l0_lambda is None and obj.get('l0_lambda') is None:
+            raise LaunchRefused('distill-explicit regime requires --l0-lambda or explicit objective.l0_lambda in draft')
+        expected_lam = float(l0_lambda if l0_lambda is not None else obj['l0_lambda'])
     elif regime in ('run-b1-lower', 'run-b2-higher'):
         if not gate_receipt or gate_receipt == 'none':
             raise LaunchRefused(f'sealing regime {regime!r} requires --gate-receipt from verified scout')
@@ -1985,6 +2110,14 @@ def seal_offgrpo_draft(
         'routing.headroom_summary': str(Path(headroom_summary).resolve()),
         'routing.gate_receipt': str(Path(gate_receipt).resolve()) if gate_receipt not in (None, 'none') else 'none',
     }
+    if is_v2:
+        if beta_kl is not None:
+            fill['objective.beta_kl'] = float(beta_kl)
+        elif obj.get('beta_kl') is None:
+            if headroom.get('beta_kl_analytical') is not None:
+                fill['objective.beta_kl'] = float(headroom['beta_kl_analytical'])
+            else:
+                raise LaunchRefused('v2 draft has objective.beta_kl=null; pass --beta-kl or seal against a headroom summary with beta_kl_analytical')
     return ogp.finalize_draft(
         draft_path,
         out_path,
@@ -2015,6 +2148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for key in ('artifact-root', 'bundle', 'model-dir', 'work-dir', 'val128-grpo-pool', 'headroom-summary'):
         seal.add_argument(f'--{key}', required=True)
     seal.add_argument('--l0-lambda', type=float, default=None)
+    seal.add_argument('--beta-kl', type=float, default=None)
     seal.add_argument('--gate-receipt', default=None)
     seal.add_argument('--scout-arm-dir', default=None)
 
@@ -2057,6 +2191,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             'j_dense': summary['j_dense'],
             'delta_j_offgrpo': summary['delta_j_offgrpo'],
             'lambda_scaled': summary['lambda_scaled'],
+            'dense_exact_kl_reverse': summary.get('dense_exact_kl_reverse'),
+            'beta_kl_analytical': summary.get('beta_kl_analytical'),
             'summary_sha256': summary['summary_sha256'],
         }, indent=2))
         return 0
@@ -2071,6 +2207,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             work_dir=args.work_dir,
             val128_grpo_pool=args.val128_grpo_pool,
             l0_lambda=args.l0_lambda,
+            beta_kl=args.beta_kl,
             headroom_summary=args.headroom_summary,
             gate_receipt=args.gate_receipt,
             scout_arm_dir=args.scout_arm_dir,
