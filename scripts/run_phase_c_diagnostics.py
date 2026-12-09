@@ -141,29 +141,42 @@ def _load_lora_delta_spec(adapter_dir: str | Path) -> tuple[float, dict[str, tup
 
 
 @contextlib.contextmanager
-def _in_memory_lora_overlay(
+def _toggleable_lora_overlay(
     model: torch.nn.Module,
     scale: float,
     pairs: Mapping[str, tuple[torch.Tensor, torch.Tensor]],
-) -> Iterator[None]:
-    """Apply preloaded LoRA deltas in-place to ``model`` and restore bit-exact originals on exit."""
+) -> Iterator[Any]:
+    """Attach zero-copy GPU forward hooks for one LoRA adapter with an O(1) on/off toggle."""
     modules_by_name = dict(model.named_modules())
-    saved: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
+    flag = [True]
+    handles = []
     try:
-        with torch.no_grad():
-            for name, (a_cpu, b_cpu) in pairs.items():
-                mod = modules_by_name.get(name)
-                if mod is None or not hasattr(mod, "weight"):
-                    raise KeyError(f"module {name!r} not found in model for LoRA overlay")
-                w = mod.weight
-                saved.append((w, w.data.clone()))
-                delta = (b_cpu.to(w.device, dtype=torch.float32) @ a_cpu.to(w.device, dtype=torch.float32)) * float(scale)
-                w.data.add_(delta.to(w.dtype))
-        yield
+        for name, (a_cpu, b_cpu) in pairs.items():
+            mod = modules_by_name.get(name)
+            if mod is None or not hasattr(mod, "weight"):
+                raise KeyError(f"module {name!r} not found in model for LoRA overlay")
+            dev = mod.weight.device
+            dt = mod.weight.dtype
+            a_t = a_cpu.to(device=dev, dtype=dt)
+            b_t = (b_cpu * float(scale)).to(device=dev, dtype=dt)
+
+            def _make_hook(a_mat: torch.Tensor, b_mat: torch.Tensor) -> Any:
+                def _hook(_m: Any, inp: Any, out: Any) -> Any:
+                    if not flag[0]:
+                        return out
+                    x = inp[0]
+                    return out + (x @ a_mat.T) @ b_mat.T
+                return _hook
+
+            handles.append(mod.register_forward_hook(_make_hook(a_t, b_t)))
+
+        def _set_enabled(val: bool) -> None:
+            flag[0] = bool(val)
+
+        yield _set_enabled
     finally:
-        with torch.no_grad():
-            for w, orig in saved:
-                w.data.copy_(orig)
+        for h in handles:
+            h.remove()
 
 
 def _answer_positions(item: Mapping[str, Any]) -> list[int]:
@@ -195,21 +208,6 @@ def run_stage_d1_effective_rank(
     if not loaded_specs:
         raise ValueError("no existing dense adapters found for Stage D1")
 
-    acc: dict[str, dict[str, Any]] = {}
-    for arm_name in loaded_specs:
-        acc[arm_name] = {
-            "pre_outer": torch.zeros((hidden_dim, hidden_dim), dtype=torch.float64),
-            "pre_sum": torch.zeros((hidden_dim,), dtype=torch.float64),
-            "pre_sq": 0.0,
-            "pre_radial_sq": 0.0,
-            "post_outer": torch.zeros((hidden_dim, hidden_dim), dtype=torch.float64),
-            "post_sum": torch.zeros((hidden_dim,), dtype=torch.float64),
-            "post_sq": 0.0,
-            "kl_rev_sum": 0.0,
-            "kl_fwd_sum": 0.0,
-            "n_tok": 0,
-        }
-
     cap_pre: list[torch.Tensor] = []
     cap_post: list[torch.Tensor] = []
 
@@ -226,24 +224,39 @@ def run_stage_d1_effective_rank(
     h2 = final_norm.register_forward_hook(_post_hook)
     model.eval()
 
+    arms_out: dict[str, Any] = {}
     try:
         with torch.no_grad(), rewire_off:
-            for it in items:
-                ids_t = torch.tensor([it["input_ids"]], dtype=torch.long, device=device)
-                pos_t = torch.tensor(_answer_positions(it), dtype=torch.long, device=device)
+            for arm_name, (scale, pairs) in loaded_specs.items():
+                t_arm = time.time()
+                pre_outer = torch.zeros((hidden_dim, hidden_dim), dtype=torch.float64, device=device)
+                pre_sum = torch.zeros((hidden_dim,), dtype=torch.float64, device=device)
+                pre_sq = 0.0
+                pre_radial_sq = 0.0
+                post_outer = torch.zeros((hidden_dim, hidden_dim), dtype=torch.float64, device=device)
+                post_sum = torch.zeros((hidden_dim,), dtype=torch.float64, device=device)
+                post_sq = 0.0
+                kl_rev_sum = 0.0
+                kl_fwd_sum = 0.0
+                n_tok = 0
 
-                cap_pre.clear()
-                cap_post.clear()
-                base_logits = model(input_ids=ids_t, use_cache=False).logits[0, pos_t].float()
-                base_logp = F.log_softmax(base_logits, dim=-1)
-                base_p = base_logp.exp()
-                base_pre = cap_pre[0][pos_t].double()
-                base_post = cap_post[0][pos_t].double()
-                base_pre_hat = base_pre / base_pre.norm(dim=-1, keepdim=True).clamp(min=1e-12)
-                del base_logits
+                with _toggleable_lora_overlay(model, scale, pairs) as set_lora_on:
+                    for idx_it, it in enumerate(items, 1):
+                        ids_t = torch.tensor([it["input_ids"]], dtype=torch.long, device=device)
+                        pos_t = torch.tensor(_answer_positions(it), dtype=torch.long, device=device)
 
-                for arm_name, (scale, pairs) in loaded_specs.items():
-                    with _in_memory_lora_overlay(model, scale, pairs):
+                        set_lora_on(False)
+                        cap_pre.clear()
+                        cap_post.clear()
+                        base_logits = model(input_ids=ids_t, use_cache=False).logits[0, pos_t].float()
+                        base_logp = F.log_softmax(base_logits, dim=-1)
+                        base_p = base_logp.exp()
+                        base_pre = cap_pre[0][pos_t].double()
+                        base_post = cap_post[0][pos_t].double()
+                        base_pre_hat = base_pre / base_pre.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+                        del base_logits
+
+                        set_lora_on(True)
                         cap_pre.clear()
                         cap_post.clear()
                         dense_logits = model(input_ids=ids_t, use_cache=False).logits[0, pos_t].float()
@@ -254,45 +267,39 @@ def run_stage_d1_effective_rank(
                         dh_post = cap_post[0][pos_t].double() - base_post
                         radial_proj = (dh_pre * base_pre_hat).sum(dim=-1)
 
-                        # Exact token-level KL(pi_dense || pi_base) and KL(pi_base || pi_dense)
                         kl_rev = (dense_p * (dense_logp - base_logp)).sum(dim=-1).clamp(min=0.0)
                         kl_fwd = (base_p * (base_logp - dense_logp)).sum(dim=-1).clamp(min=0.0)
 
-                        st = acc[arm_name]
-                        dh_pre_cpu = dh_pre.cpu()
-                        dh_post_cpu = dh_post.cpu()
-                        st["pre_outer"] += dh_pre_cpu.T @ dh_pre_cpu
-                        st["pre_sum"] += dh_pre_cpu.sum(dim=0)
-                        st["pre_sq"] += float(dh_pre_cpu.pow(2).sum().item())
-                        st["pre_radial_sq"] += float(radial_proj.pow(2).sum().item())
-                        st["post_outer"] += dh_post_cpu.T @ dh_post_cpu
-                        st["post_sum"] += dh_post_cpu.sum(dim=0)
-                        st["post_sq"] += float(dh_post_cpu.pow(2).sum().item())
-                        st["kl_rev_sum"] += float(kl_rev.sum().item())
-                        st["kl_fwd_sum"] += float(kl_fwd.sum().item())
-                        st["n_tok"] += int(pos_t.numel())
-                        del dense_logits, dense_logp, dense_p
-                del base_logp, base_p
+                        pre_outer += dh_pre.T @ dh_pre
+                        pre_sum += dh_pre.sum(dim=0)
+                        pre_sq += float(dh_pre.pow(2).sum().item())
+                        pre_radial_sq += float(radial_proj.pow(2).sum().item())
+                        post_outer += dh_post.T @ dh_post
+                        post_sum += dh_post.sum(dim=0)
+                        post_sq += float(dh_post.pow(2).sum().item())
+                        kl_rev_sum += float(kl_rev.sum().item())
+                        kl_fwd_sum += float(kl_fwd.sum().item())
+                        n_tok += int(pos_t.numel())
+                        del base_logp, base_p, dense_logits, dense_logp, dense_p
+                        if idx_it % 32 == 0 or idx_it == len(items):
+                            print(f"  [D1] {arm_name}: {idx_it}/{len(items)} items ({time.time() - t_arm:.1f}s)", flush=True)
+
+                n_safe = max(int(n_tok), 1)
+                pre_spec = compute_spectrum_stats(pre_outer.cpu(), pre_sum.cpu(), n_safe, pre_sq)
+                pre_spec["radial_energy_frac"] = round(float(pre_radial_sq / max(pre_sq, 1e-18)), 4)
+                post_spec = compute_spectrum_stats(post_outer.cpu(), post_sum.cpu(), n_safe, post_sq)
+                kl_rev_mean = float(kl_rev_sum / float(n_safe))
+                kl_fwd_mean = float(kl_fwd_sum / float(n_safe))
+                arms_out[arm_name] = {
+                    "n_answer_tokens": n_safe,
+                    "pre_norm": pre_spec,
+                    "post_norm": post_spec,
+                    "kl_reverse_dense_to_base": round(kl_rev_mean, 8),
+                    "kl_forward_base_to_dense": round(kl_fwd_mean, 8),
+                }
     finally:
         h1.remove()
         h2.remove()
-
-    arms_out: dict[str, Any] = {}
-    for arm_name, st in acc.items():
-        n_tok = max(int(st["n_tok"]), 1)
-        pre_spec = compute_spectrum_stats(st["pre_outer"], st["pre_sum"], n_tok, st["pre_sq"])
-        pre_spec["radial_energy_frac"] = round(float(st["pre_radial_sq"] / max(st["pre_sq"], 1e-18)), 4)
-        post_spec = compute_spectrum_stats(st["post_outer"], st["post_sum"], n_tok, st["post_sq"])
-        kl_rev_mean = float(st["kl_rev_sum"] / float(n_tok))
-        kl_fwd_mean = float(st["kl_fwd_sum"] / float(n_tok))
-        entry: dict[str, Any] = {
-            "n_answer_tokens": n_tok,
-            "pre_norm": pre_spec,
-            "post_norm": post_spec,
-            "kl_reverse_dense_to_base": round(kl_rev_mean, 8),
-            "kl_forward_base_to_dense": round(kl_fwd_mean, 8),
-        }
-        arms_out[arm_name] = entry
 
     return {
         "complete": True,
