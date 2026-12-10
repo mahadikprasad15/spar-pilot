@@ -1620,6 +1620,7 @@ def build_chain(
     gate_receipt: Mapping[str, Any] | str | Path | None = None,
     scout_arm_dir: str | Path | None = None,
     headroom_summary: str | Path | None = None,
+    reuse_references: str | Path | None = None,
     stop_pod: bool = False,
     cpu_test_mode: bool = False,
     exporter: Any = None,
@@ -1722,6 +1723,45 @@ def build_chain(
     def _references(ctx: Any) -> dict[str, Any]:
         del ctx
         ref_dir = references_dir(local)
+        if reuse_references is not None:
+            src_ref = Path(reuse_references)
+            src_json = src_ref / 'offline_grpo_headroom.json' if src_ref.is_dir() else src_ref
+            if not src_json.is_file():
+                raise LaunchRefused(f'reuse_references missing offline_grpo_headroom.json: {src_json}')
+            summary = verify_headroom_summary(
+                src_json,
+                expected_pool_sha256=data['val_pool']['file_sha256'],
+            )
+            exp_base = base_hash_once_dir(record['inputs']['model_dir'])
+            if summary.get('base_model_sha256') != exp_base:
+                raise LaunchRefused(
+                    f'reuse_references base_model_sha256 {summary.get("base_model_sha256")!r} != {exp_base!r}'
+                )
+            exp_dense = base_hash_once_dir(data['dense_dir'])
+            if summary.get('dense_adapter_sha256') != exp_dense:
+                raise LaunchRefused(
+                    f'reuse_references dense_adapter_sha256 {summary.get("dense_adapter_sha256")!r} != {exp_dense!r}'
+                )
+            if not math.isclose(float(summary.get('tis_cap', -1.0)), float(record['objective']['tis_cap']), rel_tol=1e-9, abs_tol=1e-12):
+                raise LaunchRefused(
+                    f'reuse_references tis_cap {summary.get("tis_cap")!r} != {record["objective"]["tis_cap"]!r}'
+                )
+            au.seal_run(ref_dir, {'offline_grpo_headroom.json': summary})
+            src_greedy = src_json.parent.parent / 'reference_greedy'
+            dst_greedy = ref_dir.parent / 'reference_greedy'
+            if src_greedy.is_dir():
+                for fp in sorted(src_greedy.rglob('*')):
+                    if fp.is_file():
+                        rel = fp.relative_to(src_greedy)
+                        dst = dst_greedy / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(fp, dst)
+            return {
+                'summary_sha256': summary['summary_sha256'],
+                'lambda_scaled': summary['lambda_scaled'],
+                'reused_from': str(src_json.resolve()),
+                'outputs': [rc.REFERENCES_DIR],
+            }
         summary = evaluate_offgrpo_references(
             base_model_dir=record['inputs']['model_dir'],
             dense_adapter_dir=data['dense_dir'],
@@ -2192,6 +2232,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if name == 'run':
             p.add_argument('--gate-receipt', default=None)
             p.add_argument('--scout-arm-dir', default=None)
+            p.add_argument('--reuse-references', default=None)
             p.add_argument('--stop-pod', action='store_true')
 
     args = parser.parse_args(argv)
@@ -2295,6 +2336,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         only_arm=args.only_arm,
         gate_receipt=args.gate_receipt,
         scout_arm_dir=args.scout_arm_dir,
+        reuse_references=args.reuse_references,
         stop_pod=args.stop_pod,
         volume_identity=identity,
     )

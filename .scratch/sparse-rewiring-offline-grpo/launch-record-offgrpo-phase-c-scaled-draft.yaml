@@ -4,7 +4,7 @@
 # 5-epoch horizon (320 steps), and mid-run greedy + KL circuit breaker.
 schema: sparse-rewiring-offgrpo/launch-record-v2
 mode: production
-label: production-offgrpo-phase-c-scaled-r2
+label: production-offgrpo-phase-c-scaled-r3
 code_commit: null
 executable_sha256: null
 
@@ -43,7 +43,7 @@ training:
   warmup_steps: 16
   schedule: linear-warmup-cosine-to-zero
   mask_freeze_until_step: 64
-  l0_ramp_steps: 128
+  l0_ramp_steps: 32
   freeze_after_step: 288
   freeze_rule: z_det>0
 
@@ -51,7 +51,7 @@ objective:
   loss_type: one-sided-tis-cispo
   tis_cap: 2.0
   kl_mode: exact_reverse
-  beta_kl: null
+  beta_kl: 0.06
   lambda_regime: scaled
   lambda_scale: 0.5
   l0_lambda: null
@@ -64,7 +64,7 @@ optimizer:
   name: adamw
   implementation: foreach-off
   reads: {betas: [0.9, 0.99], eps: 1.0e-8, weight_decay: 0.0, clip_norm: 1.0}
-  masks: {lr: 0.025, betas: [0.9, 0.99], eps: 1.0e-8, weight_decay: 0.0, clip: none}
+  masks: {lr: 0.05, betas: [0.9, 0.99], eps: 1.0e-8, weight_decay: 0.0, clip: none}
 
 hard_concrete: {beta: 0.6666666666666666, gamma: -0.1, zeta: 1.1, log_alpha_init: 1.0,
                 read_init: 'a~N(0,1)/sqrt(d);b=0'}
@@ -114,7 +114,7 @@ evaluation:
 
 qualification:
   memory_fraction: 0.80
-  disposable_steps: 4
+  disposable_steps: 2
   greedy_questions: 16
   cached_vs_forced_rows: 8
   cached_vs_forced_abs_max: 1.0e-3

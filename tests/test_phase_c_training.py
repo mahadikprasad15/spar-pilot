@@ -539,6 +539,26 @@ class TestPhaseCTrainerMechanics(unittest.TestCase):
             self.assertGreater(float(probe_rows[-1]["tokens_mean"]), 0.0)
             self.assertIn("capped", probe_rows[-1])
 
+            # Verify --reuse-references reuses the sealed headroom & skips re-running evaluate_offgrpo_references
+            run_local2 = local_root / "run_reused"
+            run_local2.mkdir()
+            vol2 = root / "volume_reused"
+            vol2.mkdir()
+            with mock.patch.object(rol, "_current_git_commit", return_value="0" * 40), \
+                 mock.patch.object(rol, "evaluate_offgrpo_references", side_effect=AssertionError("should reuse references")):
+                chain2 = rol.build_chain(
+                    rec,
+                    local_root=run_local2,
+                    volume_root=vol2,
+                    pod_id="cpu-test-pod",
+                    volume_identity="sl-0",
+                    reuse_references=refs_dir,
+                    cpu_test_mode=True,
+                    exporter=lambda *a, **kw: {"repo": "stub", "verified": True, "revision": "1" * 40},
+                )
+                summary2 = chain2.run()
+            self.assertEqual(summary2["state"], "complete", summary2.get("failures"))
+
 
 if __name__ == "__main__":
     unittest.main()
