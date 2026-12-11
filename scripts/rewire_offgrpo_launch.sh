@@ -20,6 +20,7 @@ only_arm=""
 gate_receipt=""
 scout_arm_dir=""
 reuse_references=""
+reuse_qualification=""
 stop_flag=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -35,6 +36,9 @@ while [ "$#" -gt 0 ]; do
     --reuse-references)
       [ "$#" -ge 2 ] || { echo "--reuse-references requires a value" >&2; exit 2; }
       reuse_references=$2; shift 2 ;;
+    --reuse-qualification)
+      [ "$#" -ge 2 ] || { echo "--reuse-qualification requires a value" >&2; exit 2; }
+      reuse_qualification=$2; shift 2 ;;
     --stop-pod)
       stop_flag=--stop-pod; shift ;;
     *)
@@ -81,6 +85,9 @@ if [ -n "$scout_arm_dir" ]; then
 fi
 if [ -n "$reuse_references" ]; then
   run_args+=(--reuse-references "$reuse_references")
+fi
+if [ -n "$reuse_qualification" ]; then
+  run_args+=(--reuse-qualification "$reuse_qualification")
 fi
 if [ -n "$stop_flag" ]; then
   run_args+=(--stop-pod)

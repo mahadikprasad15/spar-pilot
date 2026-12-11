@@ -539,13 +539,15 @@ class TestPhaseCTrainerMechanics(unittest.TestCase):
             self.assertGreater(float(probe_rows[-1]["tokens_mean"]), 0.0)
             self.assertIn("capped", probe_rows[-1])
 
-            # Verify --reuse-references reuses the sealed headroom & skips re-running evaluate_offgrpo_references
+            # Verify --reuse-references and --reuse-qualification skip recomputation and pass chain sign-off
             run_local2 = local_root / "run_reused"
             run_local2.mkdir()
             vol2 = root / "volume_reused"
             vol2.mkdir()
+            qual_dir1 = run_local / "c-attribution" / "sparse-rewiring" / "qualification"
             with mock.patch.object(rol, "_current_git_commit", return_value="0" * 40), \
-                 mock.patch.object(rol, "evaluate_offgrpo_references", side_effect=AssertionError("should reuse references")):
+                 mock.patch.object(rol, "evaluate_offgrpo_references", side_effect=AssertionError("should reuse references")), \
+                 mock.patch.object(rol.OffGRPOQualification, "run", side_effect=AssertionError("should reuse qualification")):
                 chain2 = rol.build_chain(
                     rec,
                     local_root=run_local2,
@@ -553,6 +555,7 @@ class TestPhaseCTrainerMechanics(unittest.TestCase):
                     pod_id="cpu-test-pod",
                     volume_identity="sl-0",
                     reuse_references=refs_dir,
+                    reuse_qualification=qual_dir1,
                     cpu_test_mode=True,
                     exporter=lambda *a, **kw: {"repo": "stub", "verified": True, "revision": "1" * 40},
                 )

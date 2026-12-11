@@ -352,8 +352,9 @@ def _check_arms(record: dict[str, Any]) -> None:
             raise LaunchRefused(f'{name}.read_lr must be positive')
         if record['mode'] == 'production':
             if is_v2:
-                if not (0.0 < float(arm['read_lr']) <= 2.0e-3):
-                    raise LaunchRefused(f'{name}: Phase C production Rank 1 read_lr must be in (0, 2e-3], got {arm["read_lr"]}')
+                max_read_lr = 3.0e-3 if (record.get('objective') or {}).get('loss_type') == 'forward-kl-distill' else 2.0e-3
+                if not (0.0 < float(arm['read_lr']) <= max_read_lr):
+                    raise LaunchRefused(f'{name}: Phase C production Rank 1 read_lr must be in (0, {max_read_lr:g}], got {arm["read_lr"]}')
             elif not sp._same(arm['read_lr'], DEFAULT_R1_READ_LR):
                 raise LaunchRefused(f'{name}: production Rank 1 read_lr must be {DEFAULT_R1_READ_LR} (OG-D5)')
         if not str(arm['run_id']).replace('-', '').isalnum():
@@ -492,8 +493,9 @@ def validate(
                 raise LaunchRefused('Phase C production requires 512 questions, 64 steps/epoch, 8 prompts/step, 4 prompts/mask')
             if not (128 <= int(tr['steps']) <= 512):
                 raise LaunchRefused(f"Phase C production training.steps must be in 128..512 (2-8 epochs), got {tr['steps']}")
-            if not (0.0 < float(record['optimizer']['masks']['lr']) <= 0.05):
-                raise LaunchRefused(f"Phase C production optimizer.masks.lr must be in (0, 0.05], got {record['optimizer']['masks']['lr']}")
+            max_mask_lr = 0.15 if obj['loss_type'] == 'forward-kl-distill' else 0.05
+            if not (0.0 < float(record['optimizer']['masks']['lr']) <= max_mask_lr):
+                raise LaunchRefused(f"Phase C production optimizer.masks.lr must be in (0, {max_mask_lr:g}], got {record['optimizer']['masks']['lr']}")
             if record['evaluation']['cohort150']['steps'] != [int(tr['steps'])]:
                 raise LaunchRefused('Phase C production evaluation.cohort150.steps must match [training.steps]')
     elif mode == 'production':

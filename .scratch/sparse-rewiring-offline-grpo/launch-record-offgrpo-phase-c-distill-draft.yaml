@@ -3,7 +3,7 @@
 # exact same 512-question rollout pool, cleanly isolating RL gradient noise from intrinsic neuron sparsity.
 schema: sparse-rewiring-offgrpo/launch-record-v2
 mode: production
-label: production-offgrpo-phase-c-distill
+label: production-offgrpo-phase-c-distill-r2
 code_commit: null
 executable_sha256: null
 
@@ -19,8 +19,8 @@ disk: {min_free_gb: 20, container_total_gb: 80}
 hardware: {gpu: A100-80GB, count: 1}
 
 arms:
-  sparse-offgrpo-distill-r1-s42: {run_id: sparse-offgrpo-distill-r1-s42, rank: 1, read_lr: 1.0e-3, seed: 42}
-  sparse-offgrpo-distill-r1-s43: {run_id: sparse-offgrpo-distill-r1-s43, rank: 1, read_lr: 1.0e-3, seed: 43}
+  sparse-offgrpo-distill-r1-s42: {run_id: sparse-offgrpo-distill-r1-s42, rank: 1, read_lr: 3.0e-3, seed: 42}
+  sparse-offgrpo-distill-r1-s43: {run_id: sparse-offgrpo-distill-r1-s43, rank: 1, read_lr: 3.0e-3, seed: 43}
 
 model: {layers: 28, hidden: 1536, intermediate: 8960, parts: [gate, up], positions: all-unpadded}
 
@@ -42,7 +42,7 @@ training:
   warmup_steps: 16
   schedule: linear-warmup-cosine-to-zero
   mask_freeze_until_step: 32
-  l0_ramp_steps: 32
+  l0_ramp_steps: 16
   freeze_after_step: 288
   freeze_rule: z_det>0
 
@@ -63,7 +63,7 @@ optimizer:
   name: adamw
   implementation: foreach-off
   reads: {betas: [0.9, 0.99], eps: 1.0e-8, weight_decay: 0.0, clip_norm: 1.0}
-  masks: {lr: 0.05, betas: [0.9, 0.99], eps: 1.0e-8, weight_decay: 0.0, clip: none}
+  masks: {lr: 0.12, betas: [0.9, 0.99], eps: 1.0e-8, weight_decay: 0.0, clip: none}
 
 hard_concrete: {beta: 0.6666666666666666, gamma: -0.1, zeta: 1.1, log_alpha_init: 1.0,
                 read_init: 'a~N(0,1)/sqrt(d);b=0'}
@@ -137,7 +137,7 @@ decisions:
   OG-D9: '[user 2026-12-05] Export all Rank-1 artifacts to Prasadmahadik/spar-sparse-rewiring-artifacts'
   PC-D1: '[user 2026-12-09] Exact full-vocab forward-KL distillation KL(pi_Dense-OffGRPO || pi_theta) over 512-q pool (beta_kl=0)'
   PC-D2: '[user 2026-12-09] Two-phase warmup: hold log_alpha=1.0 fixed (stochastic gates) for 32 steps before gentle L0 pruning'
-  PC-D3: '[user 2026-12-11] mask_lr=0.05 (6.40 drop budget > 3.40 threshold) + 32-step L0 ramp + read_lr=1.0e-3'
+  PC-D3: '[user 2026-12-11] distill-r2: mask_lr=0.12 (clears Hard-Concrete bg cloud to <1 neuron by 288) + 16-step L0 ramp + read_lr=3.0e-3'
   PC-D4: '[user 2026-12-11] 5-epoch horizon (320 steps, freeze at 288) with headroom-scaled l0_lambda=2.24e-4 (6e-4 * 0.06634 / 0.1777)'
   PC-D5: '[user 2026-12-09] Mid-run circuit breaker via every-32-step 32-q greedy val128 probe (base rho/KL disabled for teacher distill)'
 

@@ -1621,6 +1621,7 @@ def build_chain(
     scout_arm_dir: str | Path | None = None,
     headroom_summary: str | Path | None = None,
     reuse_references: str | Path | None = None,
+    reuse_qualification: str | Path | None = None,
     stop_pod: bool = False,
     cpu_test_mode: bool = False,
     exporter: Any = None,
@@ -1707,6 +1708,37 @@ def build_chain(
 
     def _qualification(ctx: Any) -> dict[str, Any]:
         del ctx
+        if reuse_qualification is not None:
+            src_q = Path(reuse_qualification)
+            src_json = src_q / 'receipt.json' if src_q.is_dir() else src_q
+            if not src_json.is_file():
+                raise LaunchRefused(f'reuse_qualification missing receipt.json: {src_json}')
+            receipt = json.loads(src_json.read_text(encoding='utf-8'))
+            checks = dict(receipt.get('checks') or {})
+            if not checks or not all(v is True for v in checks.values()):
+                raise LaunchRefused(f'reuse_qualification receipt has failed/empty checks: {checks}')
+            if receipt.get('review_flags'):
+                raise LaunchRefused(f'reuse_qualification receipt has review_flags: {receipt["review_flags"]}')
+            rmeta = receipt.get('pool_meta') or {}
+            if (rmeta.get('handoff_sha256') != data['pool_meta']['handoff_sha256']
+                    or rmeta.get('windows_sha256') != data['pool_meta']['windows_sha256']):
+                raise LaunchRefused('reuse_qualification pool_meta hashes disagree with current offline pool')
+            missing_arms = sorted(set(record['arms']) - set(receipt.get('arms') or []))
+            if missing_arms:
+                raise LaunchRefused(f'reuse_qualification receipt missing arms: {missing_arms}')
+            probs = backend.precision_problems()
+            if probs:
+                raise LaunchRefused(f'reuse_qualification refused: current runtime precision check failed: {probs}')
+            reused_receipt = dict(receipt, reused_from=str(src_json.resolve()), arms=list(record['arms']))
+            out_q = local / rc.QUALIFICATION_DIR
+            au.seal_run(out_q, {'receipt.json': reused_receipt})
+            return {
+                'checks': checks,
+                'review_flags': [],
+                'arms': list(record['arms']),
+                'reused_from': str(src_json.resolve()),
+                'outputs': [rc.QUALIFICATION_DIR],
+            }
         qual = OffGRPOQualification(
             record=record,
             backend=backend,
@@ -2233,6 +2265,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             p.add_argument('--gate-receipt', default=None)
             p.add_argument('--scout-arm-dir', default=None)
             p.add_argument('--reuse-references', default=None)
+            p.add_argument('--reuse-qualification', default=None)
             p.add_argument('--stop-pod', action='store_true')
 
     args = parser.parse_args(argv)
@@ -2337,6 +2370,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         gate_receipt=args.gate_receipt,
         scout_arm_dir=args.scout_arm_dir,
         reuse_references=args.reuse_references,
+        reuse_qualification=args.reuse_qualification,
         stop_pod=args.stop_pod,
         volume_identity=identity,
     )
