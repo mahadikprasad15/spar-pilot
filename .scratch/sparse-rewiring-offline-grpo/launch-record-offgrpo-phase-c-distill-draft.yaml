@@ -38,12 +38,12 @@ data:
   zero_advantage_policy: skip-backward-identical
 
 training:
-  steps: 256
+  steps: 320
   warmup_steps: 16
   schedule: linear-warmup-cosine-to-zero
   mask_freeze_until_step: 32
-  l0_ramp_steps: 96
-  freeze_after_step: 224
+  l0_ramp_steps: 32
+  freeze_after_step: 288
   freeze_rule: z_det>0
 
 objective:
@@ -53,7 +53,7 @@ objective:
   beta_kl: 0.0
   lambda_regime: distill-explicit
   lambda_scale: 1.0
-  l0_lambda: null
+  l0_lambda: 2.24e-4
   l0_term: once-per-step-expected-active-gated
   survivor_min: 4
   survivor_max: 40
@@ -63,7 +63,7 @@ optimizer:
   name: adamw
   implementation: foreach-off
   reads: {betas: [0.9, 0.99], eps: 1.0e-8, weight_decay: 0.0, clip_norm: 1.0}
-  masks: {lr: 0.03, betas: [0.9, 0.99], eps: 1.0e-8, weight_decay: 0.0, clip: none}
+  masks: {lr: 0.05, betas: [0.9, 0.99], eps: 1.0e-8, weight_decay: 0.0, clip: none}
 
 hard_concrete: {beta: 0.6666666666666666, gamma: -0.1, zeta: 1.1, log_alpha_init: 1.0,
                 read_init: 'a~N(0,1)/sqrt(d);b=0'}
@@ -79,13 +79,13 @@ runtime:
   determinism: full
   cublas_workspace: ':4096:8'
 
-checkpoints: [0, 32, 64, 128, 192, 224, 256]
+checkpoints: [0, 32, 64, 128, 192, 256, 288, 320]
 
 cadences:
   step_metrics_every: 1
-  validation_ce_every: 16
+  validation_ce_every: 32
   gate_snapshot_every: 16
-  settle: {first: 160, every: 32, jaccard_min: 0.99, expected_change_max: 0.02}
+  settle: {first: 192, every: 32, jaccard_min: 0.99, expected_change_max: 0.02}
 
 circuit_breaker:
   min_step: 16
@@ -104,7 +104,7 @@ storage:
 
 evaluation:
   validation: {questions: 128, targets: val128-grpo-pool, generator_engine: hf-fp32-ieee, ce_masks: deterministic, greedy_at: checkpoints}
-  cohort150: {steps: [256], role: evaluation-only}
+  cohort150: {steps: [320], role: evaluation-only}
   cap: 1024
   eos_token_id: 151645
   repetition_penalty: 1.0
@@ -113,7 +113,7 @@ evaluation:
 
 qualification:
   memory_fraction: 0.80
-  disposable_steps: 4
+  disposable_steps: 2
   greedy_questions: 16
   cached_vs_forced_rows: 8
   cached_vs_forced_abs_max: 1.0e-3
@@ -137,8 +137,8 @@ decisions:
   OG-D9: '[user 2026-12-05] Export all Rank-1 artifacts to Prasadmahadik/spar-sparse-rewiring-artifacts'
   PC-D1: '[user 2026-12-09] Exact full-vocab forward-KL distillation KL(pi_Dense-OffGRPO || pi_theta) over 512-q pool (beta_kl=0)'
   PC-D2: '[user 2026-12-09] Two-phase warmup: hold log_alpha=1.0 fixed (stochastic gates) for 32 steps before gentle L0 pruning'
-  PC-D3: '[user 2026-12-09] Gentle mask_lr=0.03 + 96-step L0 ramp + read_lr=1.0e-3'
-  PC-D4: '[user 2026-12-09] 4-epoch horizon (256 steps, freeze at 224) with explicit calibrated lambda'
+  PC-D3: '[user 2026-12-11] mask_lr=0.05 (6.40 drop budget > 3.40 threshold) + 32-step L0 ramp + read_lr=1.0e-3'
+  PC-D4: '[user 2026-12-11] 5-epoch horizon (320 steps, freeze at 288) with headroom-scaled l0_lambda=2.24e-4 (6e-4 * 0.06634 / 0.1777)'
   PC-D5: '[user 2026-12-09] Mid-run circuit breaker via every-32-step 32-q greedy val128 probe (base rho/KL disabled for teacher distill)'
 
 inputs:
