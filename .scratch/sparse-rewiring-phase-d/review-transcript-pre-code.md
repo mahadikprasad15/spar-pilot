@@ -1,5 +1,7 @@
 # Phase D suite: pre-review from the session transcript (code not yet available)
 
+> **Superseded** by [the code review of `87474e3`](../phase-d-controls-and-clean-gold/review-87474e3.md), which reviews the pushed Phase D code.
+
 **Status: this is not a code review.** The Phase D files (`pilot_eval/phase_d_common.py`, `scripts/run_phase_d_ce_decomp.py`, `scripts/run_phase_d_clean_gold.py`, `scripts/run_phase_d_random_k.py`, `tests/test_phase_d_contracts.py`) are not on any branch of `origin` as of 2026-12-20. They are uncommitted in the Mac working copy (`~/.gemini/antigravity/scratch/spar-pilot`). This note reviews only what the session transcript claims, checked against the sealed Phase A–C code on `sparse-rewiring/offline-grpo` (`acb3bfd`). Scope: launch-blocking problems and problems with scientific intent only.
 
 **Hold the A100 run until the Phase D files are pushed and reviewed, and until finding 1 is decided.** Findings 2 and 3 should be settled at the same time, because they decide which Stage 3 comparisons can say anything at all.
