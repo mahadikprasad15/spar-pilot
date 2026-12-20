@@ -1,0 +1,293 @@
+"""CPU-only contract & invariant tests for Phase D (SPEC.md §5)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from pilot_eval import phase_d_common as pdc
+
+LOCAL_GOLD_TRAIN = Path("/Users/prasadmahadik/spar/pilot1/artifacts/plans/pilot2-sft-fp32-l4-batch8-v1/training.items.json")
+LOCAL_GOLD_VAL = Path("/Users/prasadmahadik/spar/pilot1/artifacts/validation/sparse-rewiring-ticket04-v1/validation.items.json")
+
+
+def test_ce_decomp_additivity_and_ratio_suppression():
+    tok_strs = ["Therefore", " ", "50", "/", "2", "=", " ", "25", "\n", "<<", "50", ">>", "25", "<|im_end|>"]
+    tok_ids = list(range(len(tok_strs) - 1)) + [pdc.DEFAULT_IM_END_ID]
+    tags = pdc.classify_response_tokens(tok_ids, tok_strs)
+
+    rng = np.random.default_rng(7)
+    problems = []
+    for _ in range(8):
+        # Make math_ops tiny so ratio suppression fires cleanly
+        gd = []
+        gs = []
+        for t in tags:
+            if t["fine"] == "math_ops":
+                gd.append(0.001)
+                gs.append(0.0005)
+            elif t["fine"] == "syntax_markup":
+                gd.append(float(rng.uniform(0.6, 0.9)))
+                gs.append(float(rng.uniform(0.55, 0.85)))
+            else:
+                gd.append(float(rng.uniform(0.05, 0.15)))
+                gs.append(float(rng.uniform(0.04, 0.14)))
+        problems.append({"g_dense": gd, "g_sparse": gs, "tags": tags})
+
+    res = pdc.aggregate_token_gains(problems, min_dense_contrib=0.005, n_bootstrap=500, seed=42)
+    for view in ("coarse", "fine"):
+        blk = res[view]
+        assert blk["additivity_err_dense"] < 1e-6
+        assert blk["additivity_err_sparse"] < 1e-6
+        sum_cd = sum(v["delta_contrib_dense"] for v in blk["categories"].values())
+        assert abs(sum_cd - blk["delta_total_dense"]) < 1e-5
+
+    math_ops_row = res["fine"]["categories"]["math_ops"]
+    assert math_ops_row["recovery"] is None
+    assert math_ops_row["ratio_suppressed_reason"] is not None
+
+    syn_row = res["fine"]["categories"]["syntax_markup"]
+    assert syn_row["recovery"] is not None
+    assert syn_row["recovery_ci95"] is not None
+    assert syn_row["recovery_ci95"][0] <= syn_row["recovery"] <= syn_row["recovery_ci95"][1]
+
+
+def test_token_taxonomy_partition_and_digit_roles():
+    tok_strs = [
+        "So", " ", "50", "/", "2", " =", " <<", "50", "/", "2", "=", "25", ">>", "25",
+        " points", ".\n", "Therefore", " ", "\\", "boxed", "{", "25", "}", " and ", "\\", "times", "<|im_end|>",
+    ]
+    tok_ids = list(range(len(tok_strs) - 1)) + [pdc.DEFAULT_IM_END_ID]
+    tags = pdc.classify_response_tokens(tok_ids, tok_strs)
+    assert len(tags) == len(tok_strs)
+    for t in tags:
+        assert t["coarse"] in pdc.COARSE_CATEGORIES
+        assert t["fine"] in pdc.FINE_CATEGORIES
+
+    # Check post_equals_digit vs post_calc_copy_digit vs other_digit
+    assert tags[11]["fine"] == "digits_only" and tags[11]["digit_role"] == "post_equals_digit"
+    assert tags[13]["fine"] == "digits_only" and tags[13]["digit_role"] == "post_calc_copy_digit"
+    assert tags[2]["fine"] == "digits_only" and tags[2]["digit_role"] == "other_digit"
+
+    # Check discourse boundary tracking
+    assert tags[0]["fine"] == "discourse_transitions"
+    assert tags[16]["fine"] == "discourse_transitions"
+
+    # Check occurrence tags for << and \
+    assert tags[6]["occ_tag"] == "calc_open_1st"
+    assert tags[18]["occ_tag"] == "backslash_1st"
+    assert tags[24]["occ_tag"] == "backslash_repeat"
+
+
+def test_clean_gold_all_640_real_problems():
+    if LOCAL_GOLD_TRAIN.is_file() and LOCAL_GOLD_VAL.is_file():
+        train_items = json.loads(LOCAL_GOLD_TRAIN.read_text(encoding="utf-8"))
+        val_items = json.loads(LOCAL_GOLD_VAL.read_text(encoding="utf-8"))
+        all_items = train_items + val_items
+        assert len(all_items) == 640
+    else:
+        all_items = [
+            {
+                "id": "synthetic:0",
+                "gold": "The bullseye is 50 points, so the third dart is 50/2 = <<50/2=25>>25 points.\n"
+                        "Total is 50 + 25 = <<50+25=75>>75 points.\n#### 75",
+            },
+            {
+                "id": "synthetic:1",
+                "gold": "She spends $1,200 - $350 = <<1200-350=850>>850 dollars.\n#### 850",
+            },
+        ]
+
+    failures = []
+    for rec in all_items:
+        raw = rec["gold"]
+        expected = pdc.parse_gold_fraction(raw)
+        for mode in ("nocalc", "plain"):
+            cleaned = pdc.clean_gold_solution(raw, mode=mode, closing_template="\n\nFinal answer: {ans}")
+            assert "<<" not in cleaned and ">>" not in cleaned, f"{rec['id']} leaked calc tag"
+            if mode == "plain":
+                assert "####" not in cleaned, f"{rec['id']} leaked ####"
+            tm = pdc.extract_true_math_last_number(cleaned, capped=False)
+            if tm["status"] != "valid" or tm["extracted"] != expected:
+                failures.append((rec["id"], mode, str(expected), tm, cleaned[-120:]))
+
+    assert not failures, f"Clean-Gold answer mismatches ({len(failures)}): {failures[:5]}"
+
+
+def test_random_k_sampler_and_mann_whitney():
+    rng = np.random.default_rng(123)
+    down_norms = {
+        L: rng.uniform(0.5, 2.0, size=500) for L in (2, 6, 12, 15, 25, 27)
+    }
+    ref_surv = [
+        {"layer": 2, "idx": 10, "v_norm": float(down_norms[2][10])},
+        {"layer": 6, "idx": 20, "v_norm": float(down_norms[6][20])},
+        {"layer": 15, "idx": 30, "v_norm": float(down_norms[15][30])},
+        {"layer": 15, "idx": 31, "v_norm": float(down_norms[15][31])},
+        {"layer": 27, "idx": 40, "v_norm": float(down_norms[27][40])},
+    ]
+    exclude = {2: {10, 11}, 6: {20}, 15: {30, 31, 32}, 27: {40}}
+
+    m1 = pdc.sample_random_k_mask(ref_surv, down_norms, exclude, tier="layer_matched", draw_seed=1000)
+    m2 = pdc.sample_random_k_mask(ref_surv, down_norms, exclude, tier="layer_matched", draw_seed=1000)
+    assert m1 == m2  # strictly deterministic
+    assert m1["k_total"] == 5
+    for L, idxs in m1["active_by_layer"].items():
+        assert len(set(idxs) & exclude[L]) == 0
+
+    m_norm = pdc.sample_random_k_mask(
+        ref_surv, down_norms, exclude, tier="layer_norm_matched", draw_seed=2000, norm_tol=0.10
+    )
+    assert m_norm["k_total"] == 5
+    assert 0.90 <= m_norm["realized_norm_ratio_min"] and m_norm["realized_norm_ratio_max"] <= 1.10
+    for L, idxs in m_norm["active_by_layer"].items():
+        assert len(set(idxs) & exclude[L]) == 0
+
+    # Exact Mann-Whitney U: 2 vs 5 with complete separation -> one-sided 1/C(7,2) = 1/21 = 0.047619
+    mw_2v5 = pdc.exact_mann_whitney_u_pvalue([93.5, 95.7], [60.0, 62.0, 65.0, 68.0, 70.0], alternative="greater")
+    assert mw_2v5["method"] == "exact"
+    assert abs(mw_2v5["p_value"] - (1.0 / 21.0)) < 1e-5
+
+    # Exact Mann-Whitney U: 2 vs 8 with complete separation -> two-sided 2/C(10,2) = 2/45 = 0.044444 < 0.05
+    mw_2v8 = pdc.exact_mann_whitney_u_pvalue(
+        [93.5, 95.7], [55.0, 58.0, 60.0, 62.0, 65.0, 68.0, 70.0, 72.0], alternative="two-sided"
+    )
+    assert mw_2v8["method"] == "exact"
+    assert abs(mw_2v8["p_value"] - (2.0 / 45.0)) < 1e-5
+    assert mw_2v8["p_value"] < 0.05
+
+
+def test_subspace_alignment_to_l0_identities():
+    rng = np.random.default_rng(7)
+    d = 16
+    # Layer 15: orthogonal basis vectors
+    q, _ = np.linalg.qr(rng.standard_normal((d, d)))
+    down_l15 = np.zeros((d, 8), dtype=np.float64)
+    down_l15[:, 0] = q[:, 0]
+    down_l15[:, 1] = q[:, 1]
+    down_l15[:, 2] = q[:, 2]
+    down_l15[:, 3] = q[:, 3]
+    # Exact 45-degree rotation of q[:, 0] toward q[:, 2]
+    down_l15[:, 4] = (q[:, 0] + q[:, 2]) / np.sqrt(2.0)
+
+    # Identity rotation matrix as trivial R-Lens Jacobian
+    rlens_j = {15: np.eye(d, dtype=np.float64)}
+    downs = {15: down_l15}
+
+    l0 = [{"layer": 15, "idx": 0}, {"layer": 15, "idx": 1}]
+    orth = [{"layer": 15, "idx": 2}, {"layer": 15, "idx": 3}]
+    rot45 = [{"layer": 15, "idx": 4}]
+
+    same = pdc.compute_subspace_alignment_to_l0(l0, l0, downs, rlens_j)
+    assert abs(same["raw_cos_theta1"] - 1.0) < 1e-6
+    assert abs(same["raw_cos_mean"] - 1.0) < 1e-6
+    assert abs(same["raw_subspace_proj_l0_into_cand"] - 1.0) < 1e-6
+    assert abs(same["rlens_cos_theta1"] - 1.0) < 1e-6
+    assert abs(same["rlens_subspace_proj_l0_into_cand"] - 1.0) < 1e-6
+
+    disjoint = pdc.compute_subspace_alignment_to_l0(orth, l0, downs, rlens_j)
+    assert abs(disjoint["raw_cos_theta1"] - 0.0) < 1e-6
+    assert abs(disjoint["raw_subspace_proj_l0_into_cand"] - 0.0) < 1e-6
+    assert abs(disjoint["rlens_cos_theta1"] - 0.0) < 1e-6
+
+    r45 = pdc.compute_subspace_alignment_to_l0(rot45, l0, downs, rlens_j)
+    assert abs(r45["raw_cos_theta1"] - np.cos(np.pi / 4.0)) < 1e-5
+
+
+def test_dual_scorer_zero_false_positives():
+    records = [
+        {"id": "q1", "gold": "75", "text": "The final score is **75**.", "capped": False, "tokens": 20},
+        {"id": "q2", "gold": "240", "text": "Final answer: Honey saved $240 in 20 days. #### 240", "capped": False, "tokens": 25},
+        {"id": "q3", "gold": "12", "text": "Therefore, the answer is \\(\\boxed{12}\\).", "capped": False, "tokens": 18},
+        {"id": "q4", "gold": "99", "text": "Wrong answer is 42.", "capped": False, "tokens": 15},
+    ]
+    res = pdc.score_dual(records, strict_invariants=True, min_tokens_mean=10.0)
+    assert res["v3_ok_tm_miss"] == 0
+    assert res["true_math_correct"] == 3
+    assert res["tokens_mean"] == pytest.approx(19.5)
+    assert res["v3_correct"] <= res["true_math_correct"]
+
+
+def test_sealed_rewire_fp32_frozen_mask_and_reset():
+    torch = pytest.importorskip("torch")
+    from torch import nn
+    from pilot_eval import rewire_module as rm
+
+    class ToyMLP(nn.Module):
+        def __init__(self, d=16, inter=32):
+            super().__init__()
+            self.gate_proj = nn.Linear(d, inter, bias=False)
+            self.up_proj = nn.Linear(d, inter, bias=False)
+            self.down_proj = nn.Linear(inter, d, bias=False)
+            self.act_fn = nn.SiLU()
+
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class ToyLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = ToyMLP()
+
+    class ToyBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([ToyLayer(), ToyLayer()])
+
+    class ToyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = ToyBackbone()
+
+        def forward(self, x):
+            for l in self.model.layers:
+                x = x + l.mlp(x)
+            return x
+
+    torch.manual_seed(0)
+    model = ToyModel().to(dtype=torch.float32)
+    mods = rm.install(model, rank=1, seed=42, mask_init=1.0)
+
+    # All base and rewire_* parameters stay strictly FP32
+    for name, param in model.named_parameters():
+        assert param.dtype == torch.float32, f"{name} is {param.dtype}, expected float32"
+
+    # Step-0 zero-change (B = 0)
+    x = torch.randn(2, 5, 16, dtype=torch.float32)
+    with torch.no_grad():
+        y_on = model(x)
+        with pdc.rewire_off(model):
+            y_off = model(x)
+    assert torch.equal(y_on, y_off)
+
+    # Frozen binary mask: log_alpha frozen, active B rows receive nonzero grad, inactive rows exact 0.0
+    active = {0: [2, 7], 1: [5]}
+    pdc.set_frozen_binary_mask(model, active)
+    y = model(x)
+    loss = y.pow(2).mean()
+    loss.backward()
+
+    for L, m in enumerate(mods):
+        assert m.rewire_log_alpha.grad is None
+        assert not m.rewire_log_alpha.requires_grad
+        for part in ("gate", "up"):
+            b_grad = getattr(m, f"rewire_B_{part}").grad
+            assert b_grad is not None and b_grad.dtype == torch.float32
+            assert float(b_grad[active[L]].abs().max().item()) > 0.0
+            inactive = [j for j in range(32) if j not in active[L]]
+            assert float(b_grad[inactive].abs().max().item()) == 0.0
+
+    # Reset reads deterministically: A changes with new seed, B zeroes back out, step-0 exact equivalence holds
+    a0_before = mods[0].rewire_A_gate.detach().clone()
+    with torch.no_grad():
+        mods[0].rewire_B_gate.fill_(1.0)
+    pdc.reset_rewire_reads(model, seed=99)
+    assert not torch.equal(mods[0].rewire_A_gate.detach(), a0_before)
+    assert float(mods[0].rewire_B_gate.detach().abs().max().item()) == 0.0
+    with torch.no_grad():
+        y_reset_on = model(x)
+        with pdc.rewire_off(model):
+            y_reset_off = model(x)
+    assert torch.equal(y_reset_on, y_reset_off)

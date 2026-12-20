@@ -1,0 +1,936 @@
+"""Phase D Stage 3: Three-Arm Random-K & Reset-L0 Controls (Option 1B + Option 2A).
+
+Separates neuron identity from both numerical precision and joint-discovery optimization
+history, with ZERO ``val128`` selection peeking:
+
+  - Arm A (Historical Reference): Sealed strict-FP32 joint-discovery L0 runs (``L0_REF_RECOVERY``).
+  - Arm B (``Reset-L0``, both seeds s42 & s43): Exact discovered survivor IDs reset
+    (``A ~ N(0,1)/sqrt(d)``, ``B = 0``, fresh AdamW) and retrained from scratch in
+    FP32+TF32 for 16 epochs (1,024 steps, fixed ``read_lr = 3e-3``, final checkpoint).
+    A vs B measures the joint-discovery trajectory effect (+ TF32 drift);
+    B vs C isolates pure neuron identity under matched precision, recipe, and history.
+  - Arm C Primary (``Random-K``): ``M=5`` ``layer_matched`` + ``M=8`` ``layer_norm_matched``
+    (±10% ``down_proj`` norm, excluding union of both L0 seeds' survivor IDs) for Gold
+    (K=12) and Self-Distilled k=2 (K=19), trained with the exact same fixed ``read_lr = 3e-3`` /
+    16-epoch / final-checkpoint recipe. Every draw logs raw + R-Lens principal angles &
+    subspace projection to both L0 seeds. ``M=8`` supports exact two-sided Mann-Whitney
+    ``p_min = 2/45 = 0.0444 < 0.05``; ``M=5`` supports one-sided ``p_min = 1/21 = 0.0476 < 0.05``.
+  - Arm C Secondary (Option 2A LR sensitivity): Deterministically carves an internal
+    ``448 train / 64 dev`` split from ``train-512`` (never touches ``val128``), sweeps
+    ``read_lr in {1e-3, 3e-3, 1e-2}`` across 3 predetermined ``layer_norm_matched`` draws,
+    picks the LR minimizing mean ``dev-64`` CE, and (if != 3e-3) precommits to retraining
+    ``M=5`` ``layer_norm_matched`` draws on all 512 train items at ``dev_best_lr`` (final ckpt),
+    reported alongside primary regardless of outcome.
+  - Optional GRPO (``--include-grpo``): Arm B ``Reset-L0`` on ``distill-r2`` (4n, 320 steps) +
+    ``M=5`` ``layer_norm_matched`` draws with raw + R-Lens alignment, explicitly labeled
+    descriptive only (1 seed requires M >= 20 for exact p < 0.05; no noisy z-score).
+
+Usage on A100 Pod:
+  python scripts/run_phase_d_random_k.py \\
+    --model-dir /workspace/neuron-audit/inputs/models/989aa7980e4cf806f80c7fef2b1adb7bc71aa306 \\
+    --artifacts-root /workspace/neuron-audit/c-attribution \\
+    --out-dir /workspace/neuron-audit/c-attribution/phase-d/stage3_random_k \\
+    --regimes gold,k2 --m-layer 5 --m-norm 8
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from safetensors.torch import load_file, save_file
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from pilot_eval import hard_concrete as hc  # noqa: E402
+from pilot_eval import phase_d_common as pdc  # noqa: E402
+from pilot_eval import rewire_module as rm  # noqa: E402
+from pilot_eval import sparse_rewiring_plan as sp  # noqa: E402
+from scripts import run_phase_b_causal_suite as pb  # noqa: E402
+from scripts import run_phase_d_ce_decomp as s1  # noqa: E402
+
+# Sealed Arm A (Historical joint-discovery strict-FP32 L0) recovery percentages
+L0_REF_RECOVERY: dict[str, list[float]] = {
+    "gold": [93.5, 95.7],  # Gold R1 s42 (11n), s43 (12n)
+    "k2": [91.9, 91.7],    # k=2 R1 s42 (19n), s43 (20n)
+    "grpo": [52.6],        # distill-r2 (4n)
+}
+PRIMARY_READ_LR: float = 3.0e-3
+LR_SWEEP_CANDIDATES: tuple[float, ...] = (1.0e-3, 3.0e-3, 1.0e-2)
+
+DEFAULT_STAGE3_PATHS: dict[str, Any] = {
+    "train_gold_items": "/workspace/neuron-audit/c-attribution/sparse-rewiring-production/c-attribution/sparse-rewiring/inputs/training.items.json",
+    "train_k2_items": "/workspace/neuron-audit/c-attribution/sparse-rewiring-k2/stage1/train-k2-targets.json",
+    "cohort150_items": "/workspace/neuron-audit/c-attribution/sparse-rewiring-production/c-attribution/sparse-rewiring/inputs/evaluation.items.json",
+}
+
+
+def _load_items(path: str | Path) -> list[dict[str, Any]]:
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    items = raw["items"] if isinstance(raw, dict) and "items" in raw else raw
+    if not isinstance(items, list) or not items:
+        raise ValueError(f"{path}: expected non-empty list")
+    out = []
+    for it in items:
+        rec = dict(it)
+        rec["input_ids"] = [int(x) for x in rec["input_ids"]]
+        rec["labels"] = [int(x) for x in rec["labels"]]
+        out.append(rec)
+    return out
+
+
+def _extract_survivors_from_ckpt(ckpt_dir: str | Path, down_norms: Mapping[int, np.ndarray]) -> list[dict[str, Any]]:
+    p = Path(ckpt_dir)
+    st_file = p / "rewire_state.safetensors" if p.is_dir() else p
+    sd = load_file(str(st_file))
+    survivors: list[dict[str, Any]] = []
+    for k, v in sorted(sd.items()):
+        if not k.endswith("rewire_log_alpha"):
+            continue
+        parts = k.split(".")
+        L = int(next(parts[i + 1] for i, tok in enumerate(parts) if tok == "layers"))
+        la = v.float().cpu()
+        z_det = hc.deterministic_gate(la)
+        act = torch.nonzero(z_det > 0.0, as_tuple=False).flatten().tolist()
+        for j in act:
+            survivors.append({
+                "layer": L,
+                "idx": int(j),
+                "label": f"L{L} #{j}",
+                "v_norm": float(down_norms[L][int(j)]),
+            })
+    return survivors
+
+
+def _active_by_layer_from_survivors(survivors: Sequence[Mapping[str, Any]]) -> dict[int, list[int]]:
+    active: dict[int, list[int]] = {}
+    for s in survivors:
+        active.setdefault(int(s["layer"]), []).append(int(s["idx"]))
+    return {L: sorted(set(v)) for L, v in active.items()}
+
+
+def _survivors_from_active_map(active_by_layer: Mapping[int, Sequence[int]]) -> list[dict[str, Any]]:
+    return [
+        {"layer": int(L), "idx": int(j), "label": f"L{L} #{j}"}
+        for L in sorted(active_by_layer.keys())
+        for j in active_by_layer[L]
+    ]
+
+
+@torch.no_grad()
+def _eval_ce_strict_fp32(
+    model: torch.nn.Module,
+    items: Sequence[Mapping[str, Any]],
+    device: torch.device,
+) -> tuple[float, int]:
+    """Compute exact strict-FP32 CE (backbone remains FP32 throughout)."""
+    pdc.set_strict_fp32()
+    model.eval()
+    total_nll = 0.0
+    total_tok = 0
+    for it in items:
+        inp = torch.tensor([it["input_ids"]], dtype=torch.long, device=device)
+        labels = it["labels"]
+        sup_pos = [i for i, v in enumerate(labels) if v != -100 and i >= 1]
+        logits = model(input_ids=inp, use_cache=False).logits[0].float()
+        pred_pos = torch.tensor([i - 1 for i in sup_pos], dtype=torch.long, device=device)
+        tgt = torch.tensor([labels[i] for i in sup_pos], dtype=torch.long, device=device)
+        total_nll += float(F.cross_entropy(logits.index_select(0, pred_pos), tgt, reduction="sum").item())
+        total_tok += len(sup_pos)
+    return total_nll / max(total_tok, 1), total_tok
+
+
+def _snapshot_reads(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    return {k: v.detach().cpu().float().clone() for k, v in model.state_dict().items() if "rewire_" in k}
+
+
+def _restore_reads(model: torch.nn.Module, snap: Mapping[str, torch.Tensor], device: torch.device) -> None:
+    cur = {k: v for k, v in model.named_parameters() if "rewire_" in k}
+    with torch.no_grad():
+        for k, t in snap.items():
+            if k in cur:
+                cur[k].copy_(t.to(device=device, dtype=cur[k].dtype))
+
+
+def _schedule_mult(step: int, *, warmup_steps: int, total_steps: int) -> float:
+    if total_steps > warmup_steps:
+        return float(sp.lr_multiplier(step, warmup=warmup_steps, total=total_steps))
+    if total_steps <= 1:
+        return 1.0
+    return 0.5 * (1.0 + math.cos(math.pi * (step - 1) / (total_steps - 1)))
+
+
+def _train_frozen_mask_sft(
+    model: torch.nn.Module,
+    active_by_layer: Mapping[int, Sequence[int]],
+    train_items: Sequence[Mapping[str, Any]],
+    device: torch.device,
+    *,
+    read_lr: float = PRIMARY_READ_LR,
+    epochs: int = 16,
+    warmup_steps: int = 20,
+    seed: int = 42,
+    batch_size: int = 8,
+    strict_fp32: bool = False,
+) -> dict[str, Any]:
+    """Train Rank-1 reads on a frozen binary mask (lambda = 0) with a fixed schedule and
+    NO validation peeking or early stopping. Evaluates the final checkpoint only.
+    """
+    torch.manual_seed(seed)
+    pdc.reset_rewire_reads(model, seed=seed)
+    pdc.set_frozen_binary_mask(model, active_by_layer)
+    if strict_fp32:
+        pdc.set_strict_fp32()
+    else:
+        pdc.set_fp32_tf32()
+
+    params = [
+        p for n, p in model.named_parameters()
+        if "rewire_" in n and not n.endswith("rewire_log_alpha") and p.requires_grad
+    ]
+    opt = torch.optim.AdamW(params, lr=read_lr, betas=(0.9, 0.99), eps=1e-8, weight_decay=0.0, foreach=False)
+
+    idxs = list(range(len(train_items)))
+    random.Random(seed).shuffle(idxs)
+    batches = [idxs[i : i + batch_size] for i in range(0, len(idxs), batch_size)]
+    steps_per_epoch = len(batches)
+    total_steps = epochs * steps_per_epoch
+
+    train_curve: list[dict[str, Any]] = []
+    t0 = time.perf_counter()
+    step = 0
+    for ep in range(1, epochs + 1):
+        model.train()
+        ep_loss_sum = 0.0
+        for b_idxs in batches:
+            step += 1
+            lr_now = read_lr * _schedule_mult(step, warmup_steps=warmup_steps, total_steps=total_steps)
+            for pg in opt.param_groups:
+                pg["lr"] = lr_now
+            rows = [train_items[i] for i in b_idxs]
+            denom = sum(sum(1 for v in r["labels"][1:] if int(v) != -100) for r in rows)
+            opt.zero_grad(set_to_none=True)
+            b_loss = 0.0
+            for r in rows:
+                inp = torch.tensor([r["input_ids"]], dtype=torch.long, device=device)
+                lbl = torch.tensor([r["labels"]], dtype=torch.long, device=device)
+                out = model(input_ids=inp, use_cache=False)
+                logits_f32 = out.logits[..., :-1, :].float().contiguous().view(-1, out.logits.shape[-1])
+                shifted = lbl[..., 1:].contiguous().view(-1)
+                loss = F.cross_entropy(logits_f32, shifted, ignore_index=-100, reduction="sum") / denom
+                if not torch.isfinite(loss):
+                    raise ValueError(f"non-finite loss at epoch {ep}, step {step}")
+                loss.backward()
+                b_loss += float(loss.item())
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step()
+            ep_loss_sum += b_loss
+        train_curve.append({
+            "epoch": ep,
+            "step": step,
+            "train_ce_mean": round(ep_loss_sum / max(steps_per_epoch, 1), 6),
+        })
+
+    wall_sec = time.perf_counter() - t0
+    return {
+        "final_snap": _snapshot_reads(model),
+        "train_curve": train_curve,
+        "epochs_run": epochs,
+        "total_steps": total_steps,
+        "train_wall_sec": round(wall_sec, 2),
+        "sec_per_step": round(wall_sec / max(total_steps, 1), 4),
+    }
+
+
+def _train_frozen_mask_grpo_distill(
+    model: torch.nn.Module,
+    active_by_layer: Mapping[int, Sequence[int]],
+    teacher_adapter_dir: str | Path,
+    stream_items: Sequence[Mapping[str, Any]],
+    device: torch.device,
+    *,
+    read_lr: float = PRIMARY_READ_LR,
+    steps: int = 320,
+    warmup_steps: int = 16,
+    seed: int = 42,
+    batch_size: int = 8,
+    strict_fp32: bool = False,
+) -> dict[str, Any]:
+    """Train a frozen K=4 mask under exact full-vocab Forward KL to Dense Offline-GRPO."""
+    torch.manual_seed(seed)
+    pdc.reset_rewire_reads(model, seed=seed)
+    pdc.set_frozen_binary_mask(model, active_by_layer)
+    if strict_fp32:
+        pdc.set_strict_fp32()
+    else:
+        pdc.set_fp32_tf32()
+
+    params = [
+        p for n, p in model.named_parameters()
+        if "rewire_" in n and not n.endswith("rewire_log_alpha") and p.requires_grad
+    ]
+    opt = torch.optim.AdamW(params, lr=read_lr, betas=(0.9, 0.99), eps=1e-8, weight_decay=0.0, foreach=False)
+    idxs = list(range(len(stream_items)))
+    random.Random(seed).shuffle(idxs)
+    batches = [idxs[i : i + batch_size] for i in range(0, len(idxs), batch_size)]
+
+    t0 = time.perf_counter()
+    model.train()
+    for step in range(1, steps + 1):
+        lr_now = read_lr * _schedule_mult(step, warmup_steps=warmup_steps, total_steps=steps)
+        for pg in opt.param_groups:
+            pg["lr"] = lr_now
+        rows = [stream_items[i] for i in batches[(step - 1) % len(batches)]]
+        denom = sum(sum(1 for v in r["labels"][1:] if int(v) != -100) for r in rows)
+        opt.zero_grad(set_to_none=True)
+        for r in rows:
+            inp = torch.tensor([r["input_ids"]], dtype=torch.long, device=device)
+            sup_pos = [i for i, v in enumerate(r["labels"]) if v != -100 and i >= 1]
+            pred_pos = torch.tensor([i - 1 for i in sup_pos], dtype=torch.long, device=device)
+            with torch.no_grad(), pb.dense_lora_overlay(model, teacher_adapter_dir):
+                t_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
+                log_p_d = F.log_softmax(t_logits, dim=-1)
+                p_d = log_p_d.exp()
+                ent_d = -(p_d * log_p_d).sum(dim=-1)
+            s_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
+            log_p_s = F.log_softmax(s_logits, dim=-1)
+            kl = (-(p_d * log_p_s).sum(dim=-1) - ent_d).sum() / denom
+            if not torch.isfinite(kl):
+                raise ValueError(f"non-finite KL at step {step}")
+            kl.backward()
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step()
+
+    wall_sec = time.perf_counter() - t0
+
+    # Strict FP32 exact Forward-KL evaluation on final checkpoint
+    pdc.set_strict_fp32()
+    kl_base_sum, kl_sp_sum, tot_tok = 0.0, 0.0, 0
+    model.eval()
+    with torch.no_grad():
+        for r in stream_items:
+            inp = torch.tensor([r["input_ids"]], dtype=torch.long, device=device)
+            sup_pos = [i for i, v in enumerate(r["labels"]) if v != -100 and i >= 1]
+            pred_pos = torch.tensor([i - 1 for i in sup_pos], dtype=torch.long, device=device)
+            with pb.dense_lora_overlay(model, teacher_adapter_dir):
+                t_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
+                log_p_d = F.log_softmax(t_logits, dim=-1)
+                p_d = log_p_d.exp()
+                ent_d = -(p_d * log_p_d).sum(dim=-1)
+            with pdc.rewire_off(model):
+                b_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
+                kl_base_sum += float((-(p_d * F.log_softmax(b_logits, dim=-1)).sum(dim=-1) - ent_d).clamp_min(0.0).sum().item())
+            s_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
+            kl_sp_sum += float((-(p_d * F.log_softmax(s_logits, dim=-1)).sum(dim=-1) - ent_d).clamp_min(0.0).sum().item())
+            tot_tok += len(sup_pos)
+
+    rec_pct = 100.0 * (kl_base_sum - kl_sp_sum) / max(kl_base_sum, 1e-12)
+    return {
+        "kl_recovery_pct": round(rec_pct, 3),
+        "kl_base": round(kl_base_sum / max(tot_tok, 1), 6),
+        "kl_sparse": round(kl_sp_sum / max(tot_tok, 1), 6),
+        "train_wall_sec": round(wall_sec, 2),
+        "sec_per_step": round(wall_sec / max(steps, 1), 4),
+        "final_snap": _snapshot_reads(model),
+    }
+
+
+def _eval_frozen_snapshot_sft(
+    model: torch.nn.Module,
+    snap: Mapping[str, torch.Tensor],
+    cand_survivors: Sequence[Mapping[str, Any]],
+    *,
+    val_items: Sequence[Mapping[str, Any]],
+    val_tags: Sequence[Any],
+    nll_base: Sequence[np.ndarray],
+    nll_dense: Sequence[np.ndarray],
+    ce_base: float,
+    dense_gain: float,
+    tot_tok: int,
+    cohort150: Sequence[Mapping[str, Any]] | None,
+    tokenizer: Any,
+    device: torch.device,
+    eval_batch_size: int,
+    downs_cpu: Mapping[int, torch.Tensor],
+    norm_w: torch.Tensor,
+    w_u: torch.Tensor,
+    rlens_j: Mapping[int, torch.Tensor] | None,
+    id_to_str: Sequence[str] | None,
+    l0_ref_map: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Evaluate a frozen-mask final checkpoint strictly in FP32 on untouched val128 + cohort150."""
+    pdc.set_strict_fp32()
+    _restore_reads(model, snap, device)
+    model.config.use_cache = True
+    model.eval()
+
+    nll_sp = s1.compute_per_token_nll(model, val_items, device)
+    ce_sp = float(sum(x.sum() for x in nll_sp) / tot_tok)
+    ce_rec = 100.0 * (ce_base - ce_sp) / max(dense_gain, 1e-12)
+    decomp = pdc.aggregate_token_gains(
+        [{"g_dense": (nb - nd).tolist(), "g_sparse": (nb - ns).tolist(), "tags": tg}
+         for nb, nd, ns, tg in zip(nll_base, nll_dense, nll_sp, val_tags)],
+        n_bootstrap=2000, seed=42,
+    )
+    c150_eval = (
+        pdc.eval_greedy_dual_fp32(model, cohort150, tokenizer, batch_size=eval_batch_size)
+        if cohort150 else None
+    )
+    rlens_st = (
+        pdc.compute_rlens_18probe_stats(cand_survivors, downs_cpu, norm_w, w_u, rlens_j, id_to_str)
+        if (rlens_j is not None and id_to_str is not None) else None
+    )
+    subspace_align = None
+    if l0_ref_map:
+        subspace_align = {
+            name: pdc.compute_subspace_alignment_to_l0(cand_survivors, ref_list, downs_cpu, rlens_j)
+            for name, ref_list in l0_ref_map.items()
+        }
+
+    model.config.use_cache = False
+    metrics = {
+        "val128_ce": round(ce_sp, 6),
+        "ce_recovery_pct": round(ce_rec, 3),
+        "cohort150_v3_acc": c150_eval["v3_acc"] if c150_eval else None,
+        "cohort150_true_math_acc": c150_eval["true_math_acc"] if c150_eval else None,
+        "cohort150_tokens_mean": c150_eval["tokens_mean"] if c150_eval else None,
+        "rlens_18probe": rlens_st,
+        "subspace_alignment_to_l0": subspace_align,
+        "ce_decomposition_fine": decomp["fine"],
+    }
+    return metrics, c150_eval
+
+
+def _compare_against_refs(
+    l0_refs: Sequence[float],
+    rand_vals: Sequence[float],
+    *,
+    descriptive_only: bool,
+) -> dict[str, Any]:
+    l0_mean = float(np.mean(l0_refs))
+    rand_mean = float(np.mean(rand_vals))
+    out: dict[str, Any] = {
+        "l0_ref_values": [round(float(x), 3) for x in l0_refs],
+        "l0_ref_mean": round(l0_mean, 3),
+        "gap_pp_l0_minus_random": round(l0_mean - rand_mean, 3),
+    }
+    if descriptive_only:
+        out["mann_whitney_one_sided_greater"] = None
+        out["mann_whitney_two_sided"] = None
+        out["statistical_note"] = "descriptive_only_n1_seed_requires_m20_for_exact_p_lt_0.05"
+    else:
+        out["mann_whitney_one_sided_greater"] = pdc.exact_mann_whitney_u_pvalue(
+            l0_refs, rand_vals, alternative="greater"
+        )
+        out["mann_whitney_two_sided"] = pdc.exact_mann_whitney_u_pvalue(
+            l0_refs, rand_vals, alternative="two-sided"
+        )
+    return out
+
+
+def _summarize_subspace_alignment(draws: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    raw_c1, rl_c1, recs = [], [], []
+    for d in draws:
+        sa = d.get("subspace_alignment_to_l0")
+        if not sa:
+            continue
+        # When compared against both s42 and s43, summarize max alignment to either seed
+        r_vals = [v["raw_cos_theta1"] for v in sa.values() if v.get("raw_cos_theta1") is not None]
+        l_vals = [v["rlens_cos_theta1"] for v in sa.values() if v.get("rlens_cos_theta1") is not None]
+        if r_vals:
+            raw_c1.append(float(max(r_vals)))
+        if l_vals:
+            rl_c1.append(float(max(l_vals)))
+            recs.append(float(d["ce_recovery_pct"]))
+    if not raw_c1 and not rl_c1:
+        return None
+    corr = None
+    if len(rl_c1) >= 3 and np.std(rl_c1) > 1e-12 and np.std(recs) > 1e-12:
+        corr = round(float(np.corrcoef(rl_c1, recs)[0, 1]), 4)
+    return {
+        "raw_cos_theta1_max_mean": round(float(np.mean(raw_c1)), 4) if raw_c1 else None,
+        "raw_cos_theta1_max_max": round(float(np.max(raw_c1)), 4) if raw_c1 else None,
+        "rlens_cos_theta1_max_mean": round(float(np.mean(rl_c1)), 4) if rl_c1 else None,
+        "rlens_cos_theta1_max_max": round(float(np.max(rl_c1)), 4) if rl_c1 else None,
+        "pearson_r_rlens_cos_vs_recovery": corr,
+    }
+
+
+def _summarize_tier(
+    draws: Sequence[Mapping[str, Any]],
+    reset_l0_refs: Sequence[float],
+    hist_l0_refs: Sequence[float],
+    *,
+    descriptive_only: bool = False,
+) -> dict[str, Any]:
+    recs = [float(d["ce_recovery_pct"]) for d in draws]
+    tms = [float(d["cohort150_true_math_acc"]) for d in draws if d.get("cohort150_true_math_acc") is not None]
+    lens = [float(d["cohort150_tokens_mean"]) for d in draws if d.get("cohort150_tokens_mean") is not None]
+    mu = float(np.mean(recs))
+    sd = float(np.std(recs, ddof=1)) if len(recs) > 1 else 0.0
+    return {
+        "n_draws": len(draws),
+        "ce_recovery_pct": {
+            "mean": round(mu, 3),
+            "std": round(sd, 3),
+            "min": round(float(np.min(recs)), 3),
+            "max": round(float(np.max(recs)), 3),
+            "values": [round(x, 3) for x in recs],
+        },
+        "primary_vs_reset_l0": (
+            _compare_against_refs(reset_l0_refs, recs, descriptive_only=descriptive_only)
+            if reset_l0_refs else None
+        ),
+        "reference_vs_historical_l0": (
+            _compare_against_refs(hist_l0_refs, recs, descriptive_only=descriptive_only)
+            if hist_l0_refs else None
+        ),
+        "subspace_alignment_summary": _summarize_subspace_alignment(draws),
+        "cohort150_true_math_acc": {
+            "mean": round(float(np.mean(tms)), 4),
+            "std": round(float(np.std(tms, ddof=1)) if len(tms) > 1 else 0.0, 4),
+            "values": [round(x, 4) for x in tms],
+        } if tms else None,
+        "cohort150_tokens_mean": {
+            "mean": round(float(np.mean(lens)), 2),
+            "std": round(float(np.std(lens, ddof=1)) if len(lens) > 1 else 0.0, 2),
+            "values": [round(x, 2) for x in lens],
+        } if lens else None,
+    }
+
+
+def _carve_internal_dev_split(
+    train_items: Sequence[Mapping[str, Any]],
+    *,
+    dev_size: int = 64,
+    seed: int = 2026,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministically partition train-512 into (448 opt-train, 64 dev) so val128 is never touched."""
+    if len(train_items) <= dev_size:
+        raise ValueError(f"train_items ({len(train_items)}) must exceed dev_size ({dev_size})")
+    order = list(range(len(train_items)))
+    random.Random(seed).shuffle(order)
+    dev_idxs = sorted(order[:dev_size])
+    tr_idxs = sorted(order[dev_size:])
+    return [dict(train_items[i]) for i in tr_idxs], [dict(train_items[i]) for i in dev_idxs]
+
+
+def main() -> int:
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    ap = argparse.ArgumentParser(description="Phase D Stage 3: Three-Arm Reset-L0 & Random-K Controls")
+    ap.add_argument("--model-dir", default=pb.DEFAULT_PATHS["model_dir"])
+    ap.add_argument("--artifacts-root", default="/workspace/neuron-audit/c-attribution")
+    ap.add_argument("--config", help="Optional JSON overriding paths")
+    ap.add_argument("--out-dir", default="/workspace/neuron-audit/c-attribution/phase-d/stage3_random_k")
+    ap.add_argument("--regimes", default="gold,k2")
+    ap.add_argument("--include-grpo", action="store_true")
+    ap.add_argument("--m-layer", type=int, default=5)
+    ap.add_argument("--m-norm", type=int, default=8)
+    ap.add_argument("--m-grpo", type=int, default=5)
+    ap.add_argument("--lr-probe-draws", type=int, default=3)
+    ap.add_argument("--m-secondary", type=int, default=5)
+    ap.add_argument("--epochs", type=int, default=16)
+    ap.add_argument("--eval-batch-size", type=int, default=16)
+    ap.add_argument("--strict-fp32", action="store_true", help="Disable TF32 during Stage 3 training")
+    ap.add_argument("--skip-lr-probe", action="store_true", help="Skip Option 2A internal 448/64 LR sensitivity check")
+    ap.add_argument("--audit-strict-fp32", action="store_true", help="Run strict-FP32 audit on s43 Reset-L0 + 1 random draw")
+    args = ap.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg = s1.build_default_config(args.model_dir, args.artifacts_root)
+    cfg.update(DEFAULT_STAGE3_PATHS)
+    if args.artifacts_root.rstrip("/") != "/workspace/neuron-audit/c-attribution":
+        root = args.artifacts_root.rstrip("/")
+        for k in ("train_gold_items", "train_k2_items", "cohort150_items"):
+            cfg[k] = cfg[k].replace("/workspace/neuron-audit/c-attribution", root)
+    if args.config:
+        override = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        for k, v in override.items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tokenizer = AutoTokenizer.from_pretrained(args.model_dir, local_files_only=True)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+    special_ids = {int(x) for x in getattr(tokenizer, "all_special_ids", []) if x is not None}
+    special_ids.update({pdc.DEFAULT_IM_END_ID, pdc.DEFAULT_ENDOFTEXT_ID})
+
+    print(f"Loading model once in FP32 on {device} (strict_fp32={args.strict_fp32}) ...")
+    pdc.set_strict_fp32()
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model_dir, dtype=torch.float32, attn_implementation="eager", local_files_only=True
+    ).to(device)
+    model.config.use_cache = False
+    mods = rm.install(model, rank=1, seed=42, mask_init=1.0)
+    down_norms = {int(m.layer): m.down_proj.weight.detach().float().cpu().norm(dim=0).numpy() for m in mods}
+    downs_cpu = {int(m.layer): m.down_proj.weight.detach().float().cpu() for m in mods}
+
+    rlens_j = None
+    norm_w = model.model.norm.weight.detach().float().cpu()
+    w_u = model.lm_head.weight.detach().float().cpu()
+    id_to_str = None
+    if cfg.get("rlens_pt") and Path(cfg["rlens_pt"]).is_file():
+        rlens_j = torch.load(cfg["rlens_pt"], map_location="cpu", weights_only=False)["J"]
+        id_to_str = [tokenizer.decode([i], skip_special_tokens=False) for i in range(w_u.shape[0])]
+
+    cohort150 = _load_items(cfg["cohort150_items"]) if Path(cfg["cohort150_items"]).is_file() else None
+    precision_label = "strict_fp32" if args.strict_fp32 else "fp32_tf32_train->strict_fp32_eval"
+
+    summary_out: dict[str, Any] = {
+        "env": pdc.runtime_env_info(precision_label),
+        "primary_read_lr": PRIMARY_READ_LR,
+        "epochs": args.epochs,
+        "regimes": {},
+    }
+
+    regime_defs = {
+        "gold": (
+            cfg["train_gold_items"],
+            cfg["val128_gold_items"],
+            cfg["dense_adapters"]["dense_gold"],
+            [("s42", 42, cfg["sparse_arms"]["gold_r1_s42"]["ckpt_dir"]),
+             ("s43", 43, cfg["sparse_arms"]["gold_r1_s43"]["ckpt_dir"])],
+        ),
+        "k2": (
+            cfg["train_k2_items"],
+            cfg["val128_k2_targets"],
+            cfg["dense_adapters"]["dense_k2"],
+            [("s42", 42, cfg["sparse_arms"]["k2_r1_s42"]["ckpt_dir"]),
+             ("s43", 43, cfg["sparse_arms"]["k2_r1_s43"]["ckpt_dir"])],
+        ),
+    }
+
+    for regime in [r.strip() for r in args.regimes.split(",") if r.strip()]:
+        if regime not in regime_defs:
+            continue
+        tr_p, val_p, dense_dir, seed_specs = regime_defs[regime]
+        train_items = _load_items(tr_p)
+        val_items = _load_items(val_p)
+        val_tags = [s1._response_slice_and_tags(it, tokenizer, special_ids)[3] for it in val_items]
+
+        seed_survivors: dict[str, list[dict[str, Any]]] = {}
+        exclude_by_layer: dict[int, set[int]] = {}
+        for s_lbl, _s_num, ckpt_dir in seed_specs:
+            survs = _extract_survivors_from_ckpt(ckpt_dir, down_norms)
+            seed_survivors[s_lbl] = survs
+            for s in survs:
+                exclude_by_layer.setdefault(int(s["layer"]), set()).add(int(s["idx"]))
+        ref_surv = seed_survivors["s43"] if regime == "gold" else seed_survivors["s42"]
+
+        # Exact strict-FP32 Base & Dense NLL references (backbone stays FP32)
+        pdc.set_strict_fp32()
+        with pdc.rewire_off(model):
+            nll_base = s1.compute_per_token_nll(model, val_items, device)
+            with pb.dense_lora_overlay(model, dense_dir):
+                nll_dense = s1.compute_per_token_nll(model, val_items, device)
+        tot_tok = sum(len(x) for x in nll_base)
+        ce_base = float(sum(x.sum() for x in nll_base) / tot_tok)
+        ce_dense = float(sum(x.sum() for x in nll_dense) / tot_tok)
+        dense_gain = ce_base - ce_dense
+
+        # --- Arm B: Reset-L0 (both seeds, matched precision/recipe/history) ---
+        reset_l0_records: dict[str, Any] = {}
+        reset_l0_refs: list[float] = []
+        for s_lbl, s_num, _ckpt_dir in seed_specs:
+            r_dir = out_dir / "reset_l0" / f"{regime}_{s_lbl}"
+            done_p = r_dir / "complete.json"
+            sum_p = r_dir / "summary.json"
+            if done_p.is_file() and sum_p.is_file():
+                rec = json.loads(sum_p.read_text(encoding="utf-8"))
+            else:
+                r_dir.mkdir(parents=True, exist_ok=True)
+                survs = seed_survivors[s_lbl]
+                active_map = _active_by_layer_from_survivors(survs)
+                tr = _train_frozen_mask_sft(
+                    model, active_map, train_items, device,
+                    read_lr=PRIMARY_READ_LR, epochs=args.epochs, seed=s_num,
+                    strict_fp32=args.strict_fp32,
+                )
+                metrics, c150_eval = _eval_frozen_snapshot_sft(
+                    model, tr["final_snap"], survs,
+                    val_items=val_items, val_tags=val_tags,
+                    nll_base=nll_base, nll_dense=nll_dense,
+                    ce_base=ce_base, dense_gain=dense_gain, tot_tok=tot_tok,
+                    cohort150=cohort150, tokenizer=tokenizer, device=device,
+                    eval_batch_size=args.eval_batch_size,
+                    downs_cpu=downs_cpu, norm_w=norm_w, w_u=w_u,
+                    rlens_j=rlens_j, id_to_str=id_to_str,
+                    l0_ref_map=None,
+                )
+                save_file(tr["final_snap"], str(r_dir / "final_rewire_state.safetensors"))
+                rec = {
+                    "arm": "B_reset_l0",
+                    "regime": regime,
+                    "seed_label": s_lbl,
+                    "seed": s_num,
+                    "k_total": len(survs),
+                    "read_lr": PRIMARY_READ_LR,
+                    "epochs_run": tr["epochs_run"],
+                    "total_steps": tr["total_steps"],
+                    "train_wall_sec": tr["train_wall_sec"],
+                    "sec_per_step": tr["sec_per_step"],
+                    **metrics,
+                }
+                pdc.write_json_atomic(sum_p, rec)
+                if c150_eval:
+                    pdc.write_json_atomic(r_dir / "cohort150_greedy.json", c150_eval)
+                pdc.write_json_atomic(done_p, {"complete": True})
+                print(
+                    f"  [Arm B reset_l0:{regime}/{s_lbl}] CE rec={rec['ce_recovery_pct']:.2f}% "
+                    f"({rec['sec_per_step']:.3f} s/step)"
+                )
+            reset_l0_records[s_lbl] = rec
+            reset_l0_refs.append(float(rec["ce_recovery_pct"]))
+
+        # --- Optional strict-FP32 audit (measures TF32 drift on BOTH discovered & random) ---
+        strict_audit = None
+        if args.audit_strict_fp32 and not args.strict_fp32:
+            audit_path = out_dir / f"strict_fp32_audit_{regime}.json"
+            if audit_path.is_file():
+                strict_audit = json.loads(audit_path.read_text(encoding="utf-8"))
+            else:
+                s43_active = _active_by_layer_from_survivors(seed_survivors["s43"])
+                tr_d = _train_frozen_mask_sft(
+                    model, s43_active, train_items, device,
+                    read_lr=PRIMARY_READ_LR, epochs=args.epochs, seed=43, strict_fp32=True,
+                )
+                pdc.set_strict_fp32()
+                _restore_reads(model, tr_d["final_snap"], device)
+                ce_d_strict, _ = _eval_ce_strict_fp32(model, val_items, device)
+                rand_mask = pdc.sample_random_k_mask(
+                    ref_surv, down_norms, exclude_by_layer, tier="layer_norm_matched", draw_seed=1500
+                )
+                tr_r = _train_frozen_mask_sft(
+                    model, rand_mask["active_by_layer"], train_items, device,
+                    read_lr=PRIMARY_READ_LR, epochs=args.epochs, seed=1500, strict_fp32=True,
+                )
+                pdc.set_strict_fp32()
+                _restore_reads(model, tr_r["final_snap"], device)
+                ce_r_strict, _ = _eval_ce_strict_fp32(model, val_items, device)
+                strict_audit = {
+                    "s43_reset_strict_fp32_ce": round(ce_d_strict, 6),
+                    "s43_reset_strict_fp32_rec_pct": round(100.0 * (ce_base - ce_d_strict) / max(dense_gain, 1e-12), 3),
+                    "s43_reset_tf32_rec_pct": reset_l0_records["s43"]["ce_recovery_pct"],
+                    "rand_m0_strict_fp32_ce": round(ce_r_strict, 6),
+                    "rand_m0_strict_fp32_rec_pct": round(100.0 * (ce_base - ce_r_strict) / max(dense_gain, 1e-12), 3),
+                }
+                pdc.write_json_atomic(audit_path, strict_audit)
+
+        # --- Helper to execute one Random-K draw with fixed schedule & zero val128 peeking ---
+        def _run_random_draw(tier: str, m_i: int, read_lr: float, draw_seed: int, tag: str) -> dict[str, Any]:
+            d_dir = out_dir / "draws" / f"{regime}_{tag}_m{m_i}"
+            done_p = d_dir / "complete.json"
+            sum_p = d_dir / "summary.json"
+            if done_p.is_file() and sum_p.is_file():
+                return json.loads(sum_p.read_text(encoding="utf-8"))
+            d_dir.mkdir(parents=True, exist_ok=True)
+            mask_info = pdc.sample_random_k_mask(
+                ref_surv, down_norms, exclude_by_layer, tier=tier, draw_seed=draw_seed
+            )
+            tr = _train_frozen_mask_sft(
+                model, mask_info["active_by_layer"], train_items, device,
+                read_lr=read_lr, epochs=args.epochs, seed=draw_seed,
+                strict_fp32=args.strict_fp32,
+            )
+            cand_surv = _survivors_from_active_map(mask_info["active_by_layer"])
+            metrics, c150_eval = _eval_frozen_snapshot_sft(
+                model, tr["final_snap"], cand_surv,
+                val_items=val_items, val_tags=val_tags,
+                nll_base=nll_base, nll_dense=nll_dense,
+                ce_base=ce_base, dense_gain=dense_gain, tot_tok=tot_tok,
+                cohort150=cohort150, tokenizer=tokenizer, device=device,
+                eval_batch_size=args.eval_batch_size,
+                downs_cpu=downs_cpu, norm_w=norm_w, w_u=w_u,
+                rlens_j=rlens_j, id_to_str=id_to_str,
+                l0_ref_map=seed_survivors,
+            )
+            save_file(tr["final_snap"], str(d_dir / "final_rewire_state.safetensors"))
+            rec = {
+                "arm": f"C_{tag}",
+                "regime": regime,
+                "tier": tier,
+                "draw_index": m_i,
+                "mask": mask_info,
+                "read_lr": read_lr,
+                "epochs_run": tr["epochs_run"],
+                "total_steps": tr["total_steps"],
+                "train_wall_sec": tr["train_wall_sec"],
+                "sec_per_step": tr["sec_per_step"],
+                **metrics,
+            }
+            pdc.write_json_atomic(sum_p, rec)
+            if c150_eval:
+                pdc.write_json_atomic(d_dir / "cohort150_greedy.json", c150_eval)
+            pdc.write_json_atomic(done_p, {"complete": True})
+            tm_str = (
+                f" | c150 TM={100*rec['cohort150_true_math_acc']:.2f}%"
+                if rec["cohort150_true_math_acc"] is not None else ""
+            )
+            print(
+                f"  [Arm C {regime}/{tag} m={m_i} lr={read_lr:.0e}] "
+                f"CE rec={rec['ce_recovery_pct']:.2f}%{tm_str} ({rec['sec_per_step']:.3f} s/step)"
+            )
+            return rec
+
+        # --- Arm C Primary (matched fixed read_lr = 3e-3, final ckpt) ---
+        regime_res: dict[str, Any] = {
+            "k_total": len(ref_surv),
+            "ce_base": round(ce_base, 6),
+            "ce_dense": round(ce_dense, 6),
+            "arm_a_historical_l0_recovery_pct": L0_REF_RECOVERY[regime],
+            "arm_b_reset_l0": reset_l0_records,
+            "strict_fp32_audit": strict_audit,
+            "tiers": {},
+            "lr_probe_dev64": None,
+        }
+        for tier, n_draws, base_seed in (
+            ("layer_matched", args.m_layer, 1000),
+            ("layer_norm_matched", args.m_norm, 1500),
+        ):
+            tier_draws = [
+                _run_random_draw(tier, m_i, PRIMARY_READ_LR, base_seed + 17 * m_i, tier)
+                for m_i in range(n_draws)
+            ]
+            regime_res["tiers"][tier] = _summarize_tier(
+                tier_draws, reset_l0_refs, L0_REF_RECOVERY[regime], descriptive_only=False
+            )
+
+        # --- Arm C Secondary (Option 2A: 3-draw x 3-LR sweep on internal 448/64 dev split) ---
+        if not args.skip_lr_probe and args.lr_probe_draws > 0:
+            probe_path = out_dir / f"lr_probe_dev64_{regime}.json"
+            if probe_path.is_file():
+                probe_info = json.loads(probe_path.read_text(encoding="utf-8"))
+            else:
+                opt_train, dev64 = _carve_internal_dev_split(train_items, dev_size=64, seed=2026)
+                lr_rows: dict[str, list[float]] = {str(lr): [] for lr in LR_SWEEP_CANDIDATES}
+                per_draw: list[dict[str, Any]] = []
+                for p_i in range(args.lr_probe_draws):
+                    p_seed = 5000 + 17 * p_i
+                    p_mask = pdc.sample_random_k_mask(
+                        ref_surv, down_norms, exclude_by_layer, tier="layer_norm_matched", draw_seed=p_seed
+                    )
+                    draw_ces: dict[str, float] = {}
+                    for lr in LR_SWEEP_CANDIDATES:
+                        tr_p = _train_frozen_mask_sft(
+                            model, p_mask["active_by_layer"], opt_train, device,
+                            read_lr=lr, epochs=args.epochs, seed=p_seed,
+                            strict_fp32=args.strict_fp32,
+                        )
+                        pdc.set_strict_fp32()
+                        _restore_reads(model, tr_p["final_snap"], device)
+                        dev_ce, _ = _eval_ce_strict_fp32(model, dev64, device)
+                        lr_rows[str(lr)].append(round(dev_ce, 6))
+                        draw_ces[str(lr)] = round(dev_ce, 6)
+                        print(f"  [Option 2A dev64:{regime} draw={p_i} lr={lr:.0e}] dev64_ce={dev_ce:.4f}")
+                    per_draw.append({"draw_index": p_i, "draw_seed": p_seed, "dev64_ce_by_lr": draw_ces})
+
+                mean_by_lr = {str(lr): round(float(np.mean(lr_rows[str(lr)])), 6) for lr in LR_SWEEP_CANDIDATES}
+                dev_best_lr = float(min(LR_SWEEP_CANDIDATES, key=lambda lr: mean_by_lr[str(lr)]))
+                probe_info = {
+                    "split": "internal_train_448_dev_64_seed_2026_val128_untouched",
+                    "candidates": list(LR_SWEEP_CANDIDATES),
+                    "n_probe_draws": args.lr_probe_draws,
+                    "per_draw": per_draw,
+                    "mean_dev64_ce_by_lr": mean_by_lr,
+                    "dev_best_lr": dev_best_lr,
+                    "differs_from_primary": abs(dev_best_lr - PRIMARY_READ_LR) > 1e-12,
+                }
+                pdc.write_json_atomic(probe_path, probe_info)
+            regime_res["lr_probe_dev64"] = probe_info
+
+            if probe_info["differs_from_primary"] and args.m_secondary > 0:
+                sec_lr = float(probe_info["dev_best_lr"])
+                print(f"  [Option 2A:{regime}] dev_best_lr={sec_lr:.0e} != 3e-3 -> running M={args.m_secondary} secondary arm")
+                sec_draws = [
+                    _run_random_draw(
+                        "layer_norm_matched", m_i, sec_lr, 7000 + 17 * m_i, "layer_norm_matched_dev_lr"
+                    )
+                    for m_i in range(args.m_secondary)
+                ]
+                regime_res["tiers"]["layer_norm_matched_dev_lr"] = _summarize_tier(
+                    sec_draws, reset_l0_refs, L0_REF_RECOVERY[regime], descriptive_only=False
+                )
+
+        summary_out["regimes"][regime] = regime_res
+
+    # --- Optional GRPO (K=4, 1 seed -> descriptive only, no p < 0.05 claim) ---
+    if args.include_grpo and Path(s1.DEFAULT_SHARED_BASE_STREAM).is_file() and Path(s1.DEFAULT_DISTILL_R2_CKPT).exists():
+        stream_items = _load_items(s1.DEFAULT_SHARED_BASE_STREAM)
+        grpo_surv = _extract_survivors_from_ckpt(s1.DEFAULT_DISTILL_R2_CKPT, down_norms)
+        excl_g: dict[int, set[int]] = {}
+        for s in grpo_surv:
+            excl_g.setdefault(int(s["layer"]), set()).add(int(s["idx"]))
+
+        # Arm B Reset-L0 on distill-r2 4n
+        g_reset = _train_frozen_mask_grpo_distill(
+            model, _active_by_layer_from_survivors(grpo_surv),
+            cfg["dense_adapters"]["dense_offgrpo"], stream_items, device,
+            read_lr=PRIMARY_READ_LR, steps=320, seed=42, strict_fp32=args.strict_fp32,
+        )
+        print(f"  [Arm B reset_l0:grpo/s42] KL rec={g_reset['kl_recovery_pct']:.2f}%")
+        g_draws = []
+        for m_i in range(args.m_grpo):
+            draw_seed = 3000 + 17 * m_i
+            mask_info = pdc.sample_random_k_mask(
+                grpo_surv, down_norms, excl_g, tier="layer_norm_matched", draw_seed=draw_seed
+            )
+            res = _train_frozen_mask_grpo_distill(
+                model, mask_info["active_by_layer"], cfg["dense_adapters"]["dense_offgrpo"],
+                stream_items, device, read_lr=PRIMARY_READ_LR, steps=320, seed=draw_seed,
+                strict_fp32=args.strict_fp32,
+            )
+            cand_surv = _survivors_from_active_map(mask_info["active_by_layer"])
+            align = pdc.compute_subspace_alignment_to_l0(cand_surv, grpo_surv, downs_cpu, rlens_j)
+            g_draws.append({
+                "draw_index": m_i,
+                "mask": mask_info,
+                "ce_recovery_pct": res["kl_recovery_pct"],
+                "kl_base": res["kl_base"],
+                "kl_sparse": res["kl_sparse"],
+                "train_wall_sec": res["train_wall_sec"],
+                "sec_per_step": res["sec_per_step"],
+                "subspace_alignment_to_l0": {"distill_r2": align},
+            })
+            print(f"  [Arm C grpo/layer_norm_matched m={m_i}] KL rec={res['kl_recovery_pct']:.2f}%")
+        summary_out["regimes"]["grpo"] = {
+            "arm_a_historical_l0_kl_recovery_pct": L0_REF_RECOVERY["grpo"],
+            "arm_b_reset_l0": {
+                "kl_recovery_pct": g_reset["kl_recovery_pct"],
+                "kl_base": g_reset["kl_base"],
+                "kl_sparse": g_reset["kl_sparse"],
+                "train_wall_sec": g_reset["train_wall_sec"],
+                "sec_per_step": g_reset["sec_per_step"],
+            },
+            "tiers": {
+                "layer_norm_matched": _summarize_tier(
+                    g_draws,
+                    [float(g_reset["kl_recovery_pct"])],
+                    L0_REF_RECOVERY["grpo"],
+                    descriptive_only=True,
+                )
+            },
+        }
+
+    out_json = out_dir / "random_k_summary.json"
+    pdc.write_json_atomic(out_json, summary_out)
+    print(f"\nWrote {out_json}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
