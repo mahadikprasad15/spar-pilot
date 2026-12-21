@@ -96,3 +96,38 @@ Fix: read `sec_per_step` from the first Arm B run and extrapolate before letting
 - Mann-Whitney: the exact enumeration gives 1/21 one-sided for 2 vs 5 and 2/45 two-sided for 2 vs 8. Ties count ½.
 - Clean-Gold integrity (no `<<`/`>>`, no `####` in Plain, True-Math gold preserved) holds on all 640 bundled problems (test passes).
 - The Random-K sampler excludes the union of both seeds' survivors, matches the per-layer counts, and samples norm-matched picks without replacement inside each draw.
+
+## Re-review, 2026-12-21 (`d0e0b9c`)
+
+Delta reviewed: `git diff 87474e3..d0e0b9c`, excluding this file. Tests in the same CPU environment as above: `pytest tests/test_phase_d_contracts.py tests/test_rewire_module.py` gives **47 passed** (3 new: collapsed-control flag, `448/64` split + `full_order` parity, and the Stage 2c freeze-step loop on a toy model).
+
+**Not yet green: one new launch blocker (below), a ~5-line fix.** Everything else from this review is resolved. Once the blocker is fixed, Stages 2 and 3 are clear to launch from this review's side.
+
+### New P0: the FP32 forward-KL check `≥ −1e-7` fails on correct inputs, so Stage 1 aborts
+
+Removing `clamp_min(0)` and asserting `k_t ≥ −1e-7` is what spec §2.2 asks for. But KL is still computed in FP32 as `−Σ p·log q − H(p)` over the 151,936-token vocabulary, and that difference of two O(1) sums has roundoff of order 1e-7 to 1e-6. Whenever the teacher and the model are close, which is the case for the many tokens where `distill-r2` already matches Dense, the computed KL comes out below −1e-7 even though the true KL is positive.
+
+Evidence: CPU check on 400 × 151,936 random logits with small perturbations (scales 3–15, noise 1e-4–1e-2). The FP32 form gives a minimum between −1.4e-7 and −1.4e-6, with 1–120 of 400 tokens below −1e-7 in every setting. The same quantity in FP64, `Σ p·(log p − log q)`, has a minimum ≥ +7e-15 in every setting. Over ~28k stream tokens, Stage 1 will almost certainly raise in `compute_paired_forward_kl_per_token`. That block runs last, and `ce_decomp_summary.json` is written only after it, so the summary for the SFT arms is lost too (their `.npz` files survive). The same assertion sits in Stage 3's GRPO eval, inside `_train_frozen_mask_grpo_distill`. There it raises before the caller saves the trained weights.
+
+Fix (leave the tolerance alone): compute the per-token KL in FP64 from the FP32 logits, as `lp_d = log_softmax(t_logits.double())`, `k = (lp_d.exp() * (lp_d - log_softmax(x_logits.double()))).sum(-1)`, at all four sites (Stage 1 base/sparse, Stage 3 eval base/sparse). That needs ~0.5 GB extra per item on an A100. Add a CPU test that feeds near-identical distributions and checks no false trip. Also write `ce_decomp_summary.json` before raising on any invariant.
+
+[Stage 1 KL](https://github.com/mahadikprasad15/spar-pilot/blob/d0e0b9c/scripts/run_phase_d_ce_decomp.py#L164-L188) · [Stage 3 GRPO eval](https://github.com/mahadikprasad15/spar-pilot/blob/d0e0b9c/scripts/run_phase_d_random_k.py#L313-L336)
+
+### Disposition of the earlier findings
+
+| Finding | Disposition |
+| --- | --- |
+| P0 2c freeze-step crash | Resolved. `rm.set_gate(model, None)` comes before `ce_before`. The loop is extracted into `_run_sparse_l0_loop`, and a toy-model test runs it through `freeze_step`. |
+| P1 GRPO trains on `val128` | Resolved. `--include-grpo` needs `--grpo-train-stream`, refuses the same path or any shared ID, trains on the train stream and evaluates on the `val128` stream only. Per-draw `complete.json` and saved weights. |
+| P1 2b recipe parity | Resolved. Reads `sft.optimizer_settings()` (β2 0.999, constant LR 1e-4, clip 1.0). The Raw-Gold reproduction gate (`|ΔCE − 0.3951| ≤ 0.002`, now in the spec) runs before both clean variants. |
+| P2 data order | Resolved. `sp.full_order` (gold epoch 1, then `Random(42 + e − 1)`) drives 2b, 2c and Stage 3. The same `step_batches` are shared by every Arm B and Arm C run in a regime, and `batch_order_source` is recorded. An invalid `order.json` now raises. Pass `--order-json-gold` on the Pod. Without it, the `Random(42)` fallback reproduces gold's order only if the sealed `gold_order_reconstruction` reads `matches`. |
+| P2 invariants / silent skips | Resolved. Preflight checks packages, transformers < 5 and every input path. Stage 1 raises on missing inputs (unless `--allow-skip`) and on the dense-gain and 0.526 checks. 2c raises on hardening drift and records `nz_in_target_band`. |
+| P2 responses / save-before-eval / config | Resolved. `responses.jsonl` comes out of every greedy eval. Weights and `config.json` are written right after training in 2b, 2c and Stage 3. Score invariants are flags, and Stage 3 exits 2 at the end if any fired. |
+| P2 time budget | Resolved. `--stages arm_b` writes `timing_projection.json` from the first Arm B run (train + eval), and `--max-projected-hours` stops cleanly. |
+| Smaller (4) | Resolved: GRPO resume, 2a closing chosen on `train-512`, EOS appended only when the raw item has it, `nearest_fallback_count` recorded separately. |
+
+### Notes (not blocking)
+
+- Stage 1's `|ΔCE_dense − logged| < 1e-4` compares against `0.3951` and `0.1777`, which are rounded to 4 decimals. Rounding alone can use half the tolerance. The check writes the summary before raising, so a failure is a stop-and-report, not lost work. Still, take the unrounded value from the Phase B summary JSON rather than read too much into a 6e-5 miss.
+- 2c raises on hardening drift *after* writing `complete.json`, so a rerun skips the arm and doesn't raise again. Look at the first run's exit code.
+- Suggested Pod order: Stage 1 (after the fix) → 2a/2b (the reproduction gate must pass) → 2c → Stage 3 with `--stages arm_b`, read `timing_projection.json`, then `--stages primary,lr_probe`.
