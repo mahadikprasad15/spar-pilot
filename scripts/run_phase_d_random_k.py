@@ -187,6 +187,7 @@ def _train_frozen_mask_sft(
     warmup_steps: int = 20,
     seed: int = 42,
     strict_fp32: bool = False,
+    save_weights_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Train Rank-1 reads on a frozen binary mask (lambda = 0) with exact ``sp.full_order``
     batches and NO validation peeking or early stopping. Returns the final checkpoint only.
@@ -256,6 +257,7 @@ def _train_frozen_mask_grpo_distill(
     warmup_steps: int = 16,
     seed: int = 42,
     strict_fp32: bool = False,
+    save_weights_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Train a frozen K=4 mask strictly on ``train_stream`` under exact full-vocab Forward KL
     to Dense Offline-GRPO, then evaluate strictly in FP32 on held-out ``val_stream`` (no clamp!).
@@ -304,8 +306,10 @@ def _train_frozen_mask_grpo_distill(
 
     wall_sec = time.perf_counter() - t0
     final_snap = _snapshot_reads(model)
+    if save_weights_path is not None:
+        save_file(final_snap, str(save_weights_path))
 
-    # Strict FP32 exact out-of-sample Forward-KL evaluation on held-out val_stream (NO clamp!)
+    # Strict FP32 logits -> exact FP64 out-of-sample Forward-KL evaluation on held-out val_stream (no clamp!)
     pdc.set_strict_fp32()
     kl_base_sum, kl_sp_sum, tot_tok = 0.0, 0.0, 0
     model.eval()
@@ -316,17 +320,16 @@ def _train_frozen_mask_grpo_distill(
             pred_pos = torch.tensor([i - 1 for i in sup_pos], dtype=torch.long, device=device)
             with pb.dense_lora_overlay(model, teacher_adapter_dir):
                 t_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
-                log_p_d = F.log_softmax(t_logits, dim=-1)
-                p_d = log_p_d.exp()
-                ent_d = -(p_d * log_p_d).sum(dim=-1)
+                lp_d = F.log_softmax(t_logits.double(), dim=-1)
+                p_d = lp_d.exp()
             with pdc.rewire_off(model):
                 b_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
-                kb = -(p_d * F.log_softmax(b_logits, dim=-1)).sum(dim=-1) - ent_d
+                kb = (p_d * (lp_d - F.log_softmax(b_logits.double(), dim=-1))).sum(dim=-1)
                 if float(kb.min().item()) < -1e-7:
                     raise AssertionError(f"GRPO eval min kl_base={float(kb.min().item()):.3e} < -1e-7 on {r.get('id')}")
                 kl_base_sum += float(kb.sum().item())
             s_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
-            ks = -(p_d * F.log_softmax(s_logits, dim=-1)).sum(dim=-1) - ent_d
+            ks = (p_d * (lp_d - F.log_softmax(s_logits.double(), dim=-1))).sum(dim=-1)
             if float(ks.min().item()) < -1e-7:
                 raise AssertionError(f"GRPO eval min kl_sparse={float(ks.min().item()):.3e} < -1e-7 on {r.get('id')}")
             kl_sp_sum += float(ks.sum().item())
@@ -1022,8 +1025,8 @@ def main() -> int:
                 model, g_active, cfg["dense_adapters"]["dense_offgrpo"],
                 grpo_train_stream, grpo_val_stream, g_batches, device,
                 read_lr=PRIMARY_READ_LR, seed=42, strict_fp32=args.strict_fp32,
+                save_weights_path=gb_dir / "final_rewire_state.safetensors",
             )
-            save_file(g_reset["final_snap"], str(gb_dir / "final_rewire_state.safetensors"))
             g_reset_rec = {k: v for k, v in g_reset.items() if k != "final_snap"}
             g_reset_rec.update({"batch_order_source": g_order_src, "train_stream": str(args.grpo_train_stream)})
             pdc.write_json_atomic(gb_dir / "config.json", {
@@ -1051,8 +1054,8 @@ def main() -> int:
                 model, mask_info["active_by_layer"], cfg["dense_adapters"]["dense_offgrpo"],
                 grpo_train_stream, grpo_val_stream, g_batches, device,
                 read_lr=PRIMARY_READ_LR, seed=draw_seed, strict_fp32=args.strict_fp32,
+                save_weights_path=gd_dir / "final_rewire_state.safetensors",
             )
-            save_file(res["final_snap"], str(gd_dir / "final_rewire_state.safetensors"))
             cand_surv = _survivors_from_active_map(mask_info["active_by_layer"])
             align = pdc.compute_subspace_alignment_to_l0(cand_surv, grpo_surv, downs_cpu, rlens_j)
             rec_g = {

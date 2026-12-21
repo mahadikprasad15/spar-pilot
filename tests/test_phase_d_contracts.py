@@ -413,3 +413,19 @@ def test_stage2c_freeze_step_no_cache_crash(tmp_path):
     assert np.isfinite(res["hardening"]["val_ce_after_fp32"])
     assert cache.frozen is True
     assert rm.modules(model)[0].gate == rm.default_gate
+
+
+def test_forward_kl_fp64_no_false_negative_trip():
+    """Regression test for Claude re-review P0: FP64 Forward KL must not trip >= -1e-7 on near-identical logits."""
+    torch = pytest.importorskip("torch")
+    gen = torch.Generator().manual_seed(0)
+    for scale in (3.0, 15.0):
+        t_logits = torch.randn(64, 151936, generator=gen, dtype=torch.float32) * scale
+        exact_zero = pdc.forward_kl_fp64_from_logits(t_logits, t_logits)
+        assert float(exact_zero.abs().max().item()) == 0.0
+        for noise in (1e-4, 1e-2):
+            s_logits = t_logits + torch.randn(64, 151936, generator=gen, dtype=torch.float32) * noise
+            kl = pdc.forward_kl_fp64_from_logits(t_logits, s_logits)
+            assert torch.all(torch.isfinite(kl))
+            assert float(kl.min().item()) >= -1e-12
+            assert float(kl.min().item()) >= -1e-7

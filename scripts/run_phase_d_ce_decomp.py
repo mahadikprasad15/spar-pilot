@@ -156,23 +156,20 @@ def compute_paired_forward_kl_per_token(
         # 1. Teacher (Dense Offline-GRPO overlay; rewire automatically OFF inside dense_lora_overlay)
         with pb.dense_lora_overlay(model, teacher_adapter_dir):
             t_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
-            log_p_d = F.log_softmax(t_logits, dim=-1)
-            p_d = log_p_d.exp()
-            ent_d = -(p_d * log_p_d).sum(dim=-1)  # [T]
+            lp_d = F.log_softmax(t_logits.double(), dim=-1)
+            p_d = lp_d.exp()
             del t_logits
 
-        # 2. Untuned Base (rewire OFF) — NO clamp_min(0); enforce spec §2.2 invariant below
+        # 2. Untuned Base (rewire OFF) — exact FP64 Forward KL (no FP32 cancellation, no clamp)
         with rm.off(model):
             b_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
-            log_p_b = F.log_softmax(b_logits, dim=-1)
-            kl_b = -(p_d * log_p_b).sum(dim=-1) - ent_d
-            del b_logits, log_p_b
+            kl_b = (p_d * (lp_d - F.log_softmax(b_logits.double(), dim=-1))).sum(dim=-1)
+            del b_logits
 
-        # 3. Sparse distill-r2 (rewire ON, deterministic binary gates) — NO clamp_min(0)
+        # 3. Sparse distill-r2 (rewire ON, deterministic binary gates) — exact FP64 Forward KL
         s_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
-        log_p_s = F.log_softmax(s_logits, dim=-1)
-        kl_s = -(p_d * log_p_s).sum(dim=-1) - ent_d
-        del s_logits, log_p_s, p_d, log_p_d, ent_d
+        kl_s = (p_d * (lp_d - F.log_softmax(s_logits.double(), dim=-1))).sum(dim=-1)
+        del s_logits, p_d, lp_d
 
         kb = kl_b.detach().cpu().numpy().astype(np.float64)
         ks = kl_s.detach().cpu().numpy().astype(np.float64)
@@ -366,48 +363,53 @@ def run_ce_decomp(
             _print_summary_table(arm_name, decomp, "coarse")
             _print_summary_table(arm_name, decomp, "fine")
 
-    # --- Offline GRPO (distill-r2 4 binary mid-layer neurons): Exact Full-Vocab Forward KL ---
-    grpo_dense = cfg["dense_adapters"].get("dense_offgrpo")
-    grpo_sparse = cfg.get("distill_r2_ckpt")
-    stream_path = cfg.get("shared_base_stream")
-    if (
-        grpo_dense and grpo_sparse and stream_path
-        and Path(grpo_dense).is_dir() and Path(grpo_sparse).exists() and Path(stream_path).is_file()
-    ):
-        items = pb.load_val_items_generic(stream_path)
-        item_tags = [_response_slice_and_tags(it, tokenizer, special_ids)[3] for it in items]
-        print(f"\n[offgrpo_distill_r2] Computing exact full-vocab FP32 Forward KL on {len(items)} base items ...")
-        kl_base, kl_sparse = compute_paired_forward_kl_per_token(model, grpo_dense, grpo_sparse, items, device)
-        problems = []
-        for kb, ks, tags in zip(kl_base, kl_sparse, item_tags):
-            problems.append({
-                "g_dense": kb.tolist(),
-                "g_sparse": (kb - ks).tolist(),
-                "tags": tags,
-            })
-        decomp = pdc.aggregate_token_gains(problems, n_bootstrap=n_bootstrap, seed=42)
-        decomp["metric"] = "forward_kl_nats"
-        overall_rec = decomp["coarse"].get("overall_recovery")
-        decomp["logged_ref_kl_recovery"] = LOGGED_GRPO_KL_RECOVERY
-        if overall_rec is not None:
-            rec_diff = abs(float(overall_rec) - LOGGED_GRPO_KL_RECOVERY)
-            decomp["ref_kl_rec_diff"] = round(rec_diff, 6)
-            if rec_diff >= 0.01:
-                invariant_failures.append(
-                    f"offgrpo_distill_r2_4n: |kl_rec({overall_rec:.6f}) - logged({LOGGED_GRPO_KL_RECOVERY:.6f})|={rec_diff:.6f} >= 0.01"
-                )
-        results["arms"]["offgrpo_distill_r2_4n"] = decomp
-        _save_npz(out_dir / "per_token_gains_offgrpo_distill_r2_4n.npz", problems)
-        _print_summary_table("offgrpo_distill_r2_4n", decomp, "coarse")
-        _print_summary_table("offgrpo_distill_r2_4n", decomp, "fine")
-    else:
-        msg = f"missing dense={grpo_dense}, sparse={grpo_sparse}, or stream={stream_path}"
-        if not allow_skip:
-            raise FileNotFoundError(f"[offgrpo_distill_r2_4n] {msg}")
-        results["skipped"]["offgrpo_distill_r2_4n"] = msg
-
+    # Always flush SFT results before GRPO block and before any exception propagates
     out_json = out_dir / "ce_decomp_summary.json"
     pdc.write_json_atomic(out_json, results)
+
+    try:
+        # --- Offline GRPO (distill-r2 4 binary mid-layer neurons): Exact Full-Vocab FP64 Forward KL ---
+        grpo_dense = cfg["dense_adapters"].get("dense_offgrpo")
+        grpo_sparse = cfg.get("distill_r2_ckpt")
+        stream_path = cfg.get("shared_base_stream")
+        if (
+            grpo_dense and grpo_sparse and stream_path
+            and Path(grpo_dense).is_dir() and Path(grpo_sparse).exists() and Path(stream_path).is_file()
+        ):
+            items = pb.load_val_items_generic(stream_path)
+            item_tags = [_response_slice_and_tags(it, tokenizer, special_ids)[3] for it in items]
+            print(f"\n[offgrpo_distill_r2] Computing exact full-vocab FP64 Forward KL on {len(items)} base items ...")
+            kl_base, kl_sparse = compute_paired_forward_kl_per_token(model, grpo_dense, grpo_sparse, items, device)
+            problems = []
+            for kb, ks, tags in zip(kl_base, kl_sparse, item_tags):
+                problems.append({
+                    "g_dense": kb.tolist(),
+                    "g_sparse": (kb - ks).tolist(),
+                    "tags": tags,
+                })
+            decomp = pdc.aggregate_token_gains(problems, n_bootstrap=n_bootstrap, seed=42)
+            decomp["metric"] = "forward_kl_nats"
+            overall_rec = decomp["coarse"].get("overall_recovery")
+            decomp["logged_ref_kl_recovery"] = LOGGED_GRPO_KL_RECOVERY
+            if overall_rec is not None:
+                rec_diff = abs(float(overall_rec) - LOGGED_GRPO_KL_RECOVERY)
+                decomp["ref_kl_rec_diff"] = round(rec_diff, 6)
+                if rec_diff >= 0.01:
+                    invariant_failures.append(
+                        f"offgrpo_distill_r2_4n: |kl_rec({overall_rec:.6f}) - logged({LOGGED_GRPO_KL_RECOVERY:.6f})|={rec_diff:.6f} >= 0.01"
+                    )
+            results["arms"]["offgrpo_distill_r2_4n"] = decomp
+            _save_npz(out_dir / "per_token_gains_offgrpo_distill_r2_4n.npz", problems)
+            _print_summary_table("offgrpo_distill_r2_4n", decomp, "coarse")
+            _print_summary_table("offgrpo_distill_r2_4n", decomp, "fine")
+        else:
+            msg = f"missing dense={grpo_dense}, sparse={grpo_sparse}, or stream={stream_path}"
+            if not allow_skip:
+                raise FileNotFoundError(f"[offgrpo_distill_r2_4n] {msg}")
+            results["skipped"]["offgrpo_distill_r2_4n"] = msg
+    finally:
+        pdc.write_json_atomic(out_json, results)
+
     print(f"\nWrote {out_json}")
     if invariant_failures:
         raise AssertionError("Stage 1 spec §2.2 invariants failed:\n  " + "\n  ".join(invariant_failures))

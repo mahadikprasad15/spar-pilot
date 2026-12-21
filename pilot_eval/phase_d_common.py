@@ -172,6 +172,17 @@ def preflight_check(
     return versions
 
 
+def forward_kl_fp64_from_logits(teacher_logits, student_logits):
+    """Exact per-token full-vocab Forward KL ``D_KL(P_teacher || P_student)`` in FP64
+    from FP32 logits, avoiding FP32 catastrophic cancellation near zero KL.
+    """
+    import torch.nn.functional as F
+
+    lp_t = F.log_softmax(teacher_logits.double(), dim=-1)
+    lp_s = F.log_softmax(student_logits.double(), dim=-1)
+    return (lp_t.exp() * (lp_t - lp_s)).sum(dim=-1)
+
+
 # ==============================================================================
 # 2. Dual Scorer: Official flexible-v3 + Gold-Blind True-Math Final-Number Audit
 # ==============================================================================

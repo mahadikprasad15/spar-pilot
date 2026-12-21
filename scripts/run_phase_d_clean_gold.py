@@ -787,7 +787,6 @@ def _train_sparse_clean_variant(
     if c150_eval:
         pdc.write_json_atomic(s_dir / "cohort150_greedy.json", c150_eval)
     pdc.write_json_atomic(sum_path, summary)
-    pdc.write_json_atomic(s_dir / "complete.json", {"complete": True, "variant": variant, "n_survivors": len(survivors)})
 
     del model
     if torch.cuda.is_available():
@@ -795,6 +794,7 @@ def _train_sparse_clean_variant(
     print(f"[2c sparse:{variant}] nz={len(survivors)} | CE rec={ce_rec_pct:.2f}% | val128 TM={100*val_eval['true_math_acc']:.2f}%")
     if hardening_info and hardening_info["hardening_delta_ce"] >= 0.002 and not allow_hardening_drift:
         raise AssertionError(f"Stage 2c hardening drift exceeded 0.002: {hardening_info}")
+    pdc.write_json_atomic(s_dir / "complete.json", {"complete": True, "variant": variant, "n_survivors": len(survivors)})
     return summary
 
 
