@@ -89,12 +89,12 @@ Stage 3: Three-Arm Reset-L0 & Random-K Controls (Option 1B + 2A; sealed RewireML
 
 **Two Clean-Gold Variants:**
 1. **`Clean-Gold-NoCalc`:** Strip `<<[^<>]*>>` only (plus normalize double spaces created by removal); keep `\n#### <ans>` untouched. *Exact data-side twin of our Phase B2 4-neuron `+5.5 pp` ablation.*
-2. **`Clean-Gold-Plain`:** Strip `<<[^<>]*>>` **and** replace `\n#### <ans>` with the untuned base model's lowest-NLL native closing template on `val128` (tested objectively across `\n\nFinal answer: <ans>`, `\nTherefore, the answer is <ans>.`, and `\nThe final answer is <ans>.`). *Removes ALL GSM8K-specific markup while holding human wording and terseness 100% fixed.*
+2. **`Clean-Gold-Plain`:** Strip `<<[^<>]*>>` **and** replace `\n#### <ans>` with the untuned base model's lowest-NLL native closing template on **`train-512`** (never `val128`!; tested objectively across `\n\nFinal answer: <ans>`, `\nTherefore, the answer is <ans>.`, and `\nThe final answer is <ans>.`). *Removes ALL GSM8K-specific markup while holding human wording and terseness 100% fixed.*
 
 **Staged Execution & Decision Gate:**
-- **Stage 2a (Data Gate — 30 sec, no training):** Compute exact FP32 Base NLL & token length on `Raw Gold` (`0.580`), `Clean-Gold-NoCalc`, `Clean-Gold-Plain`, and `k=2` (`0.360`). Verify 100% of stripped targets still pass gold-answer extraction cleanly.
-- **Stage 2b (Dense Rank-1 LoRA — ~5 min total, strict FP32):** Train the exact same 196-module Rank-1 LoRA (`64` steps, batch 8, `LR=1e-4`, identical batch order) on **both** `Clean-Gold-NoCalc` and `Clean-Gold-Plain`. Evaluate `val128` CE headroom (`ΔCE_dense`), `val128` + `cohort150` `flexible-v3` and `True-Math` accuracy, and mean length.
-- **Stage 2c (Sparse $L_0$ Rewiring — ~25–35 min measured empirically, FP32+TF32 train → strict FP32 eval, sealed `RewireMLP`):** Run on `Clean-Gold-Plain` (or both if `NoCalc` and `Plain` show an intriguing split!), using headroom-scaled $\lambda = 6.0\times 10^{-4} \cdot (\Delta\text{CE}_{\text{clean}} / 0.3951)$, `read_lr = 3.0e-3`, `mask_lr = 0.10`, `1,024` steps (freeze at `960`, exact `sp.lr_multiplier` schedule, `--strict-fp32` toggle available), then run 3-Lens decoding + 18-probe formatting score (`does 6.3σ drop?`) + layer-depth distribution (`does 39% late hubs drop?`) + Phase B1 activation shifts + Stage-1 CE decomposition!
+- **Stage 2a (Data Gate — 30 sec, no training):** Select the `plain` closing on **`train-512`** Base NLL, then report `val128` Base NLL read-only for `Raw Gold`, `Clean-Gold-NoCalc`, and `Clean-Gold-Plain`. Verify 100% of stripped targets still pass gold-answer extraction cleanly.
+- **Stage 2b (Dense Rank-1 LoRA — ~7 min total, strict FP32):** First run a **Raw-Gold 2b reproduction gate** (`|ΔCE_dense - 0.3951| ≤ 0.002`) using exact sealed `sft.optimizer_settings()` (`betas=(0.9, 0.999)`, **constant** `LR=1e-4`, no warmup/cosine, `sp.full_order` batch order). Only after it passes, train both `Clean-Gold-NoCalc` and `Clean-Gold-Plain`, saving adapters + `config.json` + `responses.jsonl` before greedy eval.
+- **Stage 2c (Sparse $L_0$ Rewiring — FP32+TF32 train → strict FP32 eval, sealed `RewireMLP`):** Run on `Clean-Gold-Plain` (or both!), using headroom-scaled $\lambda = 6.0\times 10^{-4} \cdot (\Delta\text{CE}_{\text{clean}} / 0.3951)$, `read_lr = 3.0e-3`, `mask_lr = 0.10`, `1,024` steps (`sp.full_order` multi-epoch order, exact `sp.lr_multiplier` schedule, freeze at `960` with deterministic gate swapped in **before** `ce_before`!). Weights, `steps.jsonl`, and `config.json` are saved **before** hardening assertion (`ΔCE < 0.002`) and greedy eval (`responses.jsonl`).
 
 **Interpreting Outcomes:**
 - *Outcome A (Markup is primary):* `Clean-Gold-Plain` Dense & Sparse recover accuracy to/above Base (`≥71%`) and sparse style intensity drops `6.3σ → ~3σ`.
@@ -116,13 +116,13 @@ Comparing Historical $L_0$ (joint discovery across 250,880 neurons in strict FP3
 **Two-Tier Random-$K$ Controls (Parallel to Our Real-Neuron Anisotropic Null):**
 - **Tier 1 — `layer_matched` (`M = 5` draws per SFT regime):** Matches exact per-layer neuron counts of Gold `s43` (`K = 12`) and Self-Distilled `k=2 s42` (`K = 19`), strictly excluding the union of both $L_0$ seeds' survivor IDs.
 - **Tier 2 — `layer_norm_matched` (`M = 8` draws per SFT regime — PRIMARY stronger control):** Within each layer $L$, samples random non-survivor neurons whose `down_proj` norm `‖v_j‖` falls within `±10%` of the matched $L_0$ survivor's column norm (widened to `±15%` only if `<20` candidates exist; realized norm ratio logged).
-- **Optional GRPO (`M = 5` draws, `K = 4`):** Matches Offline-GRPO `distill-r2`'s `1` neuron in L12 + `3` in L15 under exact full-vocab Forward KL (+ Arm B `Reset-L0` on `distill-r2`). **Explicitly descriptive only** (a single seed needs `M ≥ 20` draws for exact $p < 0.05$; no noisy $z$-score).
+- **Optional GRPO (`M = 5` draws, `K = 4`):** Matches Offline-GRPO `distill-r2`'s `1` neuron in L12 + `3` in L15 under exact full-vocab Forward KL (+ Arm B `Reset-L0` on `distill-r2`). **REQUIRES separate out-of-sample `--grpo-train-stream` (`PC-D1` 512-q pool)** with zero ID overlap against `val128` stream! **Explicitly descriptive only** (a single seed needs `M ≥ 20` draws for exact $p < 0.05$; no noisy $z$-score).
 
 **Subspace Alignment Audit (No Artificial Filtering):**
-Rather than barring random neurons that happen to align with $L_0$ (which would bias the null), we leave random draws completely unbiased and **log raw `down_proj` + transported R-Lens principal angles ($\cos\theta_1$, mean $\cos\theta$, and subspace projection energy of $L_0$ into each draw)** against both $L_0$ seeds on every draw.
+Rather than barring random neurons that happen to align with $L_0$ (which would bias the null), we leave random draws completely unbiased and **log raw `down_proj` + transported R-Lens full principal-angle spectrum (`cos_spectrum`), `cos_theta1`, mean `cos_theta`, and subspace projection energy of $L_0$ into each draw** against both $L_0$ seeds on every draw.
 
-**Option 2A Fairness Contract (Zero `val128` Peeking):**
-- **Primary (matched recipe):** All Arm B and Arm C draws train on all `512` train items at fixed `read_lr = 3.0e-3` for `16` epochs (`1,024` steps, exact `sp.lr_multiplier` cosine schedule, `λ = 0`, `z_j = 1` frozen). Only the **final step-1024 checkpoint** is evaluated on untouched `val128` + `cohort150`.
+**Option 2A Fairness Contract (Zero `val128` Peeking & Exact Order Parity):**
+- **Primary (matched recipe):** All Arm B and Arm C draws train on all `512` train items at fixed `read_lr = 3.0e-3` for `16` epochs (`1,024` steps, **exact `sp.full_order` multi-epoch order shared across all arms**, exact `sp.lr_multiplier` cosine schedule, `λ = 0`, `z_j = 1` frozen). Only the **final step-1024 checkpoint** is evaluated on untouched `val128` + `cohort150`, with weights & `config.json` saved **before** eval and full `responses.jsonl` archived.
 - **Secondary (LR sensitivity):** Deterministically partition `train-512` into an internal `448 train / 64 dev` split (`val128` never touched!). Sweep `read_lr ∈ {1e-3, 3e-3, 1e-2}` across `3` predetermined `layer_norm_matched` draws; pick the LR minimizing mean `dev-64` CE. If `dev_best_lr != 3e-3`, precommit to retraining `M = 5` secondary `layer_norm_matched` draws on all `512` train items at `dev_best_lr` (final ckpt) and reporting **both** primary and secondary regardless of outcome.
 - **Note on historical `val128` exposure:** Because `val128` informed earlier Phases A–C design choices, `cohort150` (`True-Math` acc + length) serves as the key untouched behavioral confirmation.
 
@@ -150,15 +150,17 @@ Every major failure from Phases A–C and EM (`SPARSE_REWIRING_PLAYBOOK.md`, `PH
 
 ---
 
-## 5. Compute Budget & Execution Order (1× A100-80GB)
+## 5. Compute Budget, Preflight & Staged Execution Order (1× A100-80GB)
 
-> Wall times below are **planning estimates** (actual `sec_per_step` and `train_wall_sec` are measured empirically on the Pod — never assumed from theoretical TFLOPS).
+> **Lightweight Preflight (replaces the legacy 20-min `c_attribution_chain.py` qualification wrapper):** Every script runs a ~5-second `preflight_check()` (packages + `transformers<5` + every required path exists; zero silent skips), plus Stage 1 enforces `|ΔCE_dense - logged| < 1e-4` & `|kl_rec - 0.526| < 0.01`, Stage 2b enforces the Raw-Gold `0.3951` reproduction gate, and Stage 3 logs `timing_projection.json` immediately after the very first Arm B run!
 
-| Stage | Precision Mode | Est. Wall Time | Est. Cost (`\$1.80/hr`) | Go/No-Go Gate |
-|---|---|---:|---:|---|
-| **1. Per-Token CE/KL Decomp** | Strict FP32 | ~5–8 min | `\$0.20` | Verify `abs(sum(ΔCE_c) - logged_ΔCE) < 1e-4` |
-| **2a–2b. Clean-Gold Gate + 2× Dense LoRA** | Strict FP32 | ~5–8 min | `\$0.20` | Inspect Dense `NoCalc` vs `Plain` accuracy/length & compute `λ_clean` |
-| **2c. Clean-Gold Sparse $L_0$ + Lenses + B1** | FP32+TF32 train / strict FP32 eval | ~25–35 min | `\$0.90` | Verify lossless freeze (`ΔCE < 0.002`) & `4 ≤ nz ≤ 40`; check measured `sec_per_step_first10` |
-| **3. Arm B `Reset-L0` (4 SFT resets) + Arm C (`26` SFT draws + `448/64` probe)** | FP32+TF32 train / strict FP32 eval | ~80–110 min | `\$2.80` | Compare B vs C (identity) and A vs B (trajectory); inspect subspace angles & dual `p`-values |
-| **3-opt. GRPO (`Reset-L0` + `M=5` draws)** | FP32+TF32 train / strict FP32 eval | ~15–20 min | `\$0.50` | Descriptive comparison only (`n=1` seed) |
-| **Total (All 3 Stages)** | | **~2.0–2.8 hrs** | **~`\$4.60`** | Full artifacts synced to `/workspace/neuron-audit/phase-d/` + private HF |
+> **Self-consistent Stage 3 timing note:** Stage 3 executes **4 Arm B + 26 Arm C primary + up to 18 LR-probe + up to 10 secondary** frozen-mask runs (each ~`1,024` steps × 8 microbatches + 150-item greedy eval). Do **NOT** rely on fixed guesses before measuring true `sec_per_step` on the target A100! Run `--stages arm_b` first with `--max-projected-hours` to measure exact wall time per run before launching `--stages primary` and `--stages lr_probe`.
+
+| Stage | Precision Mode | Count / Work | Go/No-Go Gate |
+|---|---|---|---|
+| **Preflight** | CPU (`pytest`) | `test_phase_d_contracts.py` + `test_rewire_module.py` | 100% pass (incl. `peft` installed) |
+| **1. Per-Token CE/KL Decomp** | Strict FP32 | Pure forward passes (~5–8 min) | Enforces `|ΔCE - logged| < 1e-4`, `kl >= -1e-7`, `|kl_rec - 0.526| < 0.01` |
+| **2a–2b. Clean-Gold Gate + Raw-Repro + 2× Dense LoRA** | Strict FP32 | 3× 64-step LoRA (~7–10 min) | Raw-Gold `|ΔCE - 0.3951| ≤ 0.002` before trusting clean variants |
+| **2c. Clean-Gold Sparse $L_0$ + Lenses + B1** | FP32+TF32 train / strict FP32 eval | 1× 1,024-step run (measure `sec_per_step_first10`) | Freeze drift `< 0.002` & `4 ≤ nz ≤ 40` |
+| **3. Arm B (`--stages arm_b`) → Primary (`--stages primary`) → Probe (`--stages lr_probe`)** | FP32+TF32 train / strict FP32 eval | 4 + 26 + 18 (+10 sec) runs; **extrapolate from run #1!** | Check `timing_projection.json`, then B vs C (identity) & A vs B (trajectory) |
+| **3-opt. GRPO (`--include-grpo`)** | FP32+TF32 train / strict FP32 eval | 1 + 5 × 320-step runs (requires disjoint `PC-D1` stream) | Descriptive only (`n=1` seed) |

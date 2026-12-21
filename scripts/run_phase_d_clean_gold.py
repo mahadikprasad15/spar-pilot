@@ -47,6 +47,7 @@ if str(REPO) not in sys.path:
 from pilot_eval import hard_concrete as hc  # noqa: E402
 from pilot_eval import phase_d_common as pdc  # noqa: E402
 from pilot_eval import rewire_module as rm  # noqa: E402
+from pilot_eval import sft as sft_spec  # noqa: E402
 from pilot_eval import sft_backend as sb  # noqa: E402
 from pilot_eval import sparse_rewiring_plan as sp  # noqa: E402
 from scripts import run_phase_b_causal_suite as pb  # noqa: E402
@@ -64,26 +65,59 @@ def _load_list(path: str | Path) -> list[dict[str, Any]]:
     return [dict(x) for x in items]
 
 
-def _resolve_batch_order(train_items: Sequence[Mapping[str, Any]], order_json: str | None, seed: int = 42) -> list[list[int]]:
-    id_to_idx = {str(it["id"]): i for i, it in enumerate(train_items)}
-    if order_json and Path(order_json).is_file():
-        raw = json.loads(Path(order_json).read_text(encoding="utf-8"))
-        # Support either list of lists of IDs, dict with 'batches'/'steps'/'order', or flat ID list
+def _load_epoch1_order(
+    train_items: Sequence[Mapping[str, Any]],
+    order_json: str | None,
+    *,
+    base_seed: int = 42,
+) -> tuple[list[str], str]:
+    """Load epoch-1 example ID order strictly from ``order_json`` (raises if invalid),
+    or deterministically shuffle with ``random.Random(base_seed)`` when omitted.
+    """
+    training_ids = [str(it["id"]) for it in train_items]
+    if order_json is not None:
+        p = Path(order_json)
+        if not p.is_file():
+            raise FileNotFoundError(f"order_json not found: {order_json}")
+        raw = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             seq = raw.get("batches") or raw.get("order") or raw.get("steps") or []
         else:
             seq = raw
-        if seq and isinstance(seq[0], str):
-            idxs = [id_to_idx[x] for x in seq if x in id_to_idx]
-            if len(idxs) == len(train_items):
-                return [idxs[i : i + 8] for i in range(0, len(idxs), 8)]
-        elif seq and isinstance(seq[0], list):
-            batches = [[id_to_idx[x] for x in b if x in id_to_idx] for b in seq]
-            if sum(len(b) for b in batches) == len(train_items):
-                return batches
-    idxs = list(range(len(train_items)))
-    random.Random(seed).shuffle(idxs)
-    return [idxs[i : i + 8] for i in range(0, len(idxs), 8)]
+        if not seq:
+            raise ValueError(f"order_json {order_json} is empty")
+        if isinstance(seq[0], str):
+            epoch1_ids = [str(x) for x in seq]
+        elif isinstance(seq[0], list):
+            epoch1_ids = [str(x) for b in seq for x in b]
+        else:
+            raise ValueError(f"order_json {order_json}: unsupported element type {type(seq[0])}")
+        if sorted(epoch1_ids) != sorted(training_ids):
+            raise ValueError(
+                f"order_json {order_json} is not a permutation of training_ids "
+                f"(got {len(epoch1_ids)} vs {len(training_ids)})"
+            )
+        return epoch1_ids, f"order_json:{order_json}"
+    shuffled = list(training_ids)
+    random.Random(base_seed).shuffle(shuffled)
+    return shuffled, f"seed{base_seed}_fallback"
+
+
+def _build_step_batches(
+    train_items: Sequence[Mapping[str, Any]],
+    epoch1_ids: Sequence[str],
+    *,
+    steps: int,
+    examples_per_step: int = 8,
+    base_seed: int = 42,
+) -> list[list[int]]:
+    """Build exact sealed multi-epoch step batches via ``sparse_rewiring_plan.full_order``."""
+    training_ids = [str(it["id"]) for it in train_items]
+    id_to_idx = {tid: i for i, tid in enumerate(training_ids)}
+    id_batches = sp.full_order(
+        training_ids, epoch1_ids, steps=steps, examples_per_step=examples_per_step, base_seed=base_seed
+    )
+    return [[id_to_idx[tid] for tid in b] for b in id_batches]
 
 
 @torch.no_grad()
@@ -129,22 +163,27 @@ def _run_stage_2a_gate(
     nocalc_val = pdc.build_clean_gold_items(raw_val, tokenizer, mode="nocalc")
     nocalc_ce, nocalc_tok = _mean_ce(model, nocalc_val, device)
 
+    # Select the plain closing template on train-512 Base NLL (zero val128 selection!)
     plain_candidates: list[dict[str, Any]] = []
     for tmpl in pdc.CLEAN_CLOSING_CANDIDATES:
-        pv = pdc.build_clean_gold_items(raw_val, tokenizer, mode="plain", closing_template=tmpl)
-        ce, tok = _mean_ce(model, pv, device)
+        pt = pdc.build_clean_gold_items(raw_train, tokenizer, mode="plain", closing_template=tmpl)
+        tr_ce, tr_tok = _mean_ce(model, pt, device)
         plain_candidates.append({
             "closing_template": tmpl,
-            "val128_base_ce": round(ce, 6),
-            "val128_total_tokens": tok,
-            "val128_mean_len": round(tok / len(pv), 2),
+            "train512_base_ce": round(tr_ce, 6),
+            "train512_total_tokens": tr_tok,
+            "train512_mean_len": round(tr_tok / len(pt), 2),
         })
 
-    best_plain = min(plain_candidates, key=lambda r: r["val128_base_ce"])
+    best_plain = min(plain_candidates, key=lambda r: r["train512_base_ce"])
     best_tmpl = best_plain["closing_template"]
 
-    # Validate 100% of train-512 items before any training
+    # Validate 100% of train-512 & val128 items and measure val128 Base NLL read-only
+    plain_val = pdc.build_clean_gold_items(raw_val, tokenizer, mode="plain", closing_template=best_tmpl)
+    plain_val_ce, plain_val_tok = _mean_ce(model, plain_val, device)
+    raw_train_ce, raw_train_tok = _mean_ce(model, raw_train, device)
     nocalc_train = pdc.build_clean_gold_items(raw_train, tokenizer, mode="nocalc")
+    nocalc_train_ce, nocalc_train_tok = _mean_ce(model, nocalc_train, device)
     plain_train = pdc.build_clean_gold_items(raw_train, tokenizer, mode="plain", closing_template=best_tmpl)
 
     # Dump 10 side-by-side diffs for manual audit
@@ -159,9 +198,19 @@ def _run_stage_2a_gate(
 
     summary = {
         "env": pdc.runtime_env_info("strict_fp32"),
+        "closing_selection_split": "train-512",
         "selected_plain_closing": best_tmpl,
-        "raw_gold": {"val128_base_ce": round(raw_ce, 6), "val128_total_tokens": raw_tok, "val128_mean_len": round(raw_tok / len(raw_val), 2)},
-        "nocalc": {"val128_base_ce": round(nocalc_ce, 6), "val128_total_tokens": nocalc_tok, "val128_mean_len": round(nocalc_tok / len(nocalc_val), 2)},
+        "raw_gold": {
+            "train512_base_ce": round(raw_train_ce, 6), "train512_mean_len": round(raw_train_tok / len(raw_train), 2),
+            "val128_base_ce": round(raw_ce, 6), "val128_total_tokens": raw_tok, "val128_mean_len": round(raw_tok / len(raw_val), 2),
+        },
+        "nocalc": {
+            "train512_base_ce": round(nocalc_train_ce, 6), "train512_mean_len": round(nocalc_train_tok / len(nocalc_train), 2),
+            "val128_base_ce": round(nocalc_ce, 6), "val128_total_tokens": nocalc_tok, "val128_mean_len": round(nocalc_tok / len(nocalc_val), 2),
+        },
+        "plain_selected": {
+            "val128_base_ce": round(plain_val_ce, 6), "val128_total_tokens": plain_val_tok, "val128_mean_len": round(plain_val_tok / len(plain_val), 2),
+        },
         "plain_candidates": plain_candidates,
         "train_integrity": {"nocalc_ok": len(nocalc_train), "plain_ok": len(plain_train)},
     }
@@ -169,7 +218,7 @@ def _run_stage_2a_gate(
     del model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    print(f"[2a gate] raw_ce={raw_ce:.4f} | nocalc_ce={nocalc_ce:.4f} | best_plain={best_tmpl!r} ({best_plain['val128_base_ce']:.4f})")
+    print(f"[2a gate] raw_ce={raw_ce:.4f} | nocalc_ce={nocalc_ce:.4f} | best_plain={best_tmpl!r} (train512={best_plain['train512_base_ce']:.4f}, val128={plain_val_ce:.4f})")
     return summary
 
 
@@ -184,9 +233,10 @@ def _train_dense_lora_variant(
     out_dir: Path,
     device: torch.device,
     *,
-    lr: float = 1.0e-4,
+    batch_order_source: str = "unspecified",
     seed: int = 42,
     eval_batch_size: int = 16,
+    skip_greedy_eval: bool = False,
 ) -> dict[str, Any]:
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM
@@ -196,6 +246,15 @@ def _train_dense_lora_variant(
     if (v_dir / "complete.json").is_file() and sum_path.is_file():
         print(f"[2b dense:{variant}] Already complete, skipping.")
         return json.loads(sum_path.read_text(encoding="utf-8"))
+
+    # Exact sealed Gold Dense SFT recipe (pilot_eval/sft.py:15-19: beta2=0.999, CONSTANT lr=1e-4, no warmup)
+    opt_cfg = sft_spec.optimizer_settings()
+    lr = float(opt_cfg["learning_rate"])
+    beta1 = float(opt_cfg["beta1"])
+    beta2 = float(opt_cfg["beta2"])
+    eps = float(opt_cfg["epsilon"])
+    weight_decay = float(opt_cfg["weight_decay"])
+    max_grad_norm = float(opt_cfg["max_grad_norm"])
 
     v_dir.mkdir(parents=True, exist_ok=True)
     pdc.set_strict_fp32()
@@ -222,15 +281,17 @@ def _train_dense_lora_variant(
 
     ce_base, val_tok = _mean_ce(model, val_items, device)  # Note: LoRA B=0 at step 0 -> exact base CE
     params = [p for p in model.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=lr, betas=(0.9, 0.99), eps=1e-8, weight_decay=0.0, foreach=False)
+    opt = torch.optim.AdamW(
+        params, lr=lr, betas=(beta1, beta2), eps=eps, weight_decay=weight_decay, foreach=False
+    )
     total_steps = len(batch_order)
 
     model.train()
     step_logs: list[dict[str, Any]] = []
     for step_idx, b_idxs in enumerate(batch_order, start=1):
-        mult = 0.5 * (1.0 + math.cos(math.pi * (step_idx - 1) / max(total_steps - 1, 1)))
+        # Constant LR schedule matching sealed pilot_eval/sft.py (no warmup, no cosine decay)
         for pg in opt.param_groups:
-            pg["lr"] = lr * mult
+            pg["lr"] = lr
         rows = [train_items[i] for i in b_idxs]
         denom = sum(sum(1 for v in r["labels"][1:] if int(v) != -100) for r in rows)
         opt.zero_grad(set_to_none=True)
@@ -242,14 +303,26 @@ def _train_dense_lora_variant(
             loss = sb.completion_loss(out, lbl, num_items_in_batch=denom)
             loss.backward()
             loss_val += float(loss.item())
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
         opt.step()
-        step_logs.append({"step": step_idx, "lr": round(lr * mult, 8), "train_ce": round(loss_val, 6)})
+        step_logs.append({"step": step_idx, "lr": lr, "train_ce": round(loss_val, 6)})
 
-    # Save adapter in standard PEFT layout
+    # Save adapter & config IMMEDIATELY after training and BEFORE greedy eval
     ckpt_dir = v_dir / "checkpoints" / f"checkpoint-{total_steps}"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(ckpt_dir))
+    (v_dir / "steps.jsonl").write_text("\n".join(json.dumps(x) for x in step_logs) + "\n", encoding="utf-8")
+    pdc.write_json_atomic(v_dir / "config.json", {
+        "stage": f"phase_d_stage2b_dense_{variant}",
+        "model_dir": model_dir,
+        "adapter_dir": str(ckpt_dir),
+        "optimizer": opt_cfg,
+        "seed": seed,
+        "batch_order_source": batch_order_source,
+        "steps": total_steps,
+        "precision_mode": "strict_fp32",
+        "scorer": "flexible-v3 + true_math",
+    })
 
     # Strict FP32 evaluations
     model.gradient_checkpointing_disable()
@@ -259,17 +332,29 @@ def _train_dense_lora_variant(
     delta_ce = ce_base - ce_dense
     lambda_clean = REF_GOLD_LAMBDA * (delta_ce / REF_GOLD_DELTA_CE) if delta_ce > 0 else REF_GOLD_LAMBDA
 
-    val_eval = pdc.eval_greedy_dual_fp32(model, val_items, tokenizer, batch_size=eval_batch_size)
-    c150_eval = (
-        pdc.eval_greedy_dual_fp32(model, cohort150_items, tokenizer, batch_size=eval_batch_size)
-        if cohort150_items else None
-    )
+    val_eval = None
+    c150_eval = None
+    if not skip_greedy_eval:
+        val_eval = pdc.eval_greedy_dual_fp32(
+            model, val_items, tokenizer, batch_size=eval_batch_size,
+            responses_jsonl_path=v_dir / "val128_responses.jsonl", strict_invariants=False,
+        )
+        c150_eval = (
+            pdc.eval_greedy_dual_fp32(
+                model, cohort150_items, tokenizer, batch_size=eval_batch_size,
+                responses_jsonl_path=v_dir / "cohort150_responses.jsonl", strict_invariants=False,
+            )
+            if cohort150_items else None
+        )
 
     summary = {
         "variant": variant,
         "env": pdc.runtime_env_info("strict_fp32"),
+        "batch_order_source": batch_order_source,
         "steps": total_steps,
         "lr": lr,
+        "betas": [beta1, beta2],
+        "scheduler": opt_cfg["scheduler"],
         "seed": seed,
         "val128_base_ce": round(ce_base, 6),
         "val128_dense_ce": round(ce_dense, 6),
@@ -277,23 +362,26 @@ def _train_dense_lora_variant(
         "val128_total_tokens": val_tok,
         "lambda_clean_headroom_scaled": float(f"{lambda_clean:.8e}"),
         "adapter_dir": str(ckpt_dir),
-        "val128_greedy": {k: v for k, v in val_eval.items() if k != "per_item"},
+        "val128_greedy": {k: v for k, v in val_eval.items() if k != "per_item"} if val_eval else None,
         "cohort150_greedy": {k: v for k, v in c150_eval.items() if k != "per_item"} if c150_eval else None,
     }
-    pdc.write_json_atomic(v_dir / "val128_greedy.json", val_eval)
+    if val_eval:
+        pdc.write_json_atomic(v_dir / "val128_greedy.json", val_eval)
     if c150_eval:
         pdc.write_json_atomic(v_dir / "cohort150_greedy.json", c150_eval)
-    (v_dir / "steps.jsonl").write_text("\n".join(json.dumps(x) for x in step_logs) + "\n", encoding="utf-8")
     pdc.write_json_atomic(sum_path, summary)
     pdc.write_json_atomic(v_dir / "complete.json", {"complete": True, "variant": variant})
 
     del model, base, opt
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    print(
-        f"[2b dense:{variant}] ΔCE={delta_ce:.4f} | λ_clean={lambda_clean:.3e} | "
-        f"val128 TM={100*val_eval['true_math_acc']:.2f}% (len={val_eval['tokens_mean']:.1f})"
-    )
+    if val_eval:
+        print(
+            f"[2b dense:{variant}] ΔCE={delta_ce:.4f} | λ_clean={lambda_clean:.3e} | "
+            f"val128 TM={100*val_eval['true_math_acc']:.2f}% (len={val_eval['tokens_mean']:.1f})"
+        )
+    else:
+        print(f"[2b dense:{variant}] ΔCE={delta_ce:.4f} (greedy eval skipped)")
     return summary
 
 
@@ -381,54 +469,30 @@ def _compute_b1_activation_shifts_clean(
     }
 
 
-def _train_sparse_clean_variant(
-    variant: str,
-    model_dir: str,
+def _run_sparse_l0_loop(
+    model: torch.nn.Module,
+    mods: Sequence[Any],
+    cache: Any,
     train_items: Sequence[Mapping[str, Any]],
     val_items: Sequence[Mapping[str, Any]],
-    cohort150_items: Sequence[Mapping[str, Any]] | None,
-    dense_summary: Mapping[str, Any],
-    batch_order: Sequence[Sequence[int]],
-    tokenizer: Any,
-    out_dir: Path,
+    step_batches: Sequence[Sequence[int]],
     device: torch.device,
     *,
-    rlens_pt: str | None = None,
-    shared_base_stream: str | None = None,
-    total_steps: int = 1024,
-    freeze_step: int = 960,
-    read_lr: float = 3.0e-3,
-    mask_lr: float = 0.10,
-    warmup_steps: int = 20,
+    variant: str,
+    l0_lambda: float,
+    total_steps: int,
+    freeze_step: int,
+    read_lr: float,
+    mask_lr: float,
+    warmup_steps: int,
+    strict_fp32: bool,
+    s_dir: Path,
+    model_dir: str = "",
+    batch_order_source: str = "unspecified",
     seed: int = 42,
-    eval_batch_size: int = 16,
-    strict_fp32: bool = False,
 ) -> dict[str, Any]:
-    from transformers import AutoModelForCausalLM
-
-    s_dir = out_dir / f"sparse_{variant}"
-    sum_path = s_dir / "summary.json"
-    if (s_dir / "complete.json").is_file() and sum_path.is_file():
-        print(f"[2c sparse:{variant}] Already complete, skipping.")
-        return json.loads(sum_path.read_text(encoding="utf-8"))
-
-    s_dir.mkdir(parents=True, exist_ok=True)
-    l0_lambda = float(dense_summary["lambda_clean_headroom_scaled"])
-    torch.manual_seed(seed)
-
-    # Load model directly in FP32 and keep backbone FP32 throughout (TF32 matmul flag only unless --strict-fp32)
-    if strict_fp32:
-        pdc.set_strict_fp32()
-    else:
-        pdc.set_fp32_tf32()
-    model = AutoModelForCausalLM.from_pretrained(
-        model_dir, dtype=torch.float32, attn_implementation="eager", local_files_only=True
-    ).to(device)
-    model.config.use_cache = False
-    cache = hc.SharedMaskCache(seed=1000 + seed, group_size=4, device=device)
-    mods = rm.install(model, rank=1, seed=seed, mask_init=1.0, gate=cache.gate)
+    """Core Stage 2c Sparse L0 training loop (extracted so CPU contract tests can exercise freeze_step)."""
     layer_shapes = {m.layer: (m.intermediate_size,) for m in mods}
-
     read_params, mask_params = [], []
     for name, p in model.named_parameters():
         if "rewire_" in name:
@@ -441,7 +505,7 @@ def _train_sparse_clean_variant(
         foreach=False,
     )
 
-    n_batches = len(batch_order)
+    s_dir.mkdir(parents=True, exist_ok=True)
     hardening_info: dict[str, Any] = {}
     step_logs: list[dict[str, Any]] = []
     sec_per_step_first10: float | None = None
@@ -449,7 +513,6 @@ def _train_sparse_clean_variant(
     model.train()
 
     for step in range(1, total_steps + 1):
-        # Exact sealed warmup-cosine schedule matching sparse_rewiring_plan
         if total_steps > warmup_steps:
             mult = float(sp.lr_multiplier(step, warmup=warmup_steps, total=total_steps))
         else:
@@ -457,14 +520,13 @@ def _train_sparse_clean_variant(
         opt.param_groups[0]["lr"] = read_lr * mult
         opt.param_groups[1]["lr"] = (mask_lr * mult) if step <= freeze_step else 0.0
 
-        b_idxs = batch_order[(step - 1) % n_batches]
+        b_idxs = step_batches[(step - 1) % len(step_batches)]
         rows = [train_items[i] for i in b_idxs]
         denom = sum(sum(1 for v in r["labels"][1:] if int(v) != -100) for r in rows)
 
         boundaries = cache.begin_step(step, len(rows))
         opt.zero_grad(set_to_none=True)
         ce_val = 0.0
-        l0_val = 0.0
         for g_start, g_end in boundaries:
             if not cache.frozen:
                 cache.draw_group(layer_shapes, dtype=torch.float32)
@@ -473,7 +535,6 @@ def _train_sparse_clean_variant(
                 inp = torch.tensor([[int(x) for x in r["input_ids"]]], dtype=torch.long, device=device)
                 lbl = torch.tensor([[int(x) for x in r["labels"]]], dtype=torch.long, device=device)
                 out = model(input_ids=inp, use_cache=False)
-                # Compute CE strictly in FP32
                 logits_f32 = out.logits[..., :-1, :].float().contiguous().view(-1, out.logits.shape[-1])
                 shifted = lbl[..., 1:].contiguous().view(-1)
                 ce_loss = F.cross_entropy(logits_f32, shifted, ignore_index=-100, reduction="sum") / denom
@@ -486,7 +547,6 @@ def _train_sparse_clean_variant(
             exp_sum = sum(hc.expected_active(m.rewire_log_alpha) for m in mods)
             l0_loss = l0_lambda * exp_sum
             l0_loss.backward()
-            l0_val = float(exp_sum.detach().item())
 
         cache.clear()
         torch.nn.utils.clip_grad_norm_(read_params, 1.0)
@@ -512,11 +572,12 @@ def _train_sparse_clean_variant(
         if step == freeze_step:
             model.eval()
             pdc.set_strict_fp32()
+            # CRITICAL P0 FIX: swap to deterministic gate BEFORE ce_before (cache.clear() already ran!)
+            rm.set_gate(model, None)
             ce_before, _ = _mean_ce(model, val_items, device)
             for m in mods:
                 hc.freeze_log_alpha(m.rewire_log_alpha)
             cache.freeze()
-            rm.set_gate(model, None)
             ce_after, _ = _mean_ce(model, val_items, device)
             hardening_info = {
                 "freeze_step": freeze_step,
@@ -531,9 +592,91 @@ def _train_sparse_clean_variant(
 
     total_train_sec = round(time.perf_counter() - t_train_start, 2)
 
-    # Save rewire state (FP32 tensors)
+    # Save weights, step log, and config IMMEDIATELY after training (before any eval or assertion!)
     rewire_sd = {k: v.detach().cpu().float() for k, v in model.state_dict().items() if "rewire_" in k}
     save_file(rewire_sd, str(s_dir / "rewire_state.safetensors"))
+    (s_dir / "steps.jsonl").write_text("\n".join(json.dumps(x) for x in step_logs) + "\n", encoding="utf-8")
+    pdc.write_json_atomic(s_dir / "config.json", {
+        "stage": f"phase_d_stage2c_sparse_{variant}",
+        "model_dir": model_dir,
+        "batch_order_source": batch_order_source,
+        "seed": seed,
+        "l0_lambda": l0_lambda,
+        "read_lr": read_lr,
+        "mask_lr": mask_lr,
+        "warmup_steps": warmup_steps,
+        "total_steps": total_steps,
+        "freeze_step": freeze_step,
+        "precision_mode": "strict_fp32" if strict_fp32 else "fp32_tf32_train->strict_fp32_eval",
+        "scorer": "flexible-v3 + true_math",
+    })
+    return {
+        "hardening": hardening_info,
+        "sec_per_step_first10": sec_per_step_first10,
+        "total_train_sec": total_train_sec,
+        "step_logs": step_logs,
+    }
+
+
+def _train_sparse_clean_variant(
+    variant: str,
+    model_dir: str,
+    train_items: Sequence[Mapping[str, Any]],
+    val_items: Sequence[Mapping[str, Any]],
+    cohort150_items: Sequence[Mapping[str, Any]] | None,
+    dense_summary: Mapping[str, Any],
+    step_batches: Sequence[Sequence[int]],
+    tokenizer: Any,
+    out_dir: Path,
+    device: torch.device,
+    *,
+    batch_order_source: str = "unspecified",
+    rlens_pt: str | None = None,
+    shared_base_stream: str | None = None,
+    total_steps: int = 1024,
+    freeze_step: int = 960,
+    read_lr: float = 3.0e-3,
+    mask_lr: float = 0.10,
+    warmup_steps: int = 20,
+    seed: int = 42,
+    eval_batch_size: int = 16,
+    strict_fp32: bool = False,
+    allow_hardening_drift: bool = False,
+) -> dict[str, Any]:
+    from transformers import AutoModelForCausalLM
+
+    s_dir = out_dir / f"sparse_{variant}"
+    sum_path = s_dir / "summary.json"
+    if (s_dir / "complete.json").is_file() and sum_path.is_file():
+        print(f"[2c sparse:{variant}] Already complete, skipping.")
+        return json.loads(sum_path.read_text(encoding="utf-8"))
+
+    s_dir.mkdir(parents=True, exist_ok=True)
+    l0_lambda = float(dense_summary["lambda_clean_headroom_scaled"])
+    torch.manual_seed(seed)
+
+    # Load model directly in FP32 and keep backbone FP32 throughout (TF32 matmul flag only unless --strict-fp32)
+    if strict_fp32:
+        pdc.set_strict_fp32()
+    else:
+        pdc.set_fp32_tf32()
+    model = AutoModelForCausalLM.from_pretrained(
+        model_dir, dtype=torch.float32, attn_implementation="eager", local_files_only=True
+    ).to(device)
+    model.config.use_cache = False
+    cache = hc.SharedMaskCache(seed=1000 + seed, group_size=4, device=device)
+    mods = rm.install(model, rank=1, seed=seed, mask_init=1.0, gate=cache.gate)
+
+    loop_res = _run_sparse_l0_loop(
+        model, mods, cache, train_items, val_items, step_batches, device,
+        variant=variant, l0_lambda=l0_lambda, total_steps=total_steps,
+        freeze_step=freeze_step, read_lr=read_lr, mask_lr=mask_lr,
+        warmup_steps=warmup_steps, strict_fp32=strict_fp32, s_dir=s_dir,
+        model_dir=model_dir, batch_order_source=batch_order_source, seed=seed,
+    )
+    hardening_info = loop_res["hardening"]
+    sec_per_step_first10 = loop_res["sec_per_step_first10"]
+    total_train_sec = loop_res["total_train_sec"]
 
     # --- Strict FP32 Final Evaluation (backbone stayed FP32 throughout) ---
     pdc.set_strict_fp32()
@@ -543,12 +686,11 @@ def _train_sparse_clean_variant(
 
     ce_base = float(dense_summary["val128_base_ce"])
     ce_dense = float(dense_summary["val128_dense_ce"])
-    ce_sparse, val_tok = _mean_ce(model, val_items, device)
+    ce_sparse, _ = _mean_ce(model, val_items, device)
     d_gain = ce_base - ce_dense
     s_gain = ce_base - ce_sparse
     ce_rec_pct = 100.0 * s_gain / d_gain if d_gain > 1e-9 else None
 
-    # Extract surviving binary neurons
     survivors = []
     for m in mods:
         la = m.rewire_log_alpha.detach().float().cpu()
@@ -563,7 +705,6 @@ def _train_sparse_clean_variant(
                 "log_alpha": round(float(la[j]), 4), "v_norm": round(float(dw[:, j].norm().item()), 4),
             })
 
-    # Per-token CE decomposition vs Dense Clean-Gold
     special_ids = {int(x) for x in getattr(tokenizer, "all_special_ids", []) if x is not None}
     special_ids.update({pdc.DEFAULT_IM_END_ID, pdc.DEFAULT_ENDOFTEXT_ID})
     tags_all = [s1._response_slice_and_tags(it, tokenizer, special_ids)[3] for it in val_items]
@@ -578,13 +719,18 @@ def _train_sparse_clean_variant(
         n_bootstrap=10_000, seed=42,
     )
 
-    val_eval = pdc.eval_greedy_dual_fp32(model, val_items, tokenizer, batch_size=eval_batch_size)
+    val_eval = pdc.eval_greedy_dual_fp32(
+        model, val_items, tokenizer, batch_size=eval_batch_size,
+        responses_jsonl_path=s_dir / "val128_responses.jsonl", strict_invariants=False,
+    )
     c150_eval = (
-        pdc.eval_greedy_dual_fp32(model, cohort150_items, tokenizer, batch_size=eval_batch_size)
+        pdc.eval_greedy_dual_fp32(
+            model, cohort150_items, tokenizer, batch_size=eval_batch_size,
+            responses_jsonl_path=s_dir / "cohort150_responses.jsonl", strict_invariants=False,
+        )
         if cohort150_items else None
     )
 
-    # Static R-Lens 18-probe score
     rlens_stats = None
     if rlens_pt and Path(rlens_pt).is_file() and survivors:
         obj = torch.load(rlens_pt, map_location="cpu", weights_only=False)
@@ -595,16 +741,26 @@ def _train_sparse_clean_variant(
         id_to_str = [tokenizer.decode([i], skip_special_tokens=False) for i in range(w_u.shape[0])]
         rlens_stats = pdc.compute_rlens_18probe_stats(survivors, downs, norm_w, w_u, rlens_j, id_to_str)
 
-    # Optional Phase-B1 activation shifts on shared base tokens
     b1_shifts = None
     if shared_base_stream and Path(shared_base_stream).is_file() and survivors:
         s_items = pb.load_val_items_generic(shared_base_stream)
         b1_shifts = _compute_b1_activation_shifts_clean(model, survivors, s_items, tokenizer, special_ids, device)
 
+    invariant_failures: list[str] = []
+    if hardening_info and hardening_info["hardening_delta_ce"] >= 0.002 and not allow_hardening_drift:
+        invariant_failures.append(f"hardening_delta_ce={hardening_info['hardening_delta_ce']} >= 0.002")
+    nz_in_band = 4 <= len(survivors) <= 40
+    if not nz_in_band:
+        invariant_failures.append(f"nz={len(survivors)} outside target band [4, 40]")
+    invariant_failures.extend(val_eval.get("invariant_failures", []))
+    if c150_eval:
+        invariant_failures.extend(c150_eval.get("invariant_failures", []))
+
     precision_label = "strict_fp32" if strict_fp32 else "fp32_tf32_train->strict_fp32_eval"
     summary = {
         "variant": variant,
         "env": pdc.runtime_env_info(precision_label),
+        "batch_order_source": batch_order_source,
         "l0_lambda": l0_lambda,
         "read_lr": read_lr,
         "mask_lr": mask_lr,
@@ -613,8 +769,10 @@ def _train_sparse_clean_variant(
         "sec_per_step_first10": sec_per_step_first10,
         "total_train_sec": total_train_sec,
         "n_survivors": len(survivors),
+        "nz_in_target_band": nz_in_band,
         "survivors": survivors,
         "hardening": hardening_info,
+        "invariant_failures": invariant_failures,
         "val128_base_ce": round(ce_base, 6),
         "val128_dense_ce": round(ce_dense, 6),
         "val128_sparse_ce": round(ce_sparse, 6),
@@ -628,14 +786,15 @@ def _train_sparse_clean_variant(
     pdc.write_json_atomic(s_dir / "val128_greedy.json", val_eval)
     if c150_eval:
         pdc.write_json_atomic(s_dir / "cohort150_greedy.json", c150_eval)
-    (s_dir / "steps.jsonl").write_text("\n".join(json.dumps(x) for x in step_logs) + "\n", encoding="utf-8")
     pdc.write_json_atomic(sum_path, summary)
     pdc.write_json_atomic(s_dir / "complete.json", {"complete": True, "variant": variant, "n_survivors": len(survivors)})
 
-    del model, opt
+    del model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     print(f"[2c sparse:{variant}] nz={len(survivors)} | CE rec={ce_rec_pct:.2f}% | val128 TM={100*val_eval['true_math_acc']:.2f}%")
+    if hardening_info and hardening_info["hardening_delta_ce"] >= 0.002 and not allow_hardening_drift:
+        raise AssertionError(f"Stage 2c hardening drift exceeded 0.002: {hardening_info}")
     return summary
 
 
@@ -657,11 +816,31 @@ def main() -> int:
     ap.add_argument("--sparse-steps", type=int, default=1024)
     ap.add_argument("--freeze-step", type=int, default=960)
     ap.add_argument("--strict-fp32", action="store_true", help="Disable TF32 during Stage 2c training")
+    ap.add_argument("--skip-raw-repro-gate", action="store_true", help="Skip Stage 2b Raw-Gold 0.3951 reproduction gate")
+    ap.add_argument("--raw-repro-tol", type=float, default=0.002)
+    ap.add_argument("--allow-hardening-drift", action="store_true")
+    ap.add_argument("--allow-transformers-v5", action="store_true")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     stages = {s.strip() for s in args.stages.split(",") if s.strip()}
+
+    req_paths: dict[str, Any] = {
+        "model_dir": args.model_dir,
+        "train_items": args.train_items,
+        "val_items": args.val_items,
+    }
+    if args.order_json:
+        req_paths["order_json"] = args.order_json
+    if args.cohort150_items:
+        req_paths["cohort150_items"] = args.cohort150_items
+    pdc.preflight_check(
+        req_paths,
+        require_peft=("dense" in stages or "sparse" in stages),
+        allow_transformers_v5=args.allow_transformers_v5,
+    )
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_dir, local_files_only=True)
@@ -671,7 +850,12 @@ def main() -> int:
     raw_train = _load_list(args.train_items)
     raw_val = _load_list(args.val_items)
     cohort150 = _load_list(args.cohort150_items) if args.cohort150_items and Path(args.cohort150_items).is_file() else None
-    batch_order = _resolve_batch_order(raw_train, args.order_json, seed=42)
+    epoch1_ids, batch_order_source = _load_epoch1_order(raw_train, args.order_json, base_seed=42)
+    full_step_batches = _build_step_batches(
+        raw_train, epoch1_ids, steps=max(args.sparse_steps, 64), examples_per_step=8, base_seed=42
+    )
+    dense_batches = full_step_batches[:64]
+    sparse_batches = full_step_batches[: args.sparse_steps]
 
     gate_sum = _run_stage_2a_gate(args.model_dir, raw_train, raw_val, tokenizer, out_dir, device) if "gate" in stages else (
         json.loads((out_dir / "data_gate.json").read_text(encoding="utf-8"))
@@ -689,26 +873,46 @@ def main() -> int:
 
     dense_sums: dict[str, dict[str, Any]] = {}
     if "dense" in stages:
+        if not args.skip_raw_repro_gate:
+            repro = _train_dense_lora_variant(
+                "raw_repro", args.model_dir, raw_train, raw_val, None,
+                dense_batches, tokenizer, out_dir, device,
+                batch_order_source=batch_order_source, eval_batch_size=args.batch_size_eval,
+                skip_greedy_eval=True,
+            )
+            diff = abs(float(repro["val128_delta_ce"]) - REF_GOLD_DELTA_CE)
+            if diff > args.raw_repro_tol:
+                raise AssertionError(
+                    f"Stage 2b Raw-Gold reproduction gate FAILED: "
+                    f"got ΔCE={repro['val128_delta_ce']:.6f} vs ref={REF_GOLD_DELTA_CE:.6f} "
+                    f"(diff={diff:.6f} > tol={args.raw_repro_tol})"
+                )
+            print(f"[2b raw_repro gate] PASSED (ΔCE={repro['val128_delta_ce']:.6f}, diff={diff:.6f})")
         for var in ("nocalc", "plain"):
             dense_sums[var] = _train_dense_lora_variant(
                 var, args.model_dir, clean_train[var], clean_val[var], cohort150,
-                batch_order, tokenizer, out_dir, device, eval_batch_size=args.batch_size_eval,
+                dense_batches, tokenizer, out_dir, device,
+                batch_order_source=batch_order_source, eval_batch_size=args.batch_size_eval,
             )
     else:
         for var in ("nocalc", "plain"):
-            sp = out_dir / f"dense_{var}" / "summary.json"
-            if sp.is_file():
-                dense_sums[var] = json.loads(sp.read_text(encoding="utf-8"))
+            sp_sum = out_dir / f"dense_{var}" / "summary.json"
+            if sp_sum.is_file():
+                dense_sums[var] = json.loads(sp_sum.read_text(encoding="utf-8"))
 
     if "sparse" in stages:
         variants = ("nocalc", "plain") if args.sparse_variant == "both" else (args.sparse_variant,)
         for var in variants:
+            if var not in dense_sums:
+                raise FileNotFoundError(f"Stage 2c requires dense summary for '{var}' in {out_dir / f'dense_{var}'}")
             _train_sparse_clean_variant(
                 var, args.model_dir, clean_train[var], clean_val[var], cohort150,
-                dense_sums[var], batch_order, tokenizer, out_dir, device,
+                dense_sums[var], sparse_batches, tokenizer, out_dir, device,
+                batch_order_source=batch_order_source,
                 rlens_pt=args.rlens_pt, shared_base_stream=args.shared_base_stream,
                 total_steps=args.sparse_steps, freeze_step=args.freeze_step,
                 eval_batch_size=args.batch_size_eval, strict_fp32=args.strict_fp32,
+                allow_hardening_drift=args.allow_hardening_drift,
             )
 
     return 0

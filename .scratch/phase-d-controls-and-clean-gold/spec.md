@@ -125,19 +125,20 @@ def clean_gold_solution(text: str, mode: Literal['nocalc', 'plain'], closing_tem
 
 ### 3.2 Sub-Stages & Configs
 1. **Stage 2a — Base NLL Data Gate (`strict_fp32`, 30 sec):**
-   - Score `val128` Base NLL on `Raw Gold`, `Clean-Gold-NoCalc`, and 3 candidate `plain` closings (`\n\nFinal answer: {ans}`, `\nTherefore, the answer is {ans}.`, `\nThe final answer is {ans}.`).
-   - Automatically select the **lowest-Base-NLL closing** for `Clean-Gold-Plain` and lock it in `data_gate.json`.
-2. **Stage 2b — Dense Rank-1 LoRA (`strict_fp32`, ~5 min total):**
-   - Train both `Clean-Gold-NoCalc` and `Clean-Gold-Plain` with exact Gold Dense LoRA recipe (`r=1, alpha=1`, all `196` linear modules, `64` steps, batch `8`, `LR=1e-4`, identical batch order & seed `42`, response-token CE only).
-   - Compute `val128` CE (`CE_base`, `CE_dense`, `ΔCE_dense`), `val128` & `cohort150` dual scores (`flexible-v3` + `True-Math`), mean length, and style rates.
-   - Compute headroom-scaled sparse penalty:
+   - Score **`train-512`** Base NLL across the 3 candidate `plain` closings (`\n\nFinal answer: {ans}`, `\nTherefore, the answer is {ans}.`, `\nThe final answer is {ans}.`) and select the lowest-NLL template (zero `val128` selection!).
+   - Report `val128` Base NLL read-only for `Raw Gold`, `Clean-Gold-NoCalc`, and the selected `Clean-Gold-Plain` in `data_gate.json`.
+2. **Stage 2b — Dense Rank-1 LoRA (`strict_fp32`, Raw-Gold Repro Gate + 2 Clean Variants):**
+   - Uses **exact sealed `pilot_eval.sft.optimizer_settings()`**: `AdamW(betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)`, **constant `LR=1e-4` (no warmup, no cosine)**, `max_grad_norm=1.0`, `64` steps, batch `8`, `sp.full_order` batch order.
+   - **Raw-Gold Reproduction Gate:** Trains `raw_repro` first and asserts `|val128_delta_ce - 0.3951| ≤ 0.002` before running `nocalc` and `plain`.
+   - Saves adapter, `config.json`, `steps.jsonl`, and full `responses.jsonl` **before** greedy eval.
+   - Computes headroom-scaled sparse penalty:
      $$\lambda_{\text{clean}} = 6.0 \times 10^{-4} \cdot \frac{\Delta\text{CE}_{\text{dense}}(\text{clean})}{0.3951}$$
-3. **Stage 2c — Sparse $L_0$ Rewiring (`fp32_tf32_train` → `strict_fp32` eval, sealed `RewireMLP`, ~25–35 min):**
+3. **Stage 2c — Sparse $L_0$ Rewiring (`fp32_tf32_train` → `strict_fp32` eval, sealed `RewireMLP`):**
    - Target arm: `Clean-Gold-Plain` (CLI `--sparse-variant plain|nocalc|both`, optional `--strict-fp32`).
    - Hyperparameters (matching Gold SFT & Playbook §2–3):
      - `rank = 1`, `read_lr = 3.0e-3`, `mask_lr = 0.10`, `l0_lambda = λ_clean`, `hc_beta = 2/3`, `hc_gamma = -0.1`, `hc_zeta = 1.1`, `log_alpha_init = 1.0`.
-     - `steps = 1024` (16 epochs), exact `sp.lr_multiplier` cosine schedule, binary freeze at `step = 960` (`log_alpha > -ln(11)`), frozen-binary polish `steps 961–1024`.
-     - Log `sec_per_step_first10`, `total_train_sec`, `hardening.json` (`val_ce_before_fp32`, `val_ce_after_fp32`, assert `val_ce_after_fp32 - val_ce_before_fp32 < 0.002` nats), `med_log_alpha`, `exp_act`, `nz`.
+     - `steps = 1024` (16 epochs), **`sp.full_order` multi-epoch batch ordering**, exact `sp.lr_multiplier` cosine schedule, binary freeze at `step = 960` (deterministic gate `rm.set_gate(model, None)` installed **BEFORE** measuring `val_ce_before_fp32`!).
+     - Saves `rewire_state.safetensors`, `steps.jsonl`, and `config.json` **immediately after training** (before eval or hardening assertion). Enforces `val_ce_after_fp32 - val_ce_before_fp32 < 0.002` (unless `--allow-hardening-drift`), logs `nz_in_target_band` (`4 <= nz <= 40`), `sec_per_step_first10`, `total_train_sec`, and archives `val128_responses.jsonl` + `cohort150_responses.jsonl`.
    - Post-train automatic diagnostics:
      - `val128` CE + Stage-1 per-token CE decomposition (`Clean-Gold` targets).
      - `val128` + `cohort150` `strict_fp32` dual scoring (`flexible-v3` + `True-Math`) + length + tag rates.
@@ -157,14 +158,15 @@ def clean_gold_solution(text: str, mode: Literal['nocalc', 'plain'], closing_tem
 Given a reference $L_0$ survivor set $S^*$ (with layer counts $\{n_L\}$ and `down_proj` column norms $\{v_j\}$), exclusion set $E$ (union of both seeds' $L_0$ survivors for that regime), and deterministic `draw_seed`:
 - **Tier 1 (`layer_matched`, `M = 5` draws, `m = 0..4`, seeds `1000 + 17*m`):** For each layer $L$ with $n_L > 0$, sample $n_L$ distinct indices uniformly from `{0..8959} \ E_L`.
 - **Tier 2 (`layer_norm_matched`, `M = 8` draws, `m = 0..7`, seeds `1500 + 17*m` — PRIMARY stronger control):** For each survivor $j^* \in S^*$ in layer $L$ with norm $\nu^* = \|\mathbf{v}_{j^*}\|_2$, build candidate pool $C(j^*) = \{j \notin E_L : |\nu_j - \nu^*| \le 0.10\,\nu^*\}$ (widen to `±0.15` only if $|C| < 20$; record realized norm ratio `mean(ν_rand / ν_star)` in manifest), and sample without replacement.
-- **Optional GRPO (`--include-grpo`, `M = 5` draws, `K = 4`, seeds `3000 + 17*m`):** Matches `distill-r2` (`1` in L12 + `3` in L15, norm-matched to `N7187/N4904/N4851/N1841`) trained with exact full-vocab Forward KL to frozen Dense Offline-GRPO `ckpt-64` (`320` steps, `warmup = 16`, final checkpoint).
+- **Optional GRPO (`--include-grpo`, `M = 5` draws, `K = 4`, seeds `3000 + 17*m`):** Matches `distill-r2` (`1` in L12 + `3` in L15, norm-matched to `N7187/N4904/N4851/N1841`). **REQUIRES `--grpo-train-stream`** pointing to the out-of-sample 512-question `PC-D1` stream (refuses to run if missing, equal to `val128`, or sharing any IDs with `val128`). Evaluates exact strict-FP32 Forward KL (no `.clamp_min(0)`) strictly on held-out `val128`, saves weights + `config.json` + `complete.json` per draw.
 
-### 4.3 Option 2A Training & Evaluation (Zero `val128` Peeking)
-- **Primary (matched recipe, ALL Arm B & Arm C draws):** Train on all `512` train items at fixed `read_lr = 3.0e-3` for `16` epochs (`1,024` steps, `sp.lr_multiplier` schedule, `λ = 0`, `z_j = 1` frozen). **No `val128` evaluation during training, no early stopping, no best-val checkpoint selection.** Evaluate the **final checkpoint** in `strict_fp32` on:
+### 4.3 Option 2A Training & Evaluation (Zero `val128` Peeking & Exact Order Parity)
+- **Primary (matched recipe, ALL Arm B & Arm C draws):** Train on all `512` train items at fixed `read_lr = 3.0e-3` for `16` epochs (`1,024` steps, **exact `sp.full_order` shared across every Arm B & Arm C run**, `sp.lr_multiplier` schedule, `λ = 0`, `z_j = 1` frozen). **No `val128` evaluation during training, no early stopping, no best-val checkpoint selection.** Save `final_rewire_state.safetensors` + `config.json` **immediately after training** (before eval!). Evaluate the **final checkpoint** in `strict_fp32` on:
   1. `val128` scalar CE & **Stage-1 per-token CE decomposition** (fine 6 buckets).
-  2. `cohort150` greedy generation (`max_new_tokens = 1024`, left-padded FP32 batching) scored with **both `flexible-v3` and `True-Math`**, plus `tokens_mean`, `capped`, `<<>>`, `####`, and LaTeX rates.
+  2. `cohort150` greedy generation (`max_new_tokens = 1024`, left-padded FP32 batching) archiving **`cohort150_responses.jsonl`** before scoring with **both `flexible-v3` and `True-Math`**. Collapsed controls (`tokens_mean <= 10`) are recorded as flags without aborting the regime; `v3_ok_tm_miss > 0` returns exit code `2` at the end of `main()`.
   3. Static 18-probe `R-Lens max|z|` of the sampled $K$ neurons.
-  4. **Subspace alignment to both $L_0$ seeds** (`compute_subspace_alignment_to_l0`): raw `down_proj` and transported R-Lens $\cos\theta_1$, mean $\cos\theta$, and subspace projection energy of $L_0$ into the candidate draw.
+  4. **Subspace alignment to both $L_0$ seeds** (`compute_subspace_alignment_to_l0`): raw `down_proj` and transported R-Lens full `cos_spectrum`, `cos_theta1`, mean `cos_theta`, and subspace projection energy of $L_0$ into the candidate draw.
+- **Timing Gate & Staged CLI:** `--stages arm_b,primary,lr_probe` supports running Arm B first; writes `timing_projection.json` right after the first Arm B run (optional `--max-projected-hours` clean stop).
 - **Secondary (Option 2A LR sensitivity on internal `448/64` split):** Carve deterministic `448 opt-train / 64 dev` from `train-512` (`seed = 2026`, `val128` untouched). Sweep `read_lr ∈ {1.0e-3, 3.0e-3, 1.0e-2}` across `3` predetermined `layer_norm_matched` draws (seeds `5000 + 17*p`, final checkpoint evaluated on `dev-64` in `strict_fp32`). Select `dev_best_lr` minimizing mean `dev-64` CE. If `dev_best_lr != 3.0e-3`, retrain `M = 5` secondary `layer_norm_matched` draws on all `512` train items at `dev_best_lr` (final ckpt) and report alongside primary regardless of outcome.
 - **Idempotency:** Each Arm B reset and Arm C draw writes `complete.json`; re-running skips completed runs automatically.
 
@@ -186,7 +188,9 @@ Before touching any GPU, `pytest tests/test_phase_d_contracts.py` MUST pass 100%
 1. **`test_ce_decomp_additivity`:** Synthetic per-token losses verify `sum(delta_ce_c) == total_delta_ce` to `1e-6` for both `coarse` (3) and `fine` (6) views, and `ratio_suppressed_reason` triggers when `dense_gain < 0.005`.
 2. **`test_token_taxonomy_partition`:** Every token in real GSM8K Gold + `k=2` samples maps to **exactly 1** coarse bucket and **exactly 1** fine bucket; verifies `post_equals_digit` vs. `post_calc_copy_digit` on `"50/2 = <<50/2=25>>25"`.
 3. **`test_clean_gold_all_640_real_problems`:** Runs `clean_gold_solution` (`nocalc` & `plain`) on actual GSM8K examples, asserting zero `<<`/`>>`, zero `####` in `plain`, and `100%` `True-Math` gold-answer preservation.
-4. **`test_random_k_sampler_and_mann_whitney`:** Verifies exact layer histogram match, zero intersection with excluded $L_0$ IDs, `±10%` norm tolerance in Tier 2, deterministic reproducibility, and exact Mann-Whitney U `2 vs 5` one-sided `p = 1/21` and `2 vs 8` two-sided `p = 2/45 < 0.05`.
-5. **`test_subspace_alignment_to_l0_identities`:** Pure-numpy verification of `compute_subspace_alignment_to_l0` on identical (`1.0`), orthogonal (`0.0`), and 45°-rotated (`cos(π/4)`) vectors in both raw and R-Lens space.
-6. **`test_dual_scorer_zero_false_positives`:** Verifies `**75**` and multi-number closing sentences pass `True-Math` with `v3_ok_tm_miss == 0` and `tokens_mean > 0`.
-7. **`test_sealed_rewire_fp32_frozen_mask_and_reset`:** On a tiny toy transformer using sealed `pilot_eval.rewire_module.install`, verifies all base and `rewire_*` params stay `float32`, step-0 exact equivalence (`B = 0`), frozen binary mask leaves `log_alpha` frozen, active `B` rows receive **nonzero** grad while inactive rows stay **exact `0.0`**, and `reset_rewire_reads` deterministically resets `A` and zeroes `B`.
+4. **`test_random_k_sampler_and_mann_whitney`:** Verifies exact layer histogram match, zero intersection with excluded $L_0$ IDs, `±10%` norm tolerance in Tier 2, separate `nearest_fallback_count` tracking, deterministic reproducibility, and exact Mann-Whitney U `2 vs 5` one-sided `p = 1/21` and `2 vs 8` two-sided `p = 2/45 < 0.05`.
+5. **`test_subspace_alignment_to_l0_identities`:** Pure-numpy verification of `compute_subspace_alignment_to_l0` including full `cos_spectrum` on identical (`1.0`), orthogonal (`0.0`), and 45°-rotated (`cos(π/4)`) vectors in both raw and R-Lens space.
+6. **`test_dual_scorer_zero_false_positives` & `test_score_dual_non_crashing_collapsed_flag`:** Verifies `**75**` and multi-number closing sentences pass `True-Math` with `v3_ok_tm_miss == 0`, and degenerate 2-token controls flag `collapsed_control=True` without crashing when `strict_invariants=False`.
+7. **`test_internal_dev_split_and_full_order_parity`:** Verifies deterministic disjoint `448/64` internal split and `sp.full_order` epoch-1 exact / epoch-2 reshuffled ordering.
+8. **`test_sealed_rewire_fp32_frozen_mask_and_reset`:** On a tiny toy transformer using sealed `pilot_eval.rewire_module.install`, verifies all base and `rewire_*` params stay `float32`, step-0 exact equivalence (`B = 0`), frozen binary mask leaves `log_alpha` frozen, active `B` rows receive **nonzero** grad while inactive rows stay **exact `0.0`**, and `reset_rewire_reads` deterministically resets `A` and zeroes `B`.
+9. **`test_stage2c_freeze_step_no_cache_crash`:** Runs Stage 2c `_run_sparse_l0_loop` for `total_steps=4, freeze_step=2` on a toy LM with `SharedMaskCache`, proving `ce_before` does not crash after `cache.clear()` and `hardening.json`, `rewire_state.safetensors`, `steps.jsonl`, and `config.json` are all written cleanly.

@@ -44,11 +44,11 @@ DEFAULT_SHARED_BASE_STREAM = (
 )
 GOLD_S43_SYNTAX_WRITERS: list[tuple[int, int]] = [(25, 734), (25, 7470), (27, 1866), (27, 3855)]
 
-# Reference logged Phase B dense val128 CE gains (optional invariant check within 1e-3 if matched)
 LOGGED_DENSE_CE_GAIN: dict[str, float] = {
     "gold": 0.3951,
     "k2": 0.1777,
 }
+LOGGED_GRPO_KL_RECOVERY: float = 0.526
 
 
 def build_default_config(model_dir: str, artifacts_root: str) -> dict[str, Any]:
@@ -161,23 +161,31 @@ def compute_paired_forward_kl_per_token(
             ent_d = -(p_d * log_p_d).sum(dim=-1)  # [T]
             del t_logits
 
-        # 2. Untuned Base (rewire OFF)
+        # 2. Untuned Base (rewire OFF) — NO clamp_min(0); enforce spec §2.2 invariant below
         with rm.off(model):
             b_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
             log_p_b = F.log_softmax(b_logits, dim=-1)
-            kl_b = (-(p_d * log_p_b).sum(dim=-1) - ent_d).clamp_min(0.0)
+            kl_b = -(p_d * log_p_b).sum(dim=-1) - ent_d
             del b_logits, log_p_b
 
-        # 3. Sparse distill-r2 (rewire ON, deterministic binary gates)
+        # 3. Sparse distill-r2 (rewire ON, deterministic binary gates) — NO clamp_min(0)
         s_logits = model(input_ids=inp, use_cache=False).logits[0].float().index_select(0, pred_pos)
         log_p_s = F.log_softmax(s_logits, dim=-1)
-        kl_s = (-(p_d * log_p_s).sum(dim=-1) - ent_d).clamp_min(0.0)
+        kl_s = -(p_d * log_p_s).sum(dim=-1) - ent_d
         del s_logits, log_p_s, p_d, log_p_d, ent_d
 
         kb = kl_b.detach().cpu().numpy().astype(np.float64)
         ks = kl_s.detach().cpu().numpy().astype(np.float64)
         if not (np.all(np.isfinite(kb)) and np.all(np.isfinite(ks))):
             raise ValueError(f"non-finite Forward KL on item {it.get('id')}")
+        if float(kb.min()) < -1e-7:
+            raise AssertionError(
+                f"spec §2.2 Forward-KL invariant failed: min kl_base={float(kb.min()):.3e} < -1e-7 on {it.get('id')}"
+            )
+        if float(ks.min()) < -1e-7:
+            raise AssertionError(
+                f"spec §2.2 Forward-KL invariant failed: min kl_sparse={float(ks.min()):.3e} < -1e-7 on {it.get('id')}"
+            )
         kl_base_list.append(kb)
         kl_sparse_list.append(ks)
 
@@ -218,13 +226,48 @@ def _print_summary_table(label: str, decomp: Mapping[str, Any], view: str = "fin
         print(f"{cat:24s} | {row['n_tokens']:6d} | {row['delta_contrib_dense']:8.4f} | {sh} | {row['delta_contrib_sparse']:8.4f} | {rc}")
 
 
-def run_ce_decomp(cfg: Mapping[str, Any], out_dir: Path, *, n_bootstrap: int = 10_000) -> dict[str, Any]:
+def run_ce_decomp(
+    cfg: Mapping[str, Any],
+    out_dir: Path,
+    *,
+    n_bootstrap: int = 10_000,
+    allow_skip: bool = False,
+    allow_transformers_v5: bool = False,
+) -> dict[str, Any]:
     from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    required_paths: dict[str, Any] = {"model_dir": cfg.get("model_dir")}
+    if not allow_skip:
+        required_paths.update({
+            "val128_gold_items": cfg.get("val128_gold_items"),
+            "val128_k2_targets": cfg.get("val128_k2_targets"),
+            "dense_gold": cfg["dense_adapters"].get("dense_gold"),
+            "dense_k2": cfg["dense_adapters"].get("dense_k2"),
+            "dense_offgrpo": cfg["dense_adapters"].get("dense_offgrpo"),
+            "gold_r1_s42": cfg["sparse_arms"]["gold_r1_s42"]["ckpt_dir"],
+            "gold_r1_s43": cfg["sparse_arms"]["gold_r1_s43"]["ckpt_dir"],
+            "k2_r1_s42": cfg["sparse_arms"]["k2_r1_s42"]["ckpt_dir"],
+            "k2_r1_s43": cfg["sparse_arms"]["k2_r1_s43"]["ckpt_dir"],
+            "distill_r2_ckpt": cfg.get("distill_r2_ckpt"),
+            "shared_base_stream": cfg.get("shared_base_stream"),
+        })
+    pkg_versions = pdc.preflight_check(
+        required_paths, require_peft=True, allow_transformers_v5=allow_transformers_v5
+    )
 
     pdc.set_strict_fp32()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model_dir = cfg["model_dir"]
     out_dir.mkdir(parents=True, exist_ok=True)
+    pdc.write_json_atomic(out_dir / "config.json", {
+        "stage": "phase_d_stage1_ce_decomp",
+        "model_dir": model_dir,
+        "n_bootstrap": int(n_bootstrap),
+        "allow_skip": bool(allow_skip),
+        "packages": pkg_versions,
+        "precision_mode": "strict_fp32",
+        "paths": dict(cfg),
+    })
 
     print(f"Loading model in strict FP32 from {model_dir} on {device} ...")
     tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
@@ -239,10 +282,12 @@ def run_ce_decomp(cfg: Mapping[str, Any], out_dir: Path, *, n_bootstrap: int = 1
     model.eval()
     rm.install(model, rank=1, seed=42, mask_init=1.0)
 
+    invariant_failures: list[str] = []
     results: dict[str, Any] = {
         "env": pdc.runtime_env_info("strict_fp32"),
         "arms": {},
         "skipped": {},
+        "invariant_failures": invariant_failures,
     }
 
     # --- SFT Regimes: Gold & Self-Distilled k=2 ---
@@ -260,7 +305,10 @@ def run_ce_decomp(cfg: Mapping[str, Any], out_dir: Path, *, n_bootstrap: int = 1
 
     for regime, items_path, dense_dir, sparse_list in sft_specs:
         if not items_path or not dense_dir or not Path(items_path).is_file() or not Path(dense_dir).is_dir():
-            results["skipped"][regime] = f"missing items={items_path} or dense={dense_dir}"
+            msg = f"missing items={items_path} or dense={dense_dir}"
+            if not allow_skip:
+                raise FileNotFoundError(f"[{regime}] {msg}")
+            results["skipped"][regime] = msg
             continue
         items = pb.load_val_items_generic(items_path)
         item_tags = [_response_slice_and_tags(it, tokenizer, special_ids)[3] for it in items]
@@ -276,10 +324,19 @@ def run_ce_decomp(cfg: Mapping[str, Any], out_dir: Path, *, n_bootstrap: int = 1
         ce_dense = float(sum(x.sum() for x in nll_dense) / tot_tok)
         d_gain = ce_base - ce_dense
         print(f"  Base CE={ce_base:.6f} | Dense CE={ce_dense:.6f} | ΔCE_dense={d_gain:.6f} (tot_tok={tot_tok})")
+        if regime in LOGGED_DENSE_CE_GAIN:
+            ref_diff = abs(d_gain - LOGGED_DENSE_CE_GAIN[regime])
+            if ref_diff >= 1e-4:
+                invariant_failures.append(
+                    f"{regime}: |dCE_dense({d_gain:.6f}) - logged({LOGGED_DENSE_CE_GAIN[regime]:.6f})|={ref_diff:.6f} >= 1e-4"
+                )
 
         for arm_name, ckpt_dir, ablate_list in sparse_list:
             if not ckpt_dir or not Path(ckpt_dir).exists():
-                results["skipped"][arm_name] = f"missing ckpt={ckpt_dir}"
+                msg = f"missing ckpt={ckpt_dir}"
+                if not allow_skip:
+                    raise FileNotFoundError(f"[{arm_name}] {msg}")
+                results["skipped"][arm_name] = msg
                 continue
             print(f"  [{arm_name}] Loading sparse checkpoint (ablate={ablate_list}) ...")
             pb.load_sparse_rewire_state(model, ckpt_dir)
@@ -330,18 +387,30 @@ def run_ce_decomp(cfg: Mapping[str, Any], out_dir: Path, *, n_bootstrap: int = 1
             })
         decomp = pdc.aggregate_token_gains(problems, n_bootstrap=n_bootstrap, seed=42)
         decomp["metric"] = "forward_kl_nats"
+        overall_rec = decomp["coarse"].get("overall_recovery")
+        decomp["logged_ref_kl_recovery"] = LOGGED_GRPO_KL_RECOVERY
+        if overall_rec is not None:
+            rec_diff = abs(float(overall_rec) - LOGGED_GRPO_KL_RECOVERY)
+            decomp["ref_kl_rec_diff"] = round(rec_diff, 6)
+            if rec_diff >= 0.01:
+                invariant_failures.append(
+                    f"offgrpo_distill_r2_4n: |kl_rec({overall_rec:.6f}) - logged({LOGGED_GRPO_KL_RECOVERY:.6f})|={rec_diff:.6f} >= 0.01"
+                )
         results["arms"]["offgrpo_distill_r2_4n"] = decomp
         _save_npz(out_dir / "per_token_gains_offgrpo_distill_r2_4n.npz", problems)
         _print_summary_table("offgrpo_distill_r2_4n", decomp, "coarse")
         _print_summary_table("offgrpo_distill_r2_4n", decomp, "fine")
     else:
-        results["skipped"]["offgrpo_distill_r2_4n"] = (
-            f"missing dense={grpo_dense}, sparse={grpo_sparse}, or stream={stream_path}"
-        )
+        msg = f"missing dense={grpo_dense}, sparse={grpo_sparse}, or stream={stream_path}"
+        if not allow_skip:
+            raise FileNotFoundError(f"[offgrpo_distill_r2_4n] {msg}")
+        results["skipped"]["offgrpo_distill_r2_4n"] = msg
 
     out_json = out_dir / "ce_decomp_summary.json"
     pdc.write_json_atomic(out_json, results)
     print(f"\nWrote {out_json}")
+    if invariant_failures:
+        raise AssertionError("Stage 1 spec §2.2 invariants failed:\n  " + "\n  ".join(invariant_failures))
     return results
 
 
@@ -349,9 +418,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Phase D Stage 1: Per-Token CE/KL Objective Decomposition")
     ap.add_argument("--model-dir", default=pb.DEFAULT_PATHS["model_dir"])
     ap.add_argument("--artifacts-root", default="/workspace/neuron-audit/c-attribution")
-    ap.add_argument("--config", help="Optional JSON overriding default paths (set a path to null to skip)")
+    ap.add_argument("--config", help="Optional JSON overriding default paths (set a path to null to skip with --allow-skip)")
     ap.add_argument("--out-dir", default="/workspace/neuron-audit/c-attribution/phase-d/stage1_ce_decomp")
     ap.add_argument("--bootstrap", type=int, default=10_000)
+    ap.add_argument("--allow-skip", action="store_true", help="Allow skipping missing inputs instead of failing fast")
+    ap.add_argument("--allow-transformers-v5", action="store_true")
     args = ap.parse_args()
 
     cfg = build_default_config(args.model_dir, args.artifacts_root)
@@ -363,7 +434,13 @@ def main() -> int:
             else:
                 cfg[k] = v
 
-    run_ce_decomp(cfg, Path(args.out_dir), n_bootstrap=args.bootstrap)
+    run_ce_decomp(
+        cfg,
+        Path(args.out_dir),
+        n_bootstrap=args.bootstrap,
+        allow_skip=args.allow_skip,
+        allow_transformers_v5=args.allow_transformers_v5,
+    )
     return 0
 
 

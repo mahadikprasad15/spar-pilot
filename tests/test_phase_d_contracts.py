@@ -158,6 +158,16 @@ def test_random_k_sampler_and_mann_whitney():
     assert abs(mw_2v8["p_value"] - (2.0 / 45.0)) < 1e-5
     assert mw_2v8["p_value"] < 0.05
 
+    # Verify nearest_fallback_count is tracked separately from widened_count
+    extreme_norms = {15: np.array([10.0] + [1.0] * 10, dtype=np.float64)}
+    extreme_ref = [{"layer": 15, "idx": 0, "v_norm": 10.0}]
+    m_fb = pdc.sample_random_k_mask(
+        extreme_ref, extreme_norms, {15: {0}}, tier="layer_norm_matched", draw_seed=42, norm_tol=0.10, widened_norm_tol=0.15
+    )
+    assert m_fb["k_total"] == 1
+    assert m_fb["widened_count"] == 1
+    assert m_fb["nearest_fallback_count"] == 1
+
 
 def test_subspace_alignment_to_l0_identities():
     rng = np.random.default_rng(7)
@@ -186,14 +196,18 @@ def test_subspace_alignment_to_l0_identities():
     assert abs(same["raw_subspace_proj_l0_into_cand"] - 1.0) < 1e-6
     assert abs(same["rlens_cos_theta1"] - 1.0) < 1e-6
     assert abs(same["rlens_subspace_proj_l0_into_cand"] - 1.0) < 1e-6
+    assert len(same["raw_cos_spectrum"]) == 2 and all(abs(x - 1.0) < 1e-6 for x in same["raw_cos_spectrum"])
+    assert len(same["rlens_cos_spectrum"]) == 2 and all(abs(x - 1.0) < 1e-6 for x in same["rlens_cos_spectrum"])
 
     disjoint = pdc.compute_subspace_alignment_to_l0(orth, l0, downs, rlens_j)
     assert abs(disjoint["raw_cos_theta1"] - 0.0) < 1e-6
     assert abs(disjoint["raw_subspace_proj_l0_into_cand"] - 0.0) < 1e-6
     assert abs(disjoint["rlens_cos_theta1"] - 0.0) < 1e-6
+    assert len(disjoint["raw_cos_spectrum"]) == 2
 
     r45 = pdc.compute_subspace_alignment_to_l0(rot45, l0, downs, rlens_j)
     assert abs(r45["raw_cos_theta1"] - np.cos(np.pi / 4.0)) < 1e-5
+    assert len(r45["raw_cos_spectrum"]) == 1
 
 
 def test_dual_scorer_zero_false_positives():
@@ -208,6 +222,43 @@ def test_dual_scorer_zero_false_positives():
     assert res["true_math_correct"] == 3
     assert res["tokens_mean"] == pytest.approx(19.5)
     assert res["v3_correct"] <= res["true_math_correct"]
+    assert res["collapsed_control"] is False
+    assert res["invariant_failures"] == []
+
+
+def test_score_dual_non_crashing_collapsed_flag():
+    records = [
+        {"id": f"q{i}", "gold": "1", "text": "1", "capped": False, "tokens": 2}
+        for i in range(16)
+    ]
+    res = pdc.score_dual(records, strict_invariants=False, min_tokens_mean=10.0)
+    assert res["collapsed_control"] is True
+    assert any("collapsed_tokens_mean" in f for f in res["invariant_failures"])
+
+
+def test_internal_dev_split_and_full_order_parity():
+    pytest.importorskip("torch")
+    from pilot_eval import sparse_rewiring_plan as sp
+    from scripts import run_phase_d_random_k as s3
+
+    items = [{"id": f"gsm8k:train:{i}", "input_ids": [1, 2], "labels": [-100, 2]} for i in range(512)]
+    tr_a, dv_a = s3._carve_internal_dev_split(items, dev_size=64, seed=2026)
+    tr_b, dv_b = s3._carve_internal_dev_split(items, dev_size=64, seed=2026)
+    assert tr_a == tr_b and dv_a == dv_b
+    assert len(tr_a) == 448 and len(dv_a) == 64
+    tr_ids = {x["id"] for x in tr_a}
+    dv_ids = {x["id"] for x in dv_a}
+    assert tr_ids.isdisjoint(dv_ids)
+    assert len(tr_ids | dv_ids) == 512
+
+    all_ids = [x["id"] for x in items]
+    ep1 = list(all_ids)
+    batches = sp.full_order(all_ids, ep1, steps=128, examples_per_step=8, base_seed=42)
+    flat_ep1 = [tid for b in batches[:64] for tid in b]
+    flat_ep2 = [tid for b in batches[64:128] for tid in b]
+    assert flat_ep1 == ep1
+    assert flat_ep2 != ep1
+    assert sorted(flat_ep2) == sorted(ep1)
 
 
 def test_sealed_rewire_fp32_frozen_mask_and_reset():
@@ -291,3 +342,74 @@ def test_sealed_rewire_fp32_frozen_mask_and_reset():
         with pdc.rewire_off(model):
             y_reset_off = model(x)
     assert torch.equal(y_reset_on, y_reset_off)
+
+
+def test_stage2c_freeze_step_no_cache_crash(tmp_path):
+    """Regression test for Claude P0 finding: ce_before at freeze_step must not hit empty SharedMaskCache."""
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from torch import nn
+    from pilot_eval import hard_concrete as hc
+    from pilot_eval import rewire_module as rm
+    from scripts import run_phase_d_clean_gold as s2
+
+    class ToyMLP(nn.Module):
+        def __init__(self, d=16, inter=32):
+            super().__init__()
+            self.gate_proj = nn.Linear(d, inter, bias=False)
+            self.up_proj = nn.Linear(d, inter, bias=False)
+            self.down_proj = nn.Linear(inter, d, bias=False)
+            self.act_fn = nn.SiLU()
+
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class ToyLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = ToyMLP()
+
+    class ToyBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([ToyLayer(), ToyLayer()])
+
+    class ToyLM(nn.Module):
+        def __init__(self, vocab=32, d=16):
+            super().__init__()
+            self.embed = nn.Embedding(vocab, d)
+            self.model = ToyBackbone()
+            self.lm_head = nn.Linear(d, vocab, bias=False)
+
+        def forward(self, input_ids, use_cache=False):
+            x = self.embed(input_ids)
+            for layer in self.model.layers:
+                x = x + layer.mlp(x)
+            return SimpleNamespace(logits=self.lm_head(x))
+
+    torch.manual_seed(0)
+    model = ToyLM().to(dtype=torch.float32)
+    cache = hc.SharedMaskCache(seed=1042, group_size=2, device=torch.device("cpu"))
+    mods = rm.install(model, rank=1, seed=42, mask_init=1.0, gate=cache.gate)
+
+    synth_items = [
+        {"id": f"s{i}", "input_ids": [1, 2, 3, 4, 5], "labels": [-100, -100, 3, 4, 5]}
+        for i in range(4)
+    ]
+    step_batches = [[0, 1, 2, 3]] * 4
+    s_dir = tmp_path / "sparse_toy"
+
+    res = s2._run_sparse_l0_loop(
+        model, mods, cache, synth_items, synth_items[:2], step_batches, torch.device("cpu"),
+        variant="toy", l0_lambda=1e-4, total_steps=4, freeze_step=2,
+        read_lr=3e-3, mask_lr=0.1, warmup_steps=1, strict_fp32=True, s_dir=s_dir,
+        model_dir="toy", batch_order_source="unit_test", seed=42,
+    )
+    assert (s_dir / "hardening.json").is_file()
+    assert (s_dir / "rewire_state.safetensors").is_file()
+    assert (s_dir / "steps.jsonl").is_file()
+    assert (s_dir / "config.json").is_file()
+    assert np.isfinite(res["hardening"]["val_ce_before_fp32"])
+    assert np.isfinite(res["hardening"]["val_ce_after_fp32"])
+    assert cache.frozen is True
+    assert rm.modules(model)[0].gate == rm.default_gate

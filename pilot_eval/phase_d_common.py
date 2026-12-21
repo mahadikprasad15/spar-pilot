@@ -121,6 +121,57 @@ def write_json_atomic(path: str | Path, obj: Any) -> None:
     tmp.replace(p)
 
 
+def write_jsonl_atomic(path: str | Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(
+        "\n".join(json.dumps(dict(r)) for r in rows) + ("\n" if rows else ""),
+        encoding="utf-8",
+    )
+    tmp.replace(p)
+
+
+def preflight_check(
+    required_paths: Mapping[str, str | Path],
+    *,
+    require_peft: bool = False,
+    allow_transformers_v5: bool = False,
+) -> dict[str, Any]:
+    """Fast startup preflight: verify required Python packages and every input path exist."""
+    import importlib
+
+    versions: dict[str, str] = {}
+    missing_pkgs: list[str] = []
+    pkgs = ("torch", "safetensors", "transformers") + (("peft",) if require_peft else ())
+    for pkg in pkgs:
+        try:
+            mod = importlib.import_module(pkg)
+            versions[pkg] = str(getattr(mod, "__version__", "unknown"))
+        except Exception as exc:
+            missing_pkgs.append(f"{pkg} ({exc})")
+    if missing_pkgs:
+        raise RuntimeError(f"Phase D preflight missing required packages: {', '.join(missing_pkgs)}")
+
+    tf_ver = versions.get("transformers", "unknown")
+    if not allow_transformers_v5 and tf_ver != "unknown":
+        major_str = tf_ver.split(".", 1)[0]
+        if major_str.isdigit() and int(major_str) >= 5:
+            raise RuntimeError(
+                f"Phase D preflight refused transformers {tf_ver} (>= 5.0); pin transformers<5 or pass --allow-transformers-v5"
+            )
+
+    missing_paths: list[str] = []
+    for label, p in required_paths.items():
+        if p is None or not Path(p).exists():
+            missing_paths.append(f"{label}={p}")
+    if missing_paths:
+        raise FileNotFoundError(
+            "Phase D preflight missing required inputs:\n  " + "\n  ".join(missing_paths)
+        )
+    return versions
+
+
 # ==============================================================================
 # 2. Dual Scorer: Official flexible-v3 + Gold-Blind True-Math Final-Number Audit
 # ==============================================================================
@@ -260,6 +311,12 @@ def score_dual(
 
     tokens_mean = float(np.mean(lengths))
     tokens_median = float(np.median(lengths))
+    collapsed_control = bool(tokens_mean <= min_tokens_mean)
+    invariant_failures: list[str] = []
+    if v3_ok_tm_miss != 0:
+        invariant_failures.append(f"v3_ok_tm_miss={v3_ok_tm_miss}")
+    if collapsed_control:
+        invariant_failures.append(f"collapsed_tokens_mean={round(tokens_mean, 4)}<=min({min_tokens_mean})")
     agg: dict[str, Any] = {
         "n": n,
         "v3_correct": int(v3_ok),
@@ -267,6 +324,8 @@ def score_dual(
         "true_math_correct": int(tm_ok),
         "true_math_acc": round(tm_ok / n, 6),
         "v3_ok_tm_miss": int(v3_ok_tm_miss),
+        "collapsed_control": collapsed_control,
+        "invariant_failures": invariant_failures,
         "capped": int(capped_n),
         "tokens_mean": round(tokens_mean, 4),
         "tokens_median": round(tokens_median, 4),
@@ -278,13 +337,8 @@ def score_dual(
         "v3_invalid_reasons": dict(v3_invalid_reasons),
         "per_item": per_item,
     }
-    if strict_invariants:
-        if agg["v3_ok_tm_miss"] != 0:
-            raise AssertionError(f"score_dual invariant failed: v3_ok_tm_miss={agg['v3_ok_tm_miss']} != 0")
-        if agg["tokens_mean"] <= min_tokens_mean:
-            raise AssertionError(
-                f"score_dual invariant failed: tokens_mean={agg['tokens_mean']} <= {min_tokens_mean}"
-            )
+    if strict_invariants and invariant_failures:
+        raise AssertionError(f"score_dual invariant failed: {'; '.join(invariant_failures)}")
     return agg
 
 
@@ -661,15 +715,13 @@ def build_clean_gold_items(
         )
         prompt_ids = orig_input_ids[:p_len]
 
-        # Preserve exact trailing EOS token if present in the original item
-        trail_eos: list[int] = []
+        # Preserve exact trailing EOS presence matching the original item (no extra token drift)
         target_eos = eos_token_id if eos_token_id is not None else getattr(tokenizer, "eos_token_id", None)
-        if target_eos is not None and orig_input_ids and orig_input_ids[-1] == int(target_eos):
-            trail_eos = [int(target_eos)]
-        elif target_eos is not None:
-            trail_eos = [int(target_eos)]
+        has_eos = target_eos is not None and bool(orig_input_ids) and orig_input_ids[-1] == int(target_eos)
+        trail_eos = [int(target_eos)] if has_eos else []
 
-        resp_ids = [int(x) for x in tokenizer.encode(cleaned, add_special_tokens=False)] + trail_eos
+        body_ids = [int(x) for x in tokenizer.encode(cleaned, add_special_tokens=False)]
+        resp_ids = body_ids + trail_eos
         full_ids = prompt_ids + resp_ids
         labels = [-100] * p_len + resp_ids
 
@@ -679,7 +731,7 @@ def build_clean_gold_items(
         out_rec["gold"] = raw_gold  # keep official gold string for grading consistency
         out_rec["prompt_ids"] = prompt_ids
         out_rec["prompt_tokens"] = p_len
-        out_rec["gold_tokens"] = len(resp_ids)
+        out_rec["gold_tokens"] = len(body_ids)  # matches sft.py:53 (excludes EOS)
         out_rec["input_ids"] = full_ids
         out_rec["labels"] = labels
         out_rec["clean_mode"] = mode
@@ -788,6 +840,7 @@ def sample_random_k_mask(
     active_by_layer: dict[int, list[int]] = {}
     ratios: list[float] = []
     widened_count = 0
+    nearest_fallback_count = 0
 
     # Group reference survivors by layer
     by_layer: dict[int, list[Mapping[str, Any]]] = {}
@@ -828,9 +881,10 @@ def sample_random_k_mask(
                         dtype=np.int64,
                     )
                 if cands.size == 0:
-                    # Absolute fallback: nearest available norm (recorded in widened_count)
+                    # Absolute fallback: nearest available norm (tracked separately from widened_count)
                     avail = np.array([j for j in range(n_inter) if j not in used], dtype=np.int64)
                     j = int(avail[int(np.argmin(np.abs(norms[avail] - ref_n)))])
+                    nearest_fallback_count += 1
                 else:
                     j = int(rng.choice(cands))
                 chosen.append(j)
@@ -850,6 +904,7 @@ def sample_random_k_mask(
         "realized_norm_ratio_min": round(float(np.min(ratios)), 6) if ratios else None,
         "realized_norm_ratio_max": round(float(np.max(ratios)), 6) if ratios else None,
         "widened_count": int(widened_count),
+        "nearest_fallback_count": int(nearest_fallback_count),
     }
 
 
@@ -916,9 +971,10 @@ def eval_greedy_dual_fp32(
     *,
     batch_size: int = 16,
     cap: int = DEFAULT_CAP,
-    strict_invariants: bool = True,
+    strict_invariants: bool = False,
+    responses_jsonl_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Left-padded batched greedy generation + dual scoring (flexible-v3 & True-Math)."""
+    """Left-padded batched greedy generation + JSONL response archival + dual scoring."""
     import torch
     from pilot_eval import c_attribution_generation as cg
 
@@ -937,17 +993,24 @@ def eval_greedy_dual_fp32(
                 else:
                     prompts.append([int(x) for x in tokenizer.encode(it["prompt"], add_special_tokens=False)])
             gens = cg.greedy(model, prompts, pad_token_id=pad_id, eos_token_id=eos_id, cap=cap)
-            for it, gen in zip(chunk, gens):
-                content_ids = gen["content_token_ids"]
+            for it, prompt_ids, gen in zip(chunk, prompts, gens):
+                content_ids = [int(x) for x in gen["content_token_ids"]]
                 text = tokenizer.decode(content_ids, skip_special_tokens=True)
-                capped = gen["stop_reason"] == "cap"
+                stop_reason = str(gen["stop_reason"])
+                capped = stop_reason == "cap"
                 records.append({
                     "id": it.get("id", "unknown"),
                     "gold": it["gold"],
-                    "text": text,
-                    "capped": capped,
+                    "prompt_tokens": len(prompt_ids),
                     "tokens": len(content_ids),
+                    "stop_reason": stop_reason,
+                    "capped": capped,
+                    "content_token_ids": content_ids,
+                    "text": text,
                 })
+
+    if responses_jsonl_path is not None:
+        write_jsonl_atomic(responses_jsonl_path, records)
 
     return score_dual(records, strict_invariants=strict_invariants, min_tokens_mean=10.0 if len(records) >= 16 else 0.0)
 
@@ -1031,6 +1094,7 @@ def _principal_angle_stats(mat_cand: np.ndarray, mat_l0: np.ndarray) -> dict[str
         return {
             "cos_theta1": 0.0,
             "cos_mean": 0.0,
+            "cos_spectrum": [],
             "subspace_proj_l0_into_cand": 0.0,
             "rank_cand": int(mat_cand.shape[0]),
             "rank_l0": int(mat_l0.shape[0]),
@@ -1046,6 +1110,7 @@ def _principal_angle_stats(mat_cand: np.ndarray, mat_l0: np.ndarray) -> dict[str
         return {
             "cos_theta1": 0.0,
             "cos_mean": 0.0,
+            "cos_spectrum": [],
             "subspace_proj_l0_into_cand": 0.0,
             "rank_cand": int(q_cand.shape[1]),
             "rank_l0": int(q_l0.shape[1]),
@@ -1055,6 +1120,7 @@ def _principal_angle_stats(mat_cand: np.ndarray, mat_l0: np.ndarray) -> dict[str
     return {
         "cos_theta1": round(float(sv[0]), 6),
         "cos_mean": round(float(np.mean(sv)), 6),
+        "cos_spectrum": [round(float(x), 6) for x in sv],
         "subspace_proj_l0_into_cand": round(proj_energy, 6),
         "rank_cand": int(q_cand.shape[1]),
         "rank_l0": int(q_l0.shape[1]),
@@ -1100,6 +1166,7 @@ def compute_subspace_alignment_to_l0(
     out: dict[str, Any] = {
         "raw_cos_theta1": raw_stats["cos_theta1"],
         "raw_cos_mean": raw_stats["cos_mean"],
+        "raw_cos_spectrum": raw_stats["cos_spectrum"],
         "raw_subspace_proj_l0_into_cand": raw_stats["subspace_proj_l0_into_cand"],
         "raw_rank_cand": raw_stats["rank_cand"],
         "raw_rank_l0": raw_stats["rank_l0"],
@@ -1112,6 +1179,7 @@ def compute_subspace_alignment_to_l0(
         out.update({
             "rlens_cos_theta1": rl_stats["cos_theta1"],
             "rlens_cos_mean": rl_stats["cos_mean"],
+            "rlens_cos_spectrum": rl_stats["cos_spectrum"],
             "rlens_subspace_proj_l0_into_cand": rl_stats["subspace_proj_l0_into_cand"],
             "rlens_rank_cand": rl_stats["rank_cand"],
             "rlens_rank_l0": rl_stats["rank_l0"],
@@ -1120,6 +1188,7 @@ def compute_subspace_alignment_to_l0(
         out.update({
             "rlens_cos_theta1": None,
             "rlens_cos_mean": None,
+            "rlens_cos_spectrum": None,
             "rlens_subspace_proj_l0_into_cand": None,
             "rlens_rank_cand": None,
             "rlens_rank_l0": None,
