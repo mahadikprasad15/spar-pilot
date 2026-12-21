@@ -83,22 +83,7 @@ DEFAULT_STAGE3_PATHS: dict[str, Any] = {
 
 
 def _load_items(path: str | Path) -> list[dict[str, Any]]:
-    p = Path(path)
-    text = p.read_text(encoding="utf-8")
-    if p.suffix == ".jsonl":
-        items = [json.loads(line) for line in text.splitlines() if line.strip()]
-    else:
-        raw = json.loads(text)
-        items = raw["items"] if isinstance(raw, dict) and "items" in raw else raw
-    if not isinstance(items, list) or not items:
-        raise ValueError(f"{path}: expected non-empty list")
-    out = []
-    for it in items:
-        rec = dict(it)
-        rec["input_ids"] = [int(x) for x in rec["input_ids"]]
-        rec["labels"] = [int(x) for x in rec["labels"]]
-        out.append(rec)
-    return out
+    return pdc.load_items_or_sequences(path)
 
 
 def _build_regime_step_batches(

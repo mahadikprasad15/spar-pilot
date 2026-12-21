@@ -14,7 +14,7 @@ ARTIFACTS_ROOT="/workspace/neuron-audit/c-attribution"
 MODEL_DIR="/workspace/neuron-audit/inputs/models/989aa7980e4cf806f80c7fef2b1adb7bc71aa306"
 OUT_ROOT=""
 HF_REPO="Prasadmahadik/spar-sparse-rewiring-artifacts"
-NO_STOP="0"
+NO_STOP="1"
 SKIP_LR_PROBE="0"
 M_LAYER="5"
 M_NORM="8"
@@ -42,7 +42,8 @@ Usage: bash scripts/run_phase_d_all.sh [options]
   --m-layer <int>                Stage 3 layer_matched draws (default: 5)
   --m-norm <int>                 Stage 3 layer_norm_matched draws (default: 8)
   --skip-lr-probe                Skip Option 2A 448/64 LR sensitivity probe
-  --no-stop                      Do NOT stop the RunPod Pod when finished
+  --auto-stop                    Explicitly stop the RunPod Pod when finished (default: keep Pod running)
+  --no-stop                      Keep Pod running when finished (default)
   -h, --help                     Show this help
 EOF
 }
@@ -63,6 +64,7 @@ while [[ $# -gt 0 ]]; do
     --m-layer) M_LAYER="$2"; shift 2 ;;
     --m-norm) M_NORM="$2"; shift 2 ;;
     --skip-lr-probe) SKIP_LR_PROBE="1"; shift ;;
+    --auto-stop) NO_STOP="0"; shift ;;
     --no-stop) NO_STOP="1"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "[ERROR] Unknown argument: $1" >&2; usage; exit 1 ;;
@@ -140,15 +142,11 @@ PY
     echo "[INFO] HF_TOKEN not set; skipping HF upload (results remain on /workspace)."
   fi
 
-  # Guaranteed Pod stop on completion, or on failure after initial startup (>120s).
-  # Fast startup failures (<120s) leave the Pod alive so setup/path issues can be fixed
-  # without paying for a full Pod restart & environment reinstall.
+  # Pod stop is OFF by default so failures/completion never unexpectedly drop your session.
   if [[ "$NO_STOP" == "1" ]]; then
-    echo "[INFO] --no-stop set; Pod left running."
-  elif [[ "$rc" -ne 0 && "$elapsed" -lt 120 ]]; then
-    echo "[WARN] Fast startup failure (${elapsed}s < 120s); leaving Pod running so you can inspect/fix without restarting!"
+    echo "[INFO] Pod auto-stop is disabled (default); leaving Pod running."
   elif [[ -n "${RUNPOD_POD_ID:-}" ]]; then
-    echo "[Phase D] Stopping RunPod pod ${RUNPOD_POD_ID} ..."
+    echo "[Phase D] Stopping RunPod pod ${RUNPOD_POD_ID} (--auto-stop was explicitly passed) ..."
     runpodctl stop pod "$RUNPOD_POD_ID" || runpodctl pod stop "$RUNPOD_POD_ID" || echo "[WARN] runpodctl stop failed!"
   else
     echo "[INFO] RUNPOD_POD_ID not set; skipping pod stop."

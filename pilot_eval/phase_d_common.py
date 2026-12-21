@@ -1205,3 +1205,38 @@ def compute_subspace_alignment_to_l0(
             "rlens_rank_l0": None,
         })
     return out
+
+
+def load_items_or_sequences(path: str | Path) -> list[dict[str, Any]]:
+    """Load items from .jsonl, raw JSON list, dict['items'], or dict['sequences']
+    (e.g. Phase B's shared_base_val128_stream.json).
+    """
+    p = Path(path)
+    text = p.read_text(encoding="utf-8")
+    if p.suffix == ".jsonl":
+        items = [json.loads(line) for line in text.splitlines() if line.strip()]
+    else:
+        raw = json.loads(text)
+        if isinstance(raw, list):
+            items = raw
+        elif isinstance(raw, dict):
+            if isinstance(raw.get("items"), list):
+                items = raw["items"]
+            elif isinstance(raw.get("sequences"), list):
+                items = raw["sequences"]
+            else:
+                raise ValueError(f"{path}: expected 'items' or 'sequences' list in JSON object (keys={sorted(raw.keys())})")
+        else:
+            raise ValueError(f"{path}: expected JSON list or dict")
+    if not isinstance(items, list) or not items:
+        raise ValueError(f"{path}: expected non-empty list of items")
+    out: list[dict[str, Any]] = []
+    for idx, it in enumerate(items):
+        rec = dict(it)
+        rec.setdefault("id", f"item:{idx}")
+        if "input_ids" in rec:
+            rec["input_ids"] = [int(x) for x in rec["input_ids"]]
+        if "labels" in rec:
+            rec["labels"] = [int(x) for x in rec["labels"]]
+        out.append(rec)
+    return out

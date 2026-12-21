@@ -429,3 +429,36 @@ def test_forward_kl_fp64_no_false_negative_trip():
             assert torch.all(torch.isfinite(kl))
             assert float(kl.min().item()) >= -1e-12
             assert float(kl.min().item()) >= -1e-7
+
+
+def test_load_items_or_sequences(tmp_path):
+    # Phase B shared_base_val128_stream.json stores items under "sequences"
+    stream_p = tmp_path / "shared_base_val128_stream.json"
+    stream_p.write_text(
+        json.dumps({
+            "base_ce_gold": {"val_ce": 0.5728},
+            "sequences": [
+                {"id": "q0", "input_ids": [1, 2, 3], "labels": [-100, 2, 3]},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    loaded = pdc.load_items_or_sequences(stream_p)
+    assert len(loaded) == 1 and loaded[0]["id"] == "q0" and loaded[0]["input_ids"] == [1, 2, 3]
+
+    # Cohort150 evaluation.items.json has prompt/gold/id without input_ids/labels
+    c150_p = tmp_path / "evaluation.items.json"
+    c150_p.write_text(json.dumps([{"id": "e0", "prompt": "Q?", "gold": "#### 42"}]), encoding="utf-8")
+    c150_loaded = pdc.load_items_or_sequences(c150_p)
+    assert len(c150_loaded) == 1 and c150_loaded[0]["prompt"] == "Q?" and "input_ids" not in c150_loaded[0]
+
+
+def test_sealed_delta_ce_refs():
+    pytest.importorskip("torch")
+    from scripts import run_phase_d_ce_decomp as s1
+    from scripts import run_phase_d_clean_gold as s2
+
+    # Sealed val128 Dense ΔCE headroom: Gold = 0.5728 - 0.3951 = 0.1777; k2 = 0.3117 - 0.2660 = 0.0457
+    assert s1.LOGGED_DENSE_CE_GAIN["gold"] == pytest.approx(0.1777, abs=1e-6)
+    assert s1.LOGGED_DENSE_CE_GAIN["k2"] == pytest.approx(0.0457, abs=1e-6)
+    assert s2.REF_GOLD_DELTA_CE == pytest.approx(0.1777, abs=1e-6)

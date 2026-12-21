@@ -53,7 +53,7 @@ from pilot_eval import sparse_rewiring_plan as sp  # noqa: E402
 from scripts import run_phase_b_causal_suite as pb  # noqa: E402
 from scripts import run_phase_d_ce_decomp as s1  # noqa: E402
 
-REF_GOLD_DELTA_CE: float = 0.3951
+REF_GOLD_DELTA_CE: float = 0.1777  # Untuned 0.5728 - Dense Gold 0.3951
 REF_GOLD_LAMBDA: float = 6.0e-4
 
 
@@ -743,7 +743,7 @@ def _train_sparse_clean_variant(
 
     b1_shifts = None
     if shared_base_stream and Path(shared_base_stream).is_file() and survivors:
-        s_items = pb.load_val_items_generic(shared_base_stream)
+        s_items = pdc.load_items_or_sequences(shared_base_stream)
         b1_shifts = _compute_b1_activation_shifts_clean(model, survivors, s_items, tokenizer, special_ids, device)
 
     invariant_failures: list[str] = []
@@ -816,7 +816,7 @@ def main() -> int:
     ap.add_argument("--sparse-steps", type=int, default=1024)
     ap.add_argument("--freeze-step", type=int, default=960)
     ap.add_argument("--strict-fp32", action="store_true", help="Disable TF32 during Stage 2c training")
-    ap.add_argument("--skip-raw-repro-gate", action="store_true", help="Skip Stage 2b Raw-Gold 0.3951 reproduction gate")
+    ap.add_argument("--skip-raw-repro-gate", action="store_true", help="Skip Stage 2b Raw-Gold 0.1777 ΔCE reproduction gate")
     ap.add_argument("--raw-repro-tol", type=float, default=0.002)
     ap.add_argument("--allow-hardening-drift", action="store_true")
     ap.add_argument("--allow-transformers-v5", action="store_true")
