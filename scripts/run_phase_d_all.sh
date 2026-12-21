@@ -140,9 +140,13 @@ PY
     echo "[INFO] HF_TOKEN not set; skipping HF upload (results remain on /workspace)."
   fi
 
-  # Guaranteed Pod stop on completion or failure
+  # Guaranteed Pod stop on completion, or on failure after initial startup (>120s).
+  # Fast startup failures (<120s) leave the Pod alive so setup/path issues can be fixed
+  # without paying for a full Pod restart & environment reinstall.
   if [[ "$NO_STOP" == "1" ]]; then
     echo "[INFO] --no-stop set; Pod left running."
+  elif [[ "$rc" -ne 0 && "$elapsed" -lt 120 ]]; then
+    echo "[WARN] Fast startup failure (${elapsed}s < 120s); leaving Pod running so you can inspect/fix without restarting!"
   elif [[ -n "${RUNPOD_POD_ID:-}" ]]; then
     echo "[Phase D] Stopping RunPod pod ${RUNPOD_POD_ID} ..."
     runpodctl stop pod "$RUNPOD_POD_ID" || runpodctl pod stop "$RUNPOD_POD_ID" || echo "[WARN] runpodctl stop failed!"
