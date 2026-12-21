@@ -18,6 +18,11 @@ NO_STOP="0"
 SKIP_LR_PROBE="0"
 M_LAYER="5"
 M_NORM="8"
+CONFIG_JSON=""
+GOLD_TRAIN_ARG=""
+GOLD_VAL_ARG=""
+COHORT150_ARG=""
+GOLD_ORDER_ARG=""
 EXTRA_STAGE3_ARGS=()
 
 usage() {
@@ -25,8 +30,13 @@ usage() {
 Usage: bash scripts/run_phase_d_all.sh [options]
   --mode all|wave1|stage3-rest   Execution mode (default: all)
   --max-projected-hours <float>  Optional timing gate cap; 0 = no cap (default: 0)
+  --config <path>                Optional JSON overriding paths for Stage 1 & Stage 3
   --artifacts-root <path>        c-attribution root on volume
   --model-dir <path>             Pinned Qwen2.5-1.5B-Instruct snapshot dir
+  --train-items <path>           Gold training.items.json path (for Stage 2)
+  --val-items <path>             Gold validation.items.json path (for Stage 2)
+  --cohort150-items <path>       evaluation.items.json path (for Stage 2)
+  --order-json-gold <path>       Gold saved epoch-1 order.json (for Stage 2 & 3)
   --out-root <path>              Output directory (default: <artifacts-root>/phase-d)
   --hf-repo <owner/repo>         Private HF backup repo (used if HF_TOKEN is set)
   --m-layer <int>                Stage 3 layer_matched draws (default: 5)
@@ -41,8 +51,13 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
     --max-projected-hours) MAX_HOURS="$2"; shift 2 ;;
+    --config) CONFIG_JSON="$2"; shift 2 ;;
     --artifacts-root) ARTIFACTS_ROOT="$2"; shift 2 ;;
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
+    --train-items) GOLD_TRAIN_ARG="$2"; shift 2 ;;
+    --val-items) GOLD_VAL_ARG="$2"; shift 2 ;;
+    --cohort150-items) COHORT150_ARG="$2"; shift 2 ;;
+    --order-json-gold) GOLD_ORDER_ARG="$2"; shift 2 ;;
     --out-root) OUT_ROOT="$2"; shift 2 ;;
     --hf-repo) HF_REPO="$2"; shift 2 ;;
     --m-layer) M_LAYER="$2"; shift 2 ;;
@@ -146,26 +161,52 @@ echo "[Phase D] Out:   ${OUT_ROOT}"
 echo "[Phase D] Pod:   ${RUNPOD_POD_ID:-unset} | stop_on_exit=$([[ "$NO_STOP" == "1" ]] && echo no || echo yes)"
 echo "================================================================"
 
-# Auto-detect Gold's saved epoch-1 order.json for exact sp.full_order parity
-GOLD_ORDER=""
-CAND_ORDER="${ARTIFACTS_ROOT%/}/sparse-rewiring-production/c-attribution/sparse-rewiring/inputs/order.json"
-if [[ -f "$CAND_ORDER" ]]; then
-  GOLD_ORDER="$CAND_ORDER"
-else
-  FOUND_ORDER="$(find "$ARTIFACTS_ROOT" -maxdepth 5 -path "*sparse-rewiring*/inputs/order.json" 2>/dev/null | head -n 1 || true)"
-  if [[ -n "$FOUND_ORDER" && -f "$FOUND_ORDER" ]]; then
-    GOLD_ORDER="$FOUND_ORDER"
-  fi
+# Auto-detect Gold order.json, train/val/cohort150 (honoring explicit CLI overrides and restored-gold/)
+GOLD_ORDER="${GOLD_ORDER_ARG}"
+if [[ -z "$GOLD_ORDER" ]]; then
+  for cand in \
+    "/workspace/neuron-audit/restored-gold/runs/pilot-2/Qwen--Qwen2.5-1.5B-Instruct/gsm8k/train-512-seed-42/rank1-float32/pilot2-sft-fp32-l4-batch8-v1/inputs/order.json" \
+    "${ARTIFACTS_ROOT%/}/sparse-rewiring-production/c-attribution/sparse-rewiring/inputs/order.json"; do
+    if [[ -f "$cand" ]]; then GOLD_ORDER="$cand"; break; fi
+  done
 fi
 
-if [[ -n "$GOLD_ORDER" ]]; then
-  echo "[Phase D] Detected Gold order.json: ${GOLD_ORDER}"
-else
-  echo "[WARN] Gold order.json not found under ${ARTIFACTS_ROOT}; scripts will use deterministic seed-42 order."
+GOLD_TRAIN="${GOLD_TRAIN_ARG}"
+if [[ -z "$GOLD_TRAIN" ]]; then
+  for cand in \
+    "/workspace/neuron-audit/restored-gold/plans/pilot2-sft-fp32-l4-batch8-v1/training.items.json" \
+    "${ARTIFACTS_ROOT%/}/sparse-rewiring-production/c-attribution/sparse-rewiring/inputs/training.items.json"; do
+    if [[ -f "$cand" ]]; then GOLD_TRAIN="$cand"; break; fi
+  done
 fi
 
-GOLD_TRAIN="${ARTIFACTS_ROOT%/}/sparse-rewiring-production/c-attribution/sparse-rewiring/inputs/training.items.json"
-COHORT150="${ARTIFACTS_ROOT%/}/sparse-rewiring-production/c-attribution/sparse-rewiring/inputs/evaluation.items.json"
+GOLD_VAL="${GOLD_VAL_ARG}"
+if [[ -z "$GOLD_VAL" ]]; then
+  for cand in \
+    "/workspace/neuron-audit/restored-gold/validation/sparse-rewiring-ticket04-v1/validation.items.json" \
+    "${ARTIFACTS_ROOT%/}/sparse-rewiring-production/c-attribution/sparse-rewiring/inputs/validation.items.json"; do
+    if [[ -f "$cand" ]]; then GOLD_VAL="$cand"; break; fi
+  done
+fi
+
+COHORT150="${COHORT150_ARG}"
+if [[ -z "$COHORT150" ]]; then
+  for cand in \
+    "/workspace/neuron-audit/restored-gold/plans/pilot2-sft-fp32-l4-batch8-v1/evaluation.items.json" \
+    "${ARTIFACTS_ROOT%/}/sparse-rewiring-production/c-attribution/sparse-rewiring/inputs/evaluation.items.json"; do
+    if [[ -f "$cand" ]]; then COHORT150="$cand"; break; fi
+  done
+fi
+
+echo "[Phase D] Resolved Gold train: ${GOLD_TRAIN:-MISSING}"
+echo "[Phase D] Resolved Gold val:   ${GOLD_VAL:-MISSING}"
+echo "[Phase D] Resolved Cohort150:  ${COHORT150:-MISSING}"
+echo "[Phase D] Resolved Gold order: ${GOLD_ORDER:-NONE (seed-42 fallback)}"
+
+CONFIG_ARGS=()
+if [[ -n "$CONFIG_JSON" ]]; then
+  CONFIG_ARGS+=(--config "$CONFIG_JSON")
+fi
 
 # 0. CPU Contract Preflight
 echo ""
@@ -183,7 +224,8 @@ if [[ "$MODE" == "all" || "$MODE" == "wave1" ]]; then
   "$PYTHON_BIN" scripts/run_phase_d_ce_decomp.py \
     --model-dir "$MODEL_DIR" \
     --artifacts-root "$ARTIFACTS_ROOT" \
-    --out-dir "${OUT_ROOT}/stage1_ce_decomp"
+    --out-dir "${OUT_ROOT}/stage1_ce_decomp" \
+    "${CONFIG_ARGS[@]}"
 
   # 2a/2b. Stage 2: Clean-Gold Data Gate + Raw-Gold Repro Gate + 2x Dense LoRA
   echo ""
@@ -195,6 +237,7 @@ if [[ "$MODE" == "all" || "$MODE" == "wave1" ]]; then
   "$PYTHON_BIN" scripts/run_phase_d_clean_gold.py \
     --model-dir "$MODEL_DIR" \
     --train-items "$GOLD_TRAIN" \
+    --val-items "$GOLD_VAL" \
     --cohort150-items "$COHORT150" \
     --out-dir "${OUT_ROOT}/stage2_clean_gold" \
     --stages gate,dense \
@@ -206,6 +249,7 @@ if [[ "$MODE" == "all" || "$MODE" == "wave1" ]]; then
   "$PYTHON_BIN" scripts/run_phase_d_clean_gold.py \
     --model-dir "$MODEL_DIR" \
     --train-items "$GOLD_TRAIN" \
+    --val-items "$GOLD_VAL" \
     --cohort150-items "$COHORT150" \
     --out-dir "${OUT_ROOT}/stage2_clean_gold" \
     --stages sparse --sparse-variant plain \
@@ -237,4 +281,5 @@ echo "[Step 4/4] Stage 3 (${STAGE3_STAGES}): Reset-L0 & Random-K Controls ..."
   --m-layer "$M_LAYER" \
   --m-norm "$M_NORM" \
   --max-projected-hours "$MAX_HOURS" \
+  "${CONFIG_ARGS[@]}" \
   "${EXTRA_STAGE3_ARGS[@]}"

@@ -60,6 +60,7 @@ if str(REPO) not in sys.path:
 from pilot_eval import hard_concrete as hc  # noqa: E402
 from pilot_eval import phase_d_common as pdc  # noqa: E402
 from pilot_eval import rewire_module as rm  # noqa: E402
+from pilot_eval import sparse_rewiring_k2_plan as sp_k2  # noqa: E402
 from pilot_eval import sparse_rewiring_plan as sp  # noqa: E402
 from scripts import run_phase_b_causal_suite as pb  # noqa: E402
 from scripts import run_phase_d_ce_decomp as s1  # noqa: E402
@@ -82,8 +83,13 @@ DEFAULT_STAGE3_PATHS: dict[str, Any] = {
 
 
 def _load_items(path: str | Path) -> list[dict[str, Any]]:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    items = raw["items"] if isinstance(raw, dict) and "items" in raw else raw
+    p = Path(path)
+    text = p.read_text(encoding="utf-8")
+    if p.suffix == ".jsonl":
+        items = [json.loads(line) for line in text.splitlines() if line.strip()]
+    else:
+        raw = json.loads(text)
+        items = raw["items"] if isinstance(raw, dict) and "items" in raw else raw
     if not isinstance(items, list) or not items:
         raise ValueError(f"{path}: expected non-empty list")
     out = []
@@ -93,6 +99,53 @@ def _load_items(path: str | Path) -> list[dict[str, Any]]:
         rec["labels"] = [int(x) for x in rec["labels"]]
         out.append(rec)
     return out
+
+
+def _build_regime_step_batches(
+    train_items: Sequence[Mapping[str, Any]],
+    order_json: str | None,
+    *,
+    epochs: int,
+    base_seed: int = 42,
+) -> tuple[list[list[int]], str]:
+    """Build exact multi-epoch step batches matching sealed Phases A-C:
+    - If ``len(train_items) % 8 == 0`` (e.g., Gold 512 or opt_train 448): uses ``sp.full_order``.
+    - If ``len(train_items) % 8 != 0`` (e.g., Sampling k=2 477 covered items): uses sealed
+      ``sp_k2.full_order_k2`` with Gold's 512-slot ``order.json`` (64 steps/epoch: 29x8 + 35x7)
+      or ``sp_k2.partition_epoch_batches`` when no ``order.json`` is supplied.
+    """
+    n = len(train_items)
+    if n % 8 == 0:
+        steps_per_epoch = n // 8
+        total_steps = epochs * steps_per_epoch
+        ep1_ids, src = s2._load_epoch1_order(train_items, order_json, base_seed=base_seed)
+        return s2._build_step_batches(train_items, ep1_ids, steps=total_steps, examples_per_step=8, base_seed=base_seed), src
+
+    covered_ids = [str(it["id"]) for it in train_items]
+    id_to_idx = {tid: i for i, tid in enumerate(covered_ids)}
+    steps_per_epoch = 64 if n >= 440 else max(round(n / 8), 1)
+    total_steps = epochs * steps_per_epoch
+
+    if order_json is not None:
+        p = Path(order_json)
+        if not p.is_file():
+            raise FileNotFoundError(f"order_json not found: {order_json}")
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        seq = raw.get("batches") or raw.get("order") or raw.get("steps") or [] if isinstance(raw, dict) else raw
+        gold_ids = [str(x) for b in seq for x in b] if (seq and isinstance(seq[0], list)) else [str(x) for x in seq]
+        if len(gold_ids) == steps_per_epoch * 8 and set(covered_ids).issubset(set(gold_ids)):
+            id_batches = sp_k2.full_order_k2(
+                covered_ids, gold_ids, steps=total_steps, steps_per_epoch=steps_per_epoch,
+                nominal_batch_size=8, base_seed=base_seed,
+            )
+            return [[id_to_idx[tid] for tid in b] for b in id_batches], f"full_order_k2:{order_json}"
+
+    id_batches: list[list[str]] = []
+    for epoch in range(1, epochs + 1):
+        shuffled = list(covered_ids)
+        random.Random(base_seed + epoch - 1).shuffle(shuffled)
+        id_batches.extend(sp_k2.partition_epoch_batches(shuffled, steps_per_epoch))
+    return [[id_to_idx[tid] for tid in b] for b in id_batches[:total_steps]], f"partition_k2_seed{base_seed}"
 
 
 def _extract_survivors_from_ckpt(ckpt_dir: str | Path, down_norms: Mapping[int, np.ndarray]) -> list[dict[str, Any]]:
@@ -689,7 +742,7 @@ def main() -> int:
             cfg["train_k2_items"],
             cfg["val128_k2_targets"],
             cfg["dense_adapters"]["dense_k2"],
-            args.order_json_k2,
+            args.order_json_k2 or args.order_json_gold,
             [("s42", 42, cfg["sparse_arms"]["k2_r1_s42"]["ckpt_dir"]),
              ("s43", 43, cfg["sparse_arms"]["k2_r1_s43"]["ckpt_dir"])],
         ),
@@ -703,12 +756,9 @@ def main() -> int:
         val_items = _load_items(val_p)
         val_tags = [s1._response_slice_and_tags(it, tokenizer, special_ids)[3] for it in val_items]
 
-        # Exact sealed sp.full_order shared identically across Arm B and ALL Arm C draws!
-        steps_per_epoch = len(train_items) // 8
-        total_steps = args.epochs * steps_per_epoch
-        epoch1_ids, batch_order_source = s2._load_epoch1_order(train_items, order_json, base_seed=42)
-        step_batches = s2._build_step_batches(
-            train_items, epoch1_ids, steps=total_steps, examples_per_step=8, base_seed=42
+        # Exact sealed sp.full_order / sp_k2.full_order_k2 shared identically across Arm B and ALL Arm C draws!
+        step_batches, batch_order_source = _build_regime_step_batches(
+            train_items, order_json, epochs=args.epochs, base_seed=42
         )
 
         seed_survivors: dict[str, list[dict[str, Any]]] = {}
@@ -946,10 +996,8 @@ def main() -> int:
                 probe_info = json.loads(probe_path.read_text(encoding="utf-8"))
             else:
                 opt_train, dev64 = _carve_internal_dev_split(train_items, dev_size=64, seed=2026)
-                opt_steps = args.epochs * (len(opt_train) // 8)
-                opt_ep1, _ = s2._load_epoch1_order(opt_train, None, base_seed=2026)
-                opt_batches = s2._build_step_batches(
-                    opt_train, opt_ep1, steps=opt_steps, examples_per_step=8, base_seed=2026
+                opt_batches, _ = _build_regime_step_batches(
+                    opt_train, None, epochs=args.epochs, base_seed=2026
                 )
                 lr_rows: dict[str, list[float]] = {str(lr): [] for lr in LR_SWEEP_CANDIDATES}
                 per_draw: list[dict[str, Any]] = []
