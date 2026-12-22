@@ -462,3 +462,166 @@ def test_sealed_delta_ce_refs():
     assert s1.LOGGED_DENSE_CE_GAIN["gold"] == pytest.approx(0.1777, abs=1e-6)
     assert s1.LOGGED_DENSE_CE_GAIN["k2"] == pytest.approx(0.0457, abs=1e-6)
     assert s2.REF_GOLD_DELTA_CE == pytest.approx(0.1777, abs=1e-6)
+
+
+def test_test1319_manifest_and_summary_contracts(tmp_path):
+    from types import SimpleNamespace
+    from scripts import run_phase_d_test1319_eval as t1319
+
+    # Missing dense_k2 must fail fast unless --skip-dense-k2 is explicitly set
+    bad_args = SimpleNamespace(
+        dense_k2=str(tmp_path / "does_not_exist"),
+        skip_dense_k2=False,
+        include_layer_matched=False,
+        include_gold=False,
+    )
+    with pytest.raises(FileNotFoundError):
+        t1319._build_manifest(bad_args)
+
+    skip_args = SimpleNamespace(
+        dense_k2=str(tmp_path / "does_not_exist"),
+        skip_dense_k2=True,
+        include_layer_matched=False,
+        include_gold=False,
+    )
+    manifest = t1319._build_manifest(skip_args)
+    assert [m["name"] for m in manifest] == [
+        "base",
+        "k2_reset_l0_s42",
+        "k2_reset_l0_s43",
+        *[f"k2_layer_norm_matched_m{i}" for i in range(8)],
+    ]
+
+    # Summarize synthetic outputs including base, dense_k2, 2 Reset-L0, 2 LNM + cohort150/fresh split
+    models = [
+        {"name": "base", "group": "ref"},
+        {"name": "dense_k2", "group": "ref"},
+        {"name": "k2_reset_l0_s42", "group": "k2_reset_l0"},
+        {"name": "k2_reset_l0_s43", "group": "k2_reset_l0"},
+        {"name": "k2_layer_norm_matched_m0", "group": "k2_lnm"},
+        {"name": "k2_layer_norm_matched_m1", "group": "k2_lnm"},
+    ]
+    c150_ids = {"gsm8k:test:0", "gsm8k:test:1"}
+    patterns = {
+        "base": [1, 0, 1, 0],
+        "dense_k2": [1, 1, 1, 0],
+        "k2_reset_l0_s42": [1, 1, 1, 1],
+        "k2_reset_l0_s43": [1, 1, 1, 0],
+        "k2_layer_norm_matched_m0": [1, 0, 1, 0],
+        "k2_layer_norm_matched_m1": [1, 0, 0, 0],
+    }
+    for name, vec in patterns.items():
+        d = tmp_path / name
+        d.mkdir()
+        pdc.write_json_atomic(
+            d / "summary.json",
+            {
+                "n": len(vec),
+                "true_math_correct": sum(vec),
+                "true_math_acc": sum(vec) / len(vec),
+                "v3_acc": sum(vec) / len(vec),
+                "v3_ok_tm_miss": 0,
+                "tokens_mean": 120.0,
+                "capped": 0,
+                "per_item": [
+                    {
+                        "id": f"gsm8k:test:{i}",
+                        "true_math_correct": bool(v),
+                        "v3_correct": bool(v),
+                        "tokens": 120,
+                    }
+                    for i, v in enumerate(vec)
+                ],
+            },
+        )
+    out = t1319._summarize_group_stats(tmp_path, models, cohort150_ids=c150_ids)
+    assert "k2_reset_l0_vs_k2_lnm" in out["comparisons"]
+    assert "k2_reset_l0_vs_base" in out["comparisons"]
+    assert "dense_k2_vs_base" in out["comparisons"]
+    assert "mcnemar_exact_p_two_sided" in out["comparisons"]["dense_k2_vs_base"]
+    assert "exact_perm_p_two_sided" in out["comparisons"]["k2_reset_l0_vs_k2_lnm"]
+    assert out["per_model"]["k2_reset_l0_s42"]["cohort150_overlap"]["n"] == 2
+    assert out["per_model"]["k2_reset_l0_s42"]["fresh_unseen"]["n"] == 2
+    assert "k2_reset_l0_vs_k2_lnm" in out["fresh_unseen_comparisons"]
+
+
+def test_test1319_restore_rewire_and_lora_overlay(tmp_path):
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import save_file
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    from pilot_eval import rewire_module as rm
+    from scripts import run_phase_b_causal_suite as pb
+    from scripts import run_phase_d_test1319_eval as t1319
+
+    torch.manual_seed(0)
+    cfg = Qwen2Config(
+        vocab_size=64, hidden_size=16, intermediate_size=32,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+        pad_token_id=0, eos_token_id=1, bos_token_id=2,
+    )
+    cfg._attn_implementation = "eager"
+    model = Qwen2ForCausalLM(cfg).eval()
+    ref = Qwen2ForCausalLM(cfg).eval()
+    ref.load_state_dict(model.state_dict())
+    rm.install(model, rank=1, seed=42, mask_init=1.0)
+
+    # Save valid rewire checkpoint
+    active = {0: [1, 3], 1: [5]}
+    pdc.set_frozen_binary_mask(model, active)
+    with torch.no_grad():
+        for m in rm.modules(model):
+            m.rewire_A_gate.normal_(0, 0.25)
+            m.rewire_B_gate.normal_(0, 0.25)
+            m.rewire_A_up.normal_(0, 0.25)
+            m.rewire_B_up.normal_(0, 0.25)
+    x = torch.tensor([[2, 5, 6, 7]])
+    with torch.no_grad():
+        logits_orig = model(input_ids=x, use_cache=False).logits.clone()
+    snap = {k: v.detach().cpu().float().clone() for k, v in model.state_dict().items() if "rewire_" in k}
+    st_p = tmp_path / "final_rewire_state.safetensors"
+    cfg_p = tmp_path / "config.json"
+    save_file(snap, str(st_p))
+    cfg_p.write_text(json.dumps({"active_by_layer": active}), encoding="utf-8")
+
+    # Mutate weights & mask, then restore and assert bit-for-bit equality
+    pdc.set_frozen_binary_mask(model, {0: [10], 1: [12]})
+    pdc.reset_rewire_reads(model, seed=99)
+    copied = t1319._restore_exact_rewire(model, st_p, cfg_p, torch.device("cpu"))
+    assert copied == 4 * len(rm.modules(model))
+    with torch.no_grad():
+        logits_restored = model(input_ids=x, use_cache=False).logits.clone()
+    assert torch.equal(logits_orig, logits_restored)
+
+    # Mask mismatch between safetensors and config.json MUST raise ValueError
+    bad_cfg = tmp_path / "bad_config.json"
+    bad_cfg.write_text(json.dumps({"active_by_layer": {0: [2], 1: [5]}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="rewire_log_alpha mask differs"):
+        t1319._restore_exact_rewire(model, st_p, bad_cfg, torch.device("cpu"))
+
+    # Missing read tensor MUST raise RuntimeError
+    bad_snap = {k: v for k, v in snap.items() if not k.endswith("0.mlp.rewire_A_gate")}
+    bad_st = tmp_path / "missing_tensor.safetensors"
+    save_file(bad_snap, str(bad_st))
+    with pytest.raises(RuntimeError, match="copied"):
+        t1319._restore_exact_rewire(model, bad_st, cfg_p, torch.device("cpu"))
+
+    # dense_lora_overlay under rm.off(model) must match merged LoRA weights and restore cleanly
+    lora_dir = tmp_path / "lora"
+    lora_dir.mkdir()
+    (lora_dir / "adapter_config.json").write_text(json.dumps({"r": 2, "lora_alpha": 4}), encoding="utf-8")
+    A_g = torch.randn(2, 16)
+    B_g = torch.randn(32, 2) * 0.5
+    save_file(
+        {
+            "base_model.model.model.layers.0.mlp.gate_proj.lora_A.weight": A_g,
+            "base_model.model.model.layers.0.mlp.gate_proj.lora_B.weight": B_g,
+        },
+        str(lora_dir / "adapter_model.safetensors"),
+    )
+    with torch.no_grad():
+        ref.model.layers[0].mlp.gate_proj.weight.add_(2.0 * (B_g @ A_g))
+        logits_merged = ref(input_ids=x, use_cache=False).logits
+        with rm.off(model):
+            with pb.dense_lora_overlay(model, lora_dir):
+                logits_ov = model(input_ids=x, use_cache=False).logits
+    assert (logits_merged - logits_ov).abs().max().item() < 1e-5
