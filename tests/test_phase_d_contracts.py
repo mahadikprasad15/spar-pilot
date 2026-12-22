@@ -472,15 +472,31 @@ def test_test1319_manifest_and_summary_contracts(tmp_path):
     bad_args = SimpleNamespace(
         dense_k2=str(tmp_path / "does_not_exist"),
         skip_dense_k2=False,
+        dense_gold=str(tmp_path / "no_gold"),
+        skip_dense_gold=False,
         include_layer_matched=False,
         include_gold=False,
     )
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(FileNotFoundError, match="dense_k2"):
         t1319._build_manifest(bad_args)
+
+    # --include-gold must fail fast if dense_gold is missing unless --skip-dense-gold is set
+    bad_gold_args = SimpleNamespace(
+        dense_k2=str(tmp_path / "does_not_exist"),
+        skip_dense_k2=True,
+        dense_gold=str(tmp_path / "no_gold"),
+        skip_dense_gold=False,
+        include_layer_matched=False,
+        include_gold=True,
+    )
+    with pytest.raises(FileNotFoundError, match="dense_gold"):
+        t1319._build_manifest(bad_gold_args)
 
     skip_args = SimpleNamespace(
         dense_k2=str(tmp_path / "does_not_exist"),
         skip_dense_k2=True,
+        dense_gold=str(tmp_path / "no_gold"),
+        skip_dense_gold=True,
         include_layer_matched=False,
         include_gold=False,
     )
@@ -492,23 +508,30 @@ def test_test1319_manifest_and_summary_contracts(tmp_path):
         *[f"k2_layer_norm_matched_m{i}" for i in range(8)],
     ]
 
-    # Summarize synthetic outputs including base, dense_k2, 2 Reset-L0, 2 LNM + cohort150/fresh split
+    # Summarize synthetic outputs across BOTH k2 and gold, plus a stale n=2 smoke summary!
     models = [
         {"name": "base", "group": "ref"},
         {"name": "dense_k2", "group": "ref"},
+        {"name": "dense_gold", "group": "ref"},
         {"name": "k2_reset_l0_s42", "group": "k2_reset_l0"},
         {"name": "k2_reset_l0_s43", "group": "k2_reset_l0"},
         {"name": "k2_layer_norm_matched_m0", "group": "k2_lnm"},
         {"name": "k2_layer_norm_matched_m1", "group": "k2_lnm"},
+        {"name": "gold_reset_l0_s42", "group": "gold_reset_l0"},
+        {"name": "gold_layer_norm_matched_m0", "group": "gold_lnm"},
     ]
     c150_ids = {"gsm8k:test:0", "gsm8k:test:1"}
     patterns = {
         "base": [1, 0, 1, 0],
         "dense_k2": [1, 1, 1, 0],
+        "dense_gold": [1, 1, 0, 1],
         "k2_reset_l0_s42": [1, 1, 1, 1],
         "k2_reset_l0_s43": [1, 1, 1, 0],
         "k2_layer_norm_matched_m0": [1, 0, 1, 0],
         "k2_layer_norm_matched_m1": [1, 0, 0, 0],
+        "gold_reset_l0_s42": [1, 1, 1, 1],
+        # Stale smoke-run summary (n=2 instead of expected n=4) MUST be skipped cleanly, not crash!
+        "gold_layer_norm_matched_m0": [1, 0],
     }
     for name, vec in patterns.items():
         d = tmp_path / name
@@ -534,15 +557,54 @@ def test_test1319_manifest_and_summary_contracts(tmp_path):
                 ],
             },
         )
-    out = t1319._summarize_group_stats(tmp_path, models, cohort150_ids=c150_ids)
-    assert "k2_reset_l0_vs_k2_lnm" in out["comparisons"]
-    assert "k2_reset_l0_vs_base" in out["comparisons"]
-    assert "dense_k2_vs_base" in out["comparisons"]
-    assert "mcnemar_exact_p_two_sided" in out["comparisons"]["dense_k2_vs_base"]
-    assert "exact_perm_p_two_sided" in out["comparisons"]["k2_reset_l0_vs_k2_lnm"]
+    out = t1319._summarize_group_stats(tmp_path, models, expected_n=4, cohort150_ids=c150_ids)
+    assert "gold_layer_norm_matched_m0" in out["skipped_stale_summaries"]
+    assert "gold_layer_norm_matched_m0" not in out["per_model"]
+
+    # Strictly regime-matched comparisons: ZERO cross-regime dense comparisons!
+    comps = out["comparisons"]
+    assert "k2_reset_l0_vs_k2_lnm" in comps
+    assert "k2_reset_l0_vs_dense_k2" in comps
+    assert "k2_reset_l0_vs_dense_gold" not in comps
+    assert "gold_reset_l0_vs_dense_gold" in comps
+    assert "gold_reset_l0_vs_dense_k2" not in comps
+    assert "dense_k2_vs_base" in comps and "mcnemar_exact_p_two_sided" in comps["dense_k2_vs_base"]
+    assert "dense_gold_vs_base" in comps and "mcnemar_exact_p_two_sided" in comps["dense_gold_vs_base"]
+    assert "exact_perm_p_two_sided" in comps["k2_reset_l0_vs_k2_lnm"]
+    assert "paired_t_q_only" in comps["k2_reset_l0_vs_k2_lnm"]
+    assert "stats_note" in out
+    assert "k2_reset_l0_vs_k2_lnm" in out["comparisons_v3"]
+    assert "k2_reset_l0_vs_k2_lnm" in out["fresh_unseen_comparisons_v3"]
     assert out["per_model"]["k2_reset_l0_s42"]["cohort150_overlap"]["n"] == 2
     assert out["per_model"]["k2_reset_l0_s42"]["fresh_unseen"]["n"] == 2
-    assert "k2_reset_l0_vs_k2_lnm" in out["fresh_unseen_comparisons"]
+
+    # Resume guard: changing cap or missing config.json must invalidate resume even when n matches!
+    m_dir = tmp_path / "resume_test"
+    m_dir.mkdir()
+    base_fp = {"model_dir": "toy"}
+    id1 = t1319._build_model_identity(
+        {"name": "base", "kind": "base", "group": "ref"},
+        base_fp=base_fp, question_ids_sha256="abc", n_questions=2,
+        prompt_template_sha256="tmpl", cap=2, eos_token_id=1, pad_token_id=0, batch_size=2,
+    )
+    id2 = t1319._build_model_identity(
+        {"name": "base", "kind": "base", "group": "ref"},
+        base_fp=base_fp, question_ids_sha256="abc", n_questions=2,
+        prompt_template_sha256="tmpl", cap=5, eos_token_id=1, pad_token_id=0, batch_size=2,
+    )
+    sha1, sha2 = t1319._sha256_json(id1), t1319._sha256_json(id2)
+    assert sha1 != sha2
+
+    (m_dir / "responses.jsonl").write_text("{}\n{}\n", encoding="utf-8")
+    pdc.write_json_atomic(m_dir / "summary.json", {"n": 2, "per_item": [{}, {}]})
+    pdc.write_json_atomic(m_dir / "complete.json", {"complete": True, "n": 2})
+    # Missing config.json -> must NOT skip
+    assert t1319._check_resume_match(m_dir, sha1, 2)[0] is False
+    # Matching config.json -> MUST skip
+    pdc.write_json_atomic(m_dir / "config.json", {"identity": id1, "identity_sha256": sha1})
+    assert t1319._check_resume_match(m_dir, sha1, 2)[0] is True
+    # Changed cap (sha2 != sha1) -> must NOT skip!
+    assert t1319._check_resume_match(m_dir, sha2, 2)[0] is False
 
 
 def test_test1319_restore_rewire_and_lora_overlay(tmp_path):

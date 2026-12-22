@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
 """Zero-retraining full GSM8K test-1319 strict-FP32 greedy evaluation for Phase D Stage 3 checkpoints.
 
-Lessons from experiment-lessons.md baked in:
+Lessons from experiment-lessons.md & Claude review of e56eb22 baked in:
   - Disables ``HF_HUB_ENABLE_HF_TRANSFER=0`` before importing ``huggingface_hub``.
   - Uses ``os.environ.get("HF_TOKEN") or get_token()`` (works with either env var or ``hf auth login``).
   - Keeps HF cache on local NVMe (``--cache-dir /root/.hf_cache``), NEVER ``/workspace/.cache``.
   - Verifies required packages (``pyarrow``, ``huggingface_hub``, ``torch``, ``transformers``,
-    ``safetensors``), ``AutoTokenizer`` / ``AutoConfig``, ``dense_k2`` adapter files, and exact
-    150/150 prompt+gold parity against ``cohort150`` BEFORE loading weights onto CUDA.
+    ``safetensors``), ``AutoTokenizer`` / ``AutoConfig``, regime-matched dense adapter files
+    (``dense_k2`` and, with ``--include-gold``, ``dense_gold``), and exact 150/150 prompt+gold
+    parity against ``cohort150`` BEFORE loading weights onto CUDA.
   - Matches sealed Phase A–D numerics: strict IEEE FP32 (``allow_tf32=False``),
     ``attn_implementation="eager"``, left-padded greedy decoding, ``cap=1024``.
-  - Strict checkpoint restore verification: exact ``4 * n_layers`` read tensors copied, bit-for-bit
-    mask parity between ``final_rewire_state.safetensors`` and ``config.json``, and automatic
-    ``cohort150`` 150-question subset parity cross-check against Stage 3's saved results.
-  - Per-model resumable archival (``responses.jsonl``, ``summary.json``, ``complete.json``) with
-    length-verified resume (never silently reuses a ``--limit`` smoke test as a full 1,319 run).
+  - Writes full provenance ``run_config.json`` (top-level) and ``<model>/config.json`` (per model)
+    with SHA-256 digests of checkpoints/adapters, prompt template, question IDs, cap, batch size,
+    and greedy args.
+  - Identity-verified resume: skips a model ONLY when ``complete.json``, ``summary.json``,
+    ``responses.jsonl``, and ``config.json`` exist and ``identity_sha256`` + ``n`` match exactly.
+  - Smoke-to-full safe summary: ``_summarize_group_stats`` ignores stale summaries whose ``n``
+    (or ``question_ids_sha256``) does not match the current evaluation set, so running
+    ``--limit 10`` and then the full 1,319 run in the same ``--out-dir`` never crashes.
+  - Regime-matched comparisons only: ``k2_*`` compares against ``dense_k2`` (never ``dense_gold``),
+    ``gold_*`` compares against ``dense_gold`` (never ``dense_k2``). Reports both ``true_math`` and
+    official ``flexible-v3`` metrics, and labels ``paired_t`` as question-sampling variance only.
+  - Downloads Stage 3's ``cohort150_greedy.json`` alongside weights for automatic 150-Q parity
+    checking; warns loudly if missing and aborts if flips exceed ``--max-c150-flips`` (default 15).
   - Never stops the Pod automatically.
 
 Default model set (12 evals, ~2.5–3.5 hrs on A100-80GB @ bs=32 in strict FP32):
@@ -23,11 +32,12 @@ Default model set (12 evals, ~2.5–3.5 hrs on A100-80GB @ bs=32 in strict FP32)
   - ``k2_reset_l0_s42``, ``k2_reset_l0_s43``
   - ``k2_layer_norm_matched_m0`` .. ``m7``
 
-Optional flags: ``--include-layer-matched`` (+5), ``--include-gold`` (+10).
+Optional flags: ``--include-layer-matched`` (+5), ``--include-gold`` (+11: ``dense_gold`` + 2 reset_l0 + 8 lnm).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import math
@@ -53,6 +63,10 @@ GSM8K_REVISION = "740312add88f781978c0658806c59bc2815b9866"
 GSM8K_TEST_PARQUET = "main/test-00000-of-00001.parquet"
 PHASE_D_HF_REPO = "Prasadmahadik/spar-sparse-rewiring-artifacts"
 DENSE_K2_DEFAULT = "/workspace/neuron-audit/restored-k2/dense_k2/checkpoint-64"
+DENSE_GOLD_DEFAULT = (
+    "/workspace/neuron-audit/restored-gold/runs/pilot-2/Qwen--Qwen2.5-1.5B-Instruct/"
+    "gsm8k/train-512-seed-42/rank1-float32/pilot2-sft-fp32-l4-batch8-v1/checkpoints/checkpoint-64"
+)
 COHORT150_DEFAULT = "/workspace/neuron-audit/restored-gold/plans/pilot2-sft-fp32-l4-batch8-v1/evaluation.items.json"
 
 PROMPT_TEMPLATE = (
@@ -62,9 +76,86 @@ PROMPT_TEMPLATE = (
     "Problem: {question}<|im_end|>\n<|im_start|>assistant\n"
 )
 
+# Mirrors pilot_eval.c_attribution_generation.GREEDY_ARGS without importing torch at module import time.
+GREEDY_ARGS: dict[str, Any] = {
+    "do_sample": False,
+    "num_beams": 1,
+    "num_return_sequences": 1,
+    "repetition_penalty": 1.0,
+    "no_repeat_ngram_size": 0,
+    "use_cache": True,
+}
+
 
 def build_prompt(question: str) -> str:
     return PROMPT_TEMPLATE.format(question=question)
+
+
+def _sha256_json(obj: Any) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _sha256_file(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _base_model_fingerprint(model_dir: str | Path) -> dict[str, Any]:
+    d = Path(model_dir)
+    info: dict[str, Any] = {"model_dir": str(d)}
+    for fname in ("config.json", "model.safetensors.index.json"):
+        p = d / fname
+        if p.is_file():
+            info[f"{fname}_sha256"] = _sha256_file(p)
+    return info
+
+
+def _build_model_identity(
+    model_spec: Mapping[str, Any],
+    *,
+    base_fp: Mapping[str, Any],
+    question_ids_sha256: str,
+    n_questions: int,
+    prompt_template_sha256: str,
+    cap: int,
+    eos_token_id: int,
+    pad_token_id: int,
+    batch_size: int,
+) -> dict[str, Any]:
+    ident: dict[str, Any] = {
+        "model_name": model_spec["name"],
+        "kind": model_spec["kind"],
+        "group": model_spec["group"],
+        "base_model": dict(base_fp),
+        "gsm8k_revision": GSM8K_REVISION,
+        "n_questions": int(n_questions),
+        "question_ids_sha256": question_ids_sha256,
+        "prompt_template_sha256": prompt_template_sha256,
+        "cap": int(cap),
+        "eos_token_id": int(eos_token_id),
+        "pad_token_id": int(pad_token_id),
+        "batch_size": int(batch_size),
+        "precision_mode": "strict_fp32",
+        "attn_implementation": "eager",
+        "padding": "left",
+        "greedy_args": dict(GREEDY_ARGS),
+        "scorers": ["gsm8k_flexible_v3", "true_math_last_number"],
+    }
+    if model_spec["kind"] == "lora":
+        ad = Path(model_spec["path"])
+        ident["adapter_dir"] = str(ad)
+        ident["adapter_config_sha256"] = _sha256_file(ad / "adapter_config.json")
+        ident["adapter_weights_sha256"] = _sha256_file(ad / "adapter_model.safetensors")
+    elif model_spec["kind"] == "rewire":
+        ident["rel_dir"] = model_spec["rel_dir"]
+        ident["rewire_state_path"] = model_spec["st_path"]
+        ident["rewire_config_path"] = model_spec["cfg_path"]
+        ident["rewire_state_sha256"] = _sha256_file(model_spec["st_path"])
+        ident["rewire_config_sha256"] = _sha256_file(model_spec["cfg_path"])
+    return ident
 
 
 def _resolve_hf_token() -> str | None:
@@ -101,10 +192,7 @@ def load_gsm8k_test1319(
     require_cohort150: bool = True,
     hf_token: str | None = None,
 ) -> tuple[list[dict[str, Any]], set[str]]:
-    """Download pinned GSM8K test parquet (1,319 rows) and verify 100% prompt parity with cohort150.
-
-    Returns ``(items, cohort150_id_set)``.
-    """
+    """Download pinned GSM8K test parquet (1,319 rows) and verify 100% prompt parity with cohort150."""
     import pyarrow.parquet as pq
     from huggingface_hub import hf_hub_download
 
@@ -158,6 +246,33 @@ def load_gsm8k_test1319(
     return items, cohort150_ids
 
 
+def _download_stage3_file(
+    d: Path,
+    rel_dir: str,
+    fname: str,
+    *,
+    cache_dir: str,
+    hf_repo: str,
+    hf_token: str | None,
+) -> Path:
+    from huggingface_hub import hf_hub_download
+
+    hf_path = f"phase-d/stage3_random_k/{rel_dir}/{fname}"
+    dl = hf_hub_download(
+        repo_id=hf_repo,
+        repo_type="dataset",
+        filename=hf_path,
+        cache_dir=cache_dir,
+        token=hf_token,
+    )
+    d.mkdir(parents=True, exist_ok=True)
+    target = d / fname
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_bytes(Path(dl).read_bytes())
+    tmp.replace(target)
+    return target
+
+
 def _ensure_stage3_ckpt(
     local_root: Path,
     rel_dir: str,
@@ -165,32 +280,29 @@ def _ensure_stage3_ckpt(
     cache_dir: str,
     hf_repo: str,
     hf_token: str | None,
+    fetch_c150: bool = True,
 ) -> tuple[Path, Path]:
-    """Return (safetensors_path, config_json_path), downloading from HF if absent or empty locally."""
+    """Return (safetensors_path, config_json_path), downloading weights, config, and
+    ``cohort150_greedy.json`` (best-effort with loud warning) from HF if absent locally.
+    """
     d = local_root / rel_dir
     st = d / "final_rewire_state.safetensors"
     cfg = d / "config.json"
-    if st.is_file() and st.stat().st_size > 0 and cfg.is_file() and cfg.stat().st_size > 0:
-        return st, cfg
+    c150 = d / "cohort150_greedy.json"
 
-    from huggingface_hub import hf_hub_download
-
-    for fname in ("final_rewire_state.safetensors", "config.json"):
-        hf_path = f"phase-d/stage3_random_k/{rel_dir}/{fname}"
-        dl = hf_hub_download(
-            repo_id=hf_repo,
-            repo_type="dataset",
-            filename=hf_path,
-            cache_dir=cache_dir,
-            token=hf_token,
-        )
-        d.mkdir(parents=True, exist_ok=True)
-        target = d / fname
-        tmp = target.with_suffix(target.suffix + ".tmp")
-        tmp.write_bytes(Path(dl).read_bytes())
-        tmp.replace(target)
+    for fname, p in (("final_rewire_state.safetensors", st), ("config.json", cfg)):
+        if not (p.is_file() and p.stat().st_size > 0):
+            _download_stage3_file(d, rel_dir, fname, cache_dir=cache_dir, hf_repo=hf_repo, hf_token=hf_token)
     if st.stat().st_size == 0 or cfg.stat().st_size == 0:
-        raise RuntimeError(f"Downloaded empty checkpoint file under {d}")
+        raise RuntimeError(f"Empty checkpoint file under {d}")
+
+    if fetch_c150 and not (c150.is_file() and c150.stat().st_size > 0):
+        try:
+            _download_stage3_file(
+                d, rel_dir, "cohort150_greedy.json", cache_dir=cache_dir, hf_repo=hf_repo, hf_token=hf_token
+            )
+        except Exception as exc:
+            print(f"[WARN] Could not fetch cohort150_greedy.json for {rel_dir} ({exc}); Stage 3 parity check will be marked missing_ref.")
     return st, cfg
 
 
@@ -232,7 +344,6 @@ def _restore_exact_rewire(model: Any, st_path: Path, cfg_path: Path, device: Any
             f"sd_layers={sorted(sd_active.keys())} cfg_layers={sorted(active_by_layer.keys())}"
         )
 
-    # First set deterministic binary mask, then copy exact trained read tensors
     pdc.set_frozen_binary_mask(model, active_by_layer)
     mods = rm.modules(model)
     for mod in mods:
@@ -300,45 +411,51 @@ def _compute_subset_metrics(
     }
 
 
+def _check_lora_dir(path_str: str, label: str, skip_flag: str) -> Path:
+    d = Path(path_str)
+    if not ((d / "adapter_config.json").is_file() and (d / "adapter_model.safetensors").is_file()):
+        raise FileNotFoundError(
+            f"{label} adapter incomplete or missing at {path_str!r} "
+            f"(expected adapter_config.json + adapter_model.safetensors; pass {skip_flag} to omit)"
+        )
+    return d
+
+
 def _build_manifest(args: argparse.Namespace) -> list[dict[str, Any]]:
     models: list[dict[str, Any]] = [
-        {"name": "base", "kind": "base", "group": "ref"},
+        {"name": "base", "kind": "base", "group": "ref", "regime": "shared"},
     ]
     if not args.skip_dense_k2:
-        dense_dir = Path(args.dense_k2)
-        cfg_p = dense_dir / "adapter_config.json"
-        st_p = dense_dir / "adapter_model.safetensors"
-        if not (cfg_p.is_file() and st_p.is_file()):
-            raise FileNotFoundError(
-                f"dense_k2 adapter incomplete or missing at {args.dense_k2!r} "
-                "(expected adapter_config.json + adapter_model.safetensors; pass --skip-dense-k2 to omit)"
-            )
-        models.append({"name": "dense_k2", "kind": "lora", "group": "ref", "path": str(dense_dir)})
+        d = _check_lora_dir(args.dense_k2, "dense_k2", "--skip-dense-k2")
+        models.append({"name": "dense_k2", "kind": "lora", "group": "ref", "regime": "k2", "path": str(d)})
     for sd in ("s42", "s43"):
         models.append({
-            "name": f"k2_reset_l0_{sd}", "kind": "rewire", "group": "k2_reset_l0",
+            "name": f"k2_reset_l0_{sd}", "kind": "rewire", "group": "k2_reset_l0", "regime": "k2",
             "rel_dir": f"reset_l0/k2_{sd}",
         })
     for m in range(8):
         models.append({
-            "name": f"k2_layer_norm_matched_m{m}", "kind": "rewire", "group": "k2_lnm",
+            "name": f"k2_layer_norm_matched_m{m}", "kind": "rewire", "group": "k2_lnm", "regime": "k2",
             "rel_dir": f"draws/k2_layer_norm_matched_m{m}",
         })
     if args.include_layer_matched:
         for m in range(5):
             models.append({
-                "name": f"k2_layer_matched_m{m}", "kind": "rewire", "group": "k2_lm",
+                "name": f"k2_layer_matched_m{m}", "kind": "rewire", "group": "k2_lm", "regime": "k2",
                 "rel_dir": f"draws/k2_layer_matched_m{m}",
             })
     if args.include_gold:
+        if not args.skip_dense_gold:
+            dg = _check_lora_dir(args.dense_gold, "dense_gold", "--skip-dense-gold")
+            models.append({"name": "dense_gold", "kind": "lora", "group": "ref", "regime": "gold", "path": str(dg)})
         for sd in ("s42", "s43"):
             models.append({
-                "name": f"gold_reset_l0_{sd}", "kind": "rewire", "group": "gold_reset_l0",
+                "name": f"gold_reset_l0_{sd}", "kind": "rewire", "group": "gold_reset_l0", "regime": "gold",
                 "rel_dir": f"reset_l0/gold_{sd}",
             })
         for m in range(8):
             models.append({
-                "name": f"gold_layer_norm_matched_m{m}", "kind": "rewire", "group": "gold_lnm",
+                "name": f"gold_layer_norm_matched_m{m}", "kind": "rewire", "group": "gold_lnm", "regime": "gold",
                 "rel_dir": f"draws/gold_layer_norm_matched_m{m}",
             })
     return models
@@ -376,8 +493,8 @@ def _paired_comparison(
         "cmp_mean_acc": round(float(np.mean(cmp_accs)), 6),
         "cmp_std_acc": round(float(np.std(cmp_accs, ddof=1)), 6) if len(cmp_accs) > 1 else 0.0,
         "gap_pp": round(100.0 * float(np.mean(ref_accs) - np.mean(cmp_accs)), 3),
-        "paired_se_pp": round(100.0 * se_q, 3),
-        "paired_t": round(t_stat, 3),
+        "paired_se_pp_q_only": round(100.0 * se_q, 3),
+        "paired_t_q_only": round(t_stat, 3),
         "q_ref_better": q_better,
         "q_cmp_better": q_worse,
         "q_ties": q_ties,
@@ -396,11 +513,16 @@ def _summarize_group_stats(
     out_dir: Path,
     models: Sequence[Mapping[str, Any]],
     *,
+    expected_n: int | None = None,
+    expected_qids_sha256: str | None = None,
     cohort150_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     per_model: dict[str, dict[str, Any]] = {}
+    skipped_stale: dict[str, str] = {}
     vec_tm: dict[str, np.ndarray] = {}
+    vec_v3: dict[str, np.ndarray] = {}
     vec_tm_fresh: dict[str, np.ndarray] = {}
+    vec_v3_fresh: dict[str, np.ndarray] = {}
     c150_set = cohort150_ids or set()
 
     for m in models:
@@ -409,6 +531,18 @@ def _summarize_group_stats(
             continue
         s = json.loads(s_p.read_text(encoding="utf-8"))
         per_item = s.get("per_item", [])
+        if expected_n is not None and (s.get("n") != expected_n or len(per_item) != expected_n):
+            skipped_stale[m["name"]] = f"n={s.get('n')} (per_item={len(per_item)}) != expected {expected_n}"
+            continue
+        if expected_qids_sha256 is not None:
+            cfg_p = out_dir / m["name"] / "config.json"
+            if cfg_p.is_file():
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                got_qsha = cfg.get("identity", {}).get("question_ids_sha256")
+                if got_qsha and got_qsha != expected_qids_sha256:
+                    skipped_stale[m["name"]] = f"question_ids_sha256 mismatch ({got_qsha[:8]} != {expected_qids_sha256[:8]})"
+                    continue
+
         entry: dict[str, Any] = {
             "group": m["group"],
             "n": s["n"],
@@ -431,69 +565,108 @@ def _summarize_group_stats(
                     [int(r["true_math_correct"]) for r in per_item if str(r.get("id")) not in c150_set],
                     dtype=np.float64,
                 )
+                vec_v3_fresh[m["name"]] = np.array(
+                    [int(r["v3_correct"]) for r in per_item if str(r.get("id")) not in c150_set],
+                    dtype=np.float64,
+                )
         if "stage3_c150_parity" in s:
             entry["stage3_c150_parity"] = s["stage3_c150_parity"]
         per_model[m["name"]] = entry
         vec_tm[m["name"]] = np.array([int(r["true_math_correct"]) for r in per_item], dtype=np.float64)
+        vec_v3[m["name"]] = np.array([int(r["v3_correct"]) for r in per_item], dtype=np.float64)
 
-    def _build_comparisons(v_map: Mapping[str, np.ndarray], acc_getter) -> dict[str, Any]:
+    def _build_comparisons(
+        v_map: Mapping[str, np.ndarray],
+        acc_getter,
+    ) -> dict[str, Any]:
         comps: dict[str, Any] = {}
-        # Group-vs-group comparisons (Reset-L0 vs Random-K tiers)
-        for ref_g, cmp_groups in (
-            ("k2_reset_l0", ("k2_lnm", "k2_lm")),
-            ("gold_reset_l0", ("gold_lnm",)),
-        ):
+        # Strictly regime-matched references: k2 -> dense_k2, gold -> dense_gold
+        regime_specs = (
+            ("k2_reset_l0", ("k2_lnm", "k2_lm"), ("base", "dense_k2"), "dense_k2"),
+            ("gold_reset_l0", ("gold_lnm",), ("base", "dense_gold"), "dense_gold"),
+        )
+        for ref_g, cmp_groups, baselines, dense_name in regime_specs:
             ref_names = [m["name"] for m in models if m["group"] == ref_g and m["name"] in v_map]
-            if not ref_names:
-                continue
-            ref_accs = [acc_getter(n) for n in ref_names]
-            ref_mat = np.stack([v_map[n] for n in ref_names], axis=0).mean(axis=0)
+            if ref_names:
+                ref_accs = [acc_getter(n) for n in ref_names]
+                ref_mat = np.stack([v_map[n] for n in ref_names], axis=0).mean(axis=0)
+                for cg_name in cmp_groups:
+                    c_names = [m["name"] for m in models if m["group"] == cg_name and m["name"] in v_map]
+                    if not c_names:
+                        continue
+                    c_accs = [acc_getter(n) for n in c_names]
+                    c_mat = np.stack([v_map[n] for n in c_names], axis=0).mean(axis=0)
+                    comps[f"{ref_g}_vs_{cg_name}"] = _paired_comparison(ref_accs, ref_mat, c_accs, c_mat)
+                for baseline in baselines:
+                    if baseline in v_map:
+                        comps[f"{ref_g}_vs_{baseline}"] = _paired_comparison(
+                            ref_accs, ref_mat, [acc_getter(baseline)], v_map[baseline]
+                        )
             for cg_name in cmp_groups:
                 c_names = [m["name"] for m in models if m["group"] == cg_name and m["name"] in v_map]
                 if not c_names:
                     continue
                 c_accs = [acc_getter(n) for n in c_names]
                 c_mat = np.stack([v_map[n] for n in c_names], axis=0).mean(axis=0)
-                comps[f"{ref_g}_vs_{cg_name}"] = _paired_comparison(ref_accs, ref_mat, c_accs, c_mat)
-
-            # Also compare Reset-L0 and Random-K against base and dense_k2 references
-            for baseline in ("base", "dense_k2"):
-                if baseline in v_map:
-                    comps[f"{ref_g}_vs_{baseline}"] = _paired_comparison(
-                        ref_accs, ref_mat, [acc_getter(baseline)], v_map[baseline]
-                    )
-            for cg_name in cmp_groups:
-                c_names = [m["name"] for m in models if m["group"] == cg_name and m["name"] in v_map]
-                if not c_names:
-                    continue
-                c_accs = [acc_getter(n) for n in c_names]
-                c_mat = np.stack([v_map[n] for n in c_names], axis=0).mean(axis=0)
-                for baseline in ("base", "dense_k2"):
+                for baseline in baselines:
                     if baseline in v_map:
                         comps[f"{cg_name}_vs_{baseline}"] = _paired_comparison(
                             c_accs, c_mat, [acc_getter(baseline)], v_map[baseline]
                         )
-
-        # Single-model ref vs ref (dense_k2 vs base)
-        if "dense_k2" in v_map and "base" in v_map:
-            comps["dense_k2_vs_base"] = _paired_comparison(
-                [acc_getter("dense_k2")], v_map["dense_k2"],
-                [acc_getter("base")], v_map["base"],
-                is_single_pair=True,
-            )
+            if dense_name in v_map and "base" in v_map:
+                comps[f"{dense_name}_vs_base"] = _paired_comparison(
+                    [acc_getter(dense_name)], v_map[dense_name],
+                    [acc_getter("base")], v_map["base"],
+                    is_single_pair=True,
+                )
         return comps
 
-    comparisons = _build_comparisons(vec_tm, lambda n: float(per_model[n]["true_math_acc"]))
-    fresh_comparisons = (
-        _build_comparisons(vec_tm_fresh, lambda n: float(per_model[n]["fresh_unseen"]["true_math_acc"]))
-        if vec_tm_fresh
-        else {}
-    )
+    if skipped_stale:
+        print(f"[WARN] Excluded {len(skipped_stale)} stale summaries from aggregation: {skipped_stale}")
+
     return {
+        "stats_note": (
+            "paired_t_q_only / paired_se_pp_q_only reflect question-sampling variance only, NOT model/seed variance. "
+            "Use exact_perm_p_two_sided (models as the unit) alongside individual model accuracies and gaps. "
+            "Min possible two-sided exact_perm_p is 0.044 for 2 vs 8 and 0.095 for 2 vs 5."
+        ),
+        "expected_n": expected_n,
+        "skipped_stale_summaries": skipped_stale,
         "per_model": per_model,
-        "comparisons": comparisons,
-        "fresh_unseen_comparisons": fresh_comparisons,
+        "comparisons": _build_comparisons(vec_tm, lambda n: float(per_model[n]["true_math_acc"])),
+        "comparisons_v3": _build_comparisons(vec_v3, lambda n: float(per_model[n]["v3_acc"])),
+        "fresh_unseen_comparisons": (
+            _build_comparisons(vec_tm_fresh, lambda n: float(per_model[n]["fresh_unseen"]["true_math_acc"]))
+            if vec_tm_fresh else {}
+        ),
+        "fresh_unseen_comparisons_v3": (
+            _build_comparisons(vec_v3_fresh, lambda n: float(per_model[n]["fresh_unseen"]["v3_acc"]))
+            if vec_v3_fresh else {}
+        ),
     }
+
+
+def _check_resume_match(
+    m_dir: Path,
+    expected_identity_sha256: str,
+    expected_n: int,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    done_p = m_dir / "complete.json"
+    sum_p = m_dir / "summary.json"
+    resp_p = m_dir / "responses.jsonl"
+    cfg_p = m_dir / "config.json"
+    if not (done_p.is_file() and sum_p.is_file() and resp_p.is_file() and cfg_p.is_file()):
+        return False, "missing artifact(s)", None
+    try:
+        s = json.loads(sum_p.read_text(encoding="utf-8"))
+        saved_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"unreadable JSON ({exc})", None
+    if s.get("n") != expected_n or len(s.get("per_item", [])) != expected_n:
+        return False, f"n={s.get('n')} != requested n={expected_n}", None
+    if saved_cfg.get("identity_sha256") != expected_identity_sha256:
+        return False, "identity_sha256 changed (checkpoint, cap, batch_size, prompt, or questions)", None
+    return True, "exact identity match", s
 
 
 def main() -> int:
@@ -502,6 +675,8 @@ def main() -> int:
     ap.add_argument("--stage3-root", default="/workspace/neuron-audit/c-attribution/phase-d/stage3_random_k")
     ap.add_argument("--dense-k2", default=DENSE_K2_DEFAULT)
     ap.add_argument("--skip-dense-k2", action="store_true", help="Explicitly omit dense_k2 from evaluation")
+    ap.add_argument("--dense-gold", default=DENSE_GOLD_DEFAULT)
+    ap.add_argument("--skip-dense-gold", action="store_true", help="Explicitly omit dense_gold when --include-gold is set")
     ap.add_argument("--cohort150-items", default=COHORT150_DEFAULT)
     ap.add_argument("--allow-missing-cohort150", action="store_true", help="Explicitly allow missing cohort150 parity file")
     ap.add_argument("--out-dir", default="/workspace/neuron-audit/c-attribution/phase-d/test1319")
@@ -509,7 +684,8 @@ def main() -> int:
     ap.add_argument("--hf-repo", default=PHASE_D_HF_REPO)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--cap", type=int, default=1024)
-    ap.add_argument("--limit", type=int, default=0, help="Optional smoke-test limit (0 = full 1319)")
+    ap.add_argument("--limit", type=int, default=0, help="Optional smoke-test limit (0 = full 1319; use separate --out-dir)")
+    ap.add_argument("--max-c150-flips", type=int, default=15, help="Fail if Stage 3 cohort150 parity flips exceed this (-1 disables)")
     ap.add_argument("--include-layer-matched", action="store_true")
     ap.add_argument("--include-gold", action="store_true")
     ap.add_argument("--skip-hf-upload", action="store_true")
@@ -521,7 +697,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     Path(args.cache_dir).mkdir(parents=True, exist_ok=True)
 
-    # 1. Fast preflight: packages + tokenizer/config smoke test + dense_k2 + exact cohort150 prompt parity
+    # 1. Fast preflight: packages + tokenizer/config + dense adapters + exact cohort150 prompt parity
     _check_extra_packages(("pyarrow", "huggingface_hub"))
     pdc.preflight_check(
         {"model_dir": args.model_dir},
@@ -537,7 +713,9 @@ def main() -> int:
     _ = AutoConfig.from_pretrained(args.model_dir, local_files_only=True)
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id
-    print(f"[preflight] Model & tokenizer verified OK (vocab={len(tok)}, pad={tok.pad_token_id}, eos={tok.eos_token_id})")
+    eos_id = int(tok.eos_token_id)
+    pad_id = int(tok.pad_token_id)
+    print(f"[preflight] Model & tokenizer verified OK (vocab={len(tok)}, pad={pad_id}, eos={eos_id})")
 
     test_items, cohort150_ids = load_gsm8k_test1319(
         cache_dir=args.cache_dir,
@@ -549,18 +727,67 @@ def main() -> int:
         test_items = test_items[: args.limit]
         print(f"[smoke] Limiting evaluation to first {len(test_items)} questions")
 
+    question_ids_sha256 = _sha256_json([it["id"] for it in test_items])
+    prompt_template_sha256 = hashlib.sha256(PROMPT_TEMPLATE.encode("utf-8")).hexdigest()
+    base_fp = _base_model_fingerprint(args.model_dir)
+    test_id_set = {it["id"] for it in test_items}
+    full_c150_covered = bool(cohort150_ids) and cohort150_ids.issubset(test_id_set)
+
     models = _build_manifest(args)
     stage3_root = Path(args.stage3_root)
-    # Pre-resolve / download ALL checkpoints before touching CUDA (fail fast!)
     for m in models:
         if m["kind"] == "rewire":
             st, cfg = _ensure_stage3_ckpt(
                 stage3_root, m["rel_dir"],
                 cache_dir=args.cache_dir, hf_repo=args.hf_repo, hf_token=hf_token,
+                fetch_c150=full_c150_covered,
             )
             m["st_path"] = str(st)
             m["cfg_path"] = str(cfg)
+        m["identity"] = _build_model_identity(
+            m,
+            base_fp=base_fp,
+            question_ids_sha256=question_ids_sha256,
+            n_questions=len(test_items),
+            prompt_template_sha256=prompt_template_sha256,
+            cap=args.cap,
+            eos_token_id=eos_id,
+            pad_token_id=pad_id,
+            batch_size=args.batch_size,
+        )
+        m["identity_sha256"] = _sha256_json(m["identity"])
     print(f"[preflight] All {len(models)} models verified on disk / downloaded from HF!")
+
+    # Persist top-level run provenance config before GPU work begins
+    pdc.write_json_atomic(
+        out_dir / "run_config.json",
+        {
+            "script": "scripts/run_phase_d_test1319_eval.py",
+            "base_model": base_fp,
+            "gsm8k_repo": GSM8K_DATASET_REPO,
+            "gsm8k_revision": GSM8K_REVISION,
+            "n_questions": len(test_items),
+            "limit": args.limit,
+            "question_ids_sha256": question_ids_sha256,
+            "prompt_template": PROMPT_TEMPLATE,
+            "prompt_template_sha256": prompt_template_sha256,
+            "cap": args.cap,
+            "batch_size": args.batch_size,
+            "eos_token_id": eos_id,
+            "pad_token_id": pad_id,
+            "precision_mode": "strict_fp32",
+            "attn_implementation": "eager",
+            "greedy_args": GREEDY_ARGS,
+            "max_c150_flips": args.max_c150_flips,
+            "cohort150_items": args.cohort150_items,
+            "stage3_root": str(stage3_root),
+            "models": [
+                {"name": m["name"], "kind": m["kind"], "group": m["group"], "identity_sha256": m["identity_sha256"]}
+                for m in models
+            ],
+            "env": pdc.runtime_env_info("strict_fp32"),
+        },
+    )
 
     # 2. Load base model ONCE in strict IEEE FP32 + eager attention (exact parity with sealed Phases A–D)
     pdc.set_strict_fp32()
@@ -579,22 +806,26 @@ def main() -> int:
     completed_walls: list[float] = []
     for idx, m in enumerate(models, start=1):
         m_dir = out_dir / m["name"]
-        done_p = m_dir / "complete.json"
         sum_p = m_dir / "summary.json"
         resp_p = m_dir / "responses.jsonl"
-        if done_p.is_file() and sum_p.is_file() and resp_p.is_file():
-            s = json.loads(sum_p.read_text(encoding="utf-8"))
-            if s.get("n") == len(test_items) and len(s.get("per_item", [])) == len(test_items):
-                print(
-                    f"[{idx}/{len(models)}] SKIP (done, n={s['n']}): {m['name']} "
-                    f"| TM={100*s['true_math_acc']:.2f}% | len={s['tokens_mean']:.1f}"
-                )
-                continue
+        cfg_p = m_dir / "config.json"
+        done_p = m_dir / "complete.json"
+
+        ok_resume, reason, prev_s = _check_resume_match(m_dir, m["identity_sha256"], len(test_items))
+        if ok_resume and prev_s is not None:
             print(
-                f"[{idx}/{len(models)}] RE-RUN (existing n={s.get('n')} != requested n={len(test_items)}): {m['name']}"
+                f"[{idx}/{len(models)}] SKIP (verified, n={prev_s['n']}): {m['name']} "
+                f"| TM={100*prev_s['true_math_acc']:.2f}% | len={prev_s['tokens_mean']:.1f}"
             )
+            continue
+        if done_p.exists():
+            print(f"[{idx}/{len(models)}] RE-RUN ({reason}): {m['name']}")
 
         m_dir.mkdir(parents=True, exist_ok=True)
+        pdc.write_json_atomic(
+            cfg_p,
+            {"identity": m["identity"], "identity_sha256": m["identity_sha256"]},
+        )
         t0 = time.perf_counter()
         if m["kind"] == "base":
             with rm.off(model):
@@ -621,31 +852,55 @@ def main() -> int:
         completed_walls.append(wall)
         res["model_name"] = m["name"]
         res["group"] = m["group"]
+        res["identity_sha256"] = m["identity_sha256"]
         res["eval_wall_sec"] = wall
         res["batch_size"] = args.batch_size
+        res["cap"] = args.cap
         res["precision_mode"] = "strict_fp32"
         res["attn_implementation"] = "eager"
 
         # Automatic cohort150 subset parity audit against Stage 3's saved cohort150_greedy.json
         parity_note = ""
-        if cohort150_ids and m["kind"] == "rewire":
-            sub_ov = _compute_subset_metrics(res["per_item"], cohort150_ids, include=True)
-            s3_ref = _load_stage3_c150_ref(stage3_root, m["rel_dir"])
-            if sub_ov is not None and s3_ref is not None and sub_ov["n"] == s3_ref.get("n"):
-                s3_by_id = {str(r["id"]): bool(r["true_math_correct"]) for r in s3_ref.get("per_item", [])}
-                ov_rows = [r for r in res["per_item"] if str(r["id"]) in s3_by_id]
-                tm_flips = sum(
-                    int(bool(r["true_math_correct"]) != s3_by_id[str(r["id"])]) for r in ov_rows
-                )
-                delta_pp = round(100.0 * (sub_ov["true_math_acc"] - float(s3_ref["true_math_acc"])), 2)
-                res["stage3_c150_parity"] = {
-                    "n": sub_ov["n"],
-                    "test1319_c150_tm_acc": sub_ov["true_math_acc"],
-                    "stage3_c150_tm_acc": s3_ref["true_math_acc"],
-                    "delta_pp": delta_pp,
-                    "tm_flips": tm_flips,
-                }
-                parity_note = f" | c150_check={100*sub_ov['true_math_acc']:.2f}% vs s3={100*s3_ref['true_math_acc']:.2f}% (flips={tm_flips})"
+        drift_abort: str | None = None
+        if m["kind"] == "rewire":
+            if not full_c150_covered:
+                res["stage3_c150_parity"] = {"status": "skipped_smoke_or_missing_cohort150"}
+                parity_note = " | c150_check=skipped"
+            else:
+                sub_ov = _compute_subset_metrics(res["per_item"], cohort150_ids, include=True)
+                s3_ref = _load_stage3_c150_ref(stage3_root, m["rel_dir"])
+                if sub_ov is None or s3_ref is None or sub_ov["n"] != s3_ref.get("n"):
+                    res["stage3_c150_parity"] = {"status": "missing_ref"}
+                    parity_note = " | c150_check=MISSING_REF!"
+                    print(f"[WARN] {m['name']}: Stage 3 cohort150_greedy.json missing or mismatched — parity check NOT verified!")
+                else:
+                    s3_by_id = {str(r["id"]): bool(r["true_math_correct"]) for r in s3_ref.get("per_item", [])}
+                    ov_rows = [r for r in res["per_item"] if str(r["id"]) in s3_by_id]
+                    tm_flips = sum(
+                        int(bool(r["true_math_correct"]) != s3_by_id[str(r["id"])]) for r in ov_rows
+                    )
+                    delta_pp = round(100.0 * (sub_ov["true_math_acc"] - float(s3_ref["true_math_acc"])), 2)
+                    status = "ok"
+                    if args.max_c150_flips >= 0 and tm_flips > args.max_c150_flips:
+                        status = "drift_abort"
+                        drift_abort = (
+                            f"{m['name']}: Stage 3 cohort150 parity FAILED "
+                            f"({tm_flips} flips > max_c150_flips={args.max_c150_flips}, delta={delta_pp:+.2f} pp)"
+                        )
+                    elif tm_flips > 0:
+                        status = "minor_drift_warn"
+                    res["stage3_c150_parity"] = {
+                        "status": status,
+                        "n": sub_ov["n"],
+                        "test1319_c150_tm_acc": sub_ov["true_math_acc"],
+                        "stage3_c150_tm_acc": s3_ref["true_math_acc"],
+                        "delta_pp": delta_pp,
+                        "tm_flips": tm_flips,
+                    }
+                    parity_note = (
+                        f" | c150_check={100*sub_ov['true_math_acc']:.2f}% vs "
+                        f"s3={100*s3_ref['true_math_acc']:.2f}% (flips={tm_flips})"
+                    )
 
         if res.get("v3_ok_tm_miss", 0) > 0:
             any_scorer_fail = True
@@ -653,7 +908,14 @@ def main() -> int:
         pdc.write_json_atomic(sum_p, res)
         pdc.write_json_atomic(
             done_p,
-            {"complete": True, "n": res["n"], "batch_size": args.batch_size, "eval_wall_sec": wall},
+            {
+                "complete": True,
+                "n": res["n"],
+                "identity_sha256": m["identity_sha256"],
+                "batch_size": args.batch_size,
+                "cap": args.cap,
+                "eval_wall_sec": wall,
+            },
         )
         rem = len(models) - idx
         eta_min = (float(np.mean(completed_walls)) * rem) / 60.0 if rem > 0 else 0.0
@@ -664,20 +926,32 @@ def main() -> int:
         )
 
         # Flush rolling summary after every model & free cached CUDA blocks
-        roll = _summarize_group_stats(out_dir, models, cohort150_ids=cohort150_ids)
+        roll = _summarize_group_stats(
+            out_dir, models,
+            expected_n=len(test_items),
+            expected_qids_sha256=question_ids_sha256,
+            cohort150_ids=cohort150_ids,
+        )
         roll["env"] = pdc.runtime_env_info("strict_fp32")
         pdc.write_json_atomic(out_dir / "test1319_summary.json", roll)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        if drift_abort is not None:
+            raise RuntimeError(drift_abort)
 
-    roll = _summarize_group_stats(out_dir, models, cohort150_ids=cohort150_ids)
+    roll = _summarize_group_stats(
+        out_dir, models,
+        expected_n=len(test_items),
+        expected_qids_sha256=question_ids_sha256,
+        cohort150_ids=cohort150_ids,
+    )
     roll["env"] = pdc.runtime_env_info("strict_fp32")
     pdc.write_json_atomic(out_dir / "test1319_summary.json", roll)
 
-    print("\n=== PAIRED TEST-1319 COMPARISONS ===")
+    print("\n=== PAIRED TEST-1319 COMPARISONS (True-Math) ===")
     print(json.dumps(roll["comparisons"], indent=2))
     if roll.get("fresh_unseen_comparisons"):
-        print("\n=== FRESH UNSEEN (1169-Q) COMPARISONS ===")
+        print("\n=== FRESH UNSEEN (1169-Q) COMPARISONS (True-Math) ===")
         print(json.dumps(roll["fresh_unseen_comparisons"], indent=2))
 
     if not args.skip_hf_upload:
