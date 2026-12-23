@@ -163,10 +163,16 @@ Given a frozen binary `FastRewireMLP` checkpoint (`log_alpha ∈ {+20, -20}`, de
 ### 4.5 Track 2 `k=2` Go/No-Go Gate (`run_phase_e_vllm_eval.py --mode k2_gate`)
 Evaluates `base` and `dense_k2` on full `test-1319` (`+ MATH-500`) in vLLM BF16 and writes `track2_gate.json`:
 - Compute `delta_tm_pp = 100.0 * (tm_dense_k2 - tm_base)`, paired McNemar `b` (`base wrong, dense right`), `c` (`base right, dense wrong`), and exact one-sided binomial `p_mcnemar_greater = P(Bin(b+c, 0.5) >= b)`.
-- **Decision Rule (strictly pre-specified):**
-  - **`AUTO_GO`**: `delta_tm_pp >= +1.0` **OR** (`delta_tm_pp > 0.0` AND `p_mcnemar_greater < 0.05`).
-  - **`BORDERLINE_PAUSE`**: `0.0 < delta_tm_pp < +1.0` AND `p_mcnemar_greater >= 0.05` (script exits with code `10` so researcher reviews `val473 ΔCE`, `5+ steps` subgroup lift, and `MATH-500` OOD delta before proceeding).
-  - **`NO_GO`**: `delta_tm_pp <= 0.0` (script runs Exp A/B/C for `dense_k2` vs `base`, archives the negative result, and stops Track 2 with exit code `0`).
+- **Decision Rule (strictly pre-specified; tightened per `review-fbd663c` P1-3):**
+  - **`AUTO_GO`**: `delta_tm_pp > 0.0` **AND** `p_mcnemar_greater < 0.05` (no un-significant `+1.0 pp` bypass!).
+  - **`BORDERLINE_PAUSE`**: `delta_tm_pp > 0.0` AND `p_mcnemar_greater >= 0.05` (script exits with code `10` so researcher reviews `val ΔCE`, subgroup lift, phrasing audit, and `MATH-500` OOD delta before proceeding).
+  - **`NO_GO`**: `delta_tm_pp <= 0.0` (script runs Exp A/B/C vs `base`, archives the negative result, and stops with exit code `0`).
+
+### 4.7 Optional Hard-Filtered RFT Scout (`run_phase_e_prepare_hard_rft.py`, `--track hard_rft_scout`)
+- Triggered when unfiltered `k=2` hits `BORDERLINE_PAUSE` due to `8/8` easy-prompt dilution (DART-Math / DAPO frontier rule).
+- Reuses exact locked `7,000 / 473` split; samples `G = 8` single-BOS rollouts (`T = 0.7`, `top_p = 0.95`, `seed = 2026`), streaming all `59,784` scored completions incrementally per chunk to `hard_rft_raw_rollouts_{train,val}.jsonl.gz` (before any yield check) alongside a P1-2 phrasing audit (`wrong_with_gold_in_final_para_pct` overall and on `7/8` & `0/8` boundaries + `hard_rft_boundary_audit.json`).
+- Filters to `1 <= n_correct <= 7` (dropping `8/8` easy and `0/8` unsolved), taking the first correct uncapped completion per prompt (equal weight `1` per frontier prompt).
+- Trains Dense Rank-1 LoRA (`3.0` epochs on `~2,400` frontier items, `r = 1`, `alpha = 1`, `B_eff = 16`), evaluates on full `test-1319` + `MATH-500` under the tightened `p < 0.05` gate (`hard_rft_gate.json`), and if comparing filtering efficacy vs unfiltered `k=2`, requires a matched-size random-solvable control trained for the same `3.0` epochs.
 
 ### 4.6 Evaluation, Scorer & Analysis Spec (`run_phase_e_vllm_eval.py` + `run_phase_e_analyze.py`)
 - **vLLM Greedy Eval:** `temperature=0.0`, `max_tokens=1024` (`GSM8K test-1319`) and `max_tokens=1536` (`MATH-500`), `stop_token_ids=[128001, 128009]`, `enable_lora=True`, `max_lora_rank=8` (compatible across vLLM v0.6–v0.16+), `dtype="bfloat16"`. Pass pre-tokenized `{"prompt_token_ids": ...}` (`add_special_tokens=False`) to every `llm.generate` call and assert single leading BOS (`128000`) on every returned `RequestOutput`. Save full `responses.jsonl` + `config.json` + `summary.json` (including `per_item`) + `complete.json` per model (for both GSM8K and MATH-500).

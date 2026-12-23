@@ -465,27 +465,29 @@ class TestPhaseEContracts(unittest.TestCase):
         self.assertAlmostEqual(d_hi["next_lambda"], 2.0 * lam0)
 
     def test_7_track2_go_nogo_gate_decisions(self):
-        # Case A: >= +1.0 pp -> AUTO_GO
+        # Case A: +1.5 pp with paired McNemar p < 0.05 (b=15, c=0 -> p=2^-15) -> AUTO_GO
         g1 = pec.evaluate_track2_gate(
             base_correct=[1] * 770 + [0] * 230,
             dense_correct=[1] * 770 + [1] * 15 + [0] * 215,
         )
         self.assertEqual(g1["decision"], "AUTO_GO")
+        self.assertLess(g1["p_mcnemar_greater"], 0.05)
 
-        # Case B: +0.6 pp with strong paired McNemar p < 0.05 (b=8, c=0 -> p=1/256) -> AUTO_GO
+        # Case B (P1-3 tightened rule): +1.2 pp with noisy flips (b=106, c=94 -> p ~ 0.22) -> BORDERLINE_PAUSE (NOT AUTO_GO!)
         g2 = pec.evaluate_track2_gate(
+            base_correct=[1] * 600 + [1] * 94 + [0] * 106 + [0] * 200,
+            dense_correct=[1] * 600 + [0] * 94 + [1] * 106 + [0] * 200,
+        )
+        self.assertGreaterEqual(g2["delta_tm_pp"], 1.0)
+        self.assertEqual(g2["decision"], "BORDERLINE_PAUSE")
+
+        # Case C: +0.8 pp with strong paired McNemar p < 0.05 (b=8, c=0 -> p=1/256) -> AUTO_GO
+        g3 = pec.evaluate_track2_gate(
             base_correct=[1] * 992 + [0] * 8,
             dense_correct=[1] * 1000,
         )
-        self.assertEqual(g2["decision"], "AUTO_GO")
-        self.assertLess(g2["p_mcnemar_greater"], 0.05)
-
-        # Case C: +0.3 pp with noisy flips (b=23, c=20 -> p ~ 0.38) -> BORDERLINE_PAUSE
-        g3 = pec.evaluate_track2_gate(
-            base_correct=[1] * 750 + [1] * 20 + [0] * 23 + [0] * 207,
-            dense_correct=[1] * 750 + [0] * 20 + [1] * 23 + [0] * 207,
-        )
-        self.assertEqual(g3["decision"], "BORDERLINE_PAUSE")
+        self.assertEqual(g3["decision"], "AUTO_GO")
+        self.assertLess(g3["p_mcnemar_greater"], 0.05)
 
         # Case D: <= 0 pp -> NO_GO
         g4 = pec.evaluate_track2_gate(
@@ -891,6 +893,69 @@ class TestPhaseEContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             specs = ve._build_track_model_specs("hard_rft", Path(td), gate_only=True)
             self.assertEqual([s["name"] for s in specs], ["base", "dense_hard_rft"])
+
+    def test_20_p1_2_phrasing_audit_and_p1_4_bf16_lens_orientation_with_model(self):
+        import torch
+        from torch import nn
+
+        # P1-2: "Janet makes $18 from the 9 eggs." is marked wrong by last-number but flagged gold_in_final_para=True!
+        phrasing_cands = [
+            {"text": "So Janet makes $18 every day.", "tokens": 12, "capped": False}
+        ] * 7 + [
+            {"text": "Janet makes $18 from the 9 eggs.", "tokens": 12, "capped": False}
+        ]
+        res = pec.select_hard_rft_frontier(phrasing_cands, gold="#### 18", min_correct=1, max_correct=7)
+        self.assertEqual(res["n_correct"], 7)
+        wrong_sc = [sc for sc in res["scored_candidates"] if not sc["correct"]]
+        self.assertEqual(len(wrong_sc), 1)
+        self.assertTrue(wrong_sc[0]["gold_in_final_para"])
+        self.assertEqual(wrong_sc[0]["extracted"], "9")
+
+        # P1-4: verify_lens_orientation_with_model on a REAL BF16 model with rotary_emb!
+        # Construct an asymmetric linear residual block y = x + x @ W^T so exact Jacobian J = I + W.
+        d = 16
+        torch.manual_seed(17)
+        u = torch.randn(d, 3, dtype=torch.float32)
+        v = torch.randn(d, 3, dtype=torch.float32)
+        w_asym = (0.6 * (u @ v.T)).to(torch.bfloat16)
+
+        class _Rotary(nn.Module):
+            def forward(self, x, pos_ids):
+                # Returns (cos, sin) matching LlamaRotaryEmbedding signature
+                ones = torch.ones((1, pos_ids.shape[1], x.shape[-1]), dtype=x.dtype, device=x.device)
+                return (ones, ones * 0.0)
+
+        class _AsymBlock(nn.Module):
+            def __init__(self, w):
+                super().__init__()
+                self.proj = nn.Linear(d, d, bias=False)
+                with torch.no_grad():
+                    self.proj.weight.copy_(w)
+
+            def forward(self, h, position_embeddings=None):
+                assert position_embeddings is not None
+                cos, _ = position_embeddings
+                # Assert matching dtypes (reproduces P1-4 RuntimeError if BF16/FP32 mismatch!)
+                assert h.dtype == self.proj.weight.dtype == cos.dtype
+                return (h + self.proj(h * cos),)
+
+        class _ToyBF16Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = nn.Module()
+                self.model.rotary_emb = _Rotary()
+                self.model.layers = nn.ModuleList([_AsymBlock(w_asym), _AsymBlock(w_asym)])
+
+        m_bf16 = _ToyBF16Model().to(dtype=torch.bfloat16)
+        # Exact Jacobian of block 1 is J = I + W (in fp32)
+        j_true = torch.eye(d, dtype=torch.float32) + m_bf16.model.layers[1].proj.weight.detach().float()
+        ok = pec.verify_lens_orientation_with_model({0: j_true}, m_bf16, check_layer=0, min_cos=0.5)
+        self.assertTrue(ok["passed"], f"Expected true J to pass on BF16 model: {ok}")
+        self.assertGreater(ok["cos_normal"], 0.99)
+
+        # Transposed J.T MUST FAIL on the same BF16 model!
+        bad_t = pec.verify_lens_orientation_with_model({0: j_true.T}, m_bf16, check_layer=0, min_cos=0.5)
+        self.assertFalse(bad_t["passed"], f"Expected transposed J.T to fail: {bad_t}")
 
 
 if __name__ == "__main__":

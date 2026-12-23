@@ -6,12 +6,19 @@ G=8 single-BOS vLLM BF16 rollouts (T=0.7, top_p=0.95) on all 7,000 train + 473 v
 drops all 8/8 easy prompts and 0/8 unsolved prompts, and keeps ONLY the 1..7/8 frontier prompts
 (selecting the first correct uncapped completion per prompt, equal weight 1 per prompt).
 
-Disk footprint is tiny (< 20 MB total) because failed rollouts are summarized in histogram stats
-rather than dumped raw (pass --save-raw-rollouts only if you want the full raw JSONL).
+Review fixes built in (review-fbd663c-hard-rft.md):
+  - P1-1: Streams EVERY SINGLE rollout (all 59,784 answers with tokens, extracted number, rule,
+    correct flag, gold_in_final_para) incrementally per chunk to gzip-compressed JSONL
+    (``hard_rft_raw_rollouts_{train,val}.jsonl.gz``, ~20 MB total) and mirrors after each chunk,
+    strictly BEFORE any minimum-yield assertion — zero lost work on crash or low yield!
+  - P1-2: Quantifies phrasing-vs-difficulty false negatives (``wrong_with_gold_in_final_para_rate``
+    overall, on 7/8 boundary prompts, and on 0/8 prompts) and dumps a 20-item human audit sample
+    (``hard_rft_boundary_audit.json``).
 """
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import sys
@@ -45,6 +52,8 @@ def _generate_frontier_split(
     rows: list[dict[str, Any]],
     indices: list[int],
     split_name: str,
+    raw_out_gz: Path,
+    mirror_raw_gz: Path | None,
     g_samples: int,
     min_correct: int,
     max_correct: int,
@@ -53,7 +62,7 @@ def _generate_frontier_split(
     max_tokens: int,
     seed: int,
     chunk_size: int = 1000,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, list[dict[str, Any]]]]:
     from vllm import SamplingParams
 
     sp = SamplingParams(
@@ -65,6 +74,10 @@ def _generate_frontier_split(
         seed=int(seed),
     )
 
+    raw_out_gz.parent.mkdir(parents=True, exist_ok=True)
+    if raw_out_gz.exists():
+        raw_out_gz.unlink()
+
     tokenized_rows: list[dict[str, Any]] = []
     counts: list[int] = []
     all_correct_lens: list[int] = []
@@ -72,6 +85,15 @@ def _generate_frontier_split(
     buckets: dict[str, int] = {"hard_1_3": 0, "med_4_5": 0, "near_6_7": 0}
     dropped_easy = 0
     dropped_wrong = 0
+
+    # P1-2 phrasing-vs-difficulty audit counters
+    wrong_total = 0
+    wrong_gold_in_para = 0
+    b7_wrong_total = 0
+    b7_wrong_gold_in_para = 0
+    b0_wrong_total = 0
+    b0_wrong_gold_in_para = 0
+    audit_samples: dict[str, list[dict[str, Any]]] = {"boundary_7_of_8": [], "boundary_0_of_8": []}
 
     t0 = time.time()
     for start in range(0, len(indices), chunk_size):
@@ -84,6 +106,7 @@ def _generate_frontier_split(
         outs = llm.generate(p_inputs, sp)
         pec.assert_vllm_output_single_bos(outs)
 
+        chunk_raw_lines: list[str] = []
         for i, out in zip(chunk_idx, outs):
             row = rows[i]
             cands = []
@@ -98,9 +121,59 @@ def _generate_frontier_split(
             res = pec.select_hard_rft_frontier(
                 cands, gold=row["answer"], min_correct=min_correct, max_correct=max_correct
             )
-            counts.append(int(res["n_correct"]))
+            n_ok = int(res["n_correct"])
+            counts.append(n_ok)
             all_correct_lens.extend(res["correct_lens"])
             all_wrong_lens.extend(res["wrong_lens"])
+
+            # P1-2 phrasing audit tracking
+            wrong_cands = [sc for sc in res["scored_candidates"] if not sc["correct"]]
+            for wc in wrong_cands:
+                wrong_total += 1
+                g_in = int(bool(wc["gold_in_final_para"]))
+                wrong_gold_in_para += g_in
+                if n_ok == g_samples - 1:
+                    b7_wrong_total += 1
+                    b7_wrong_gold_in_para += g_in
+                elif n_ok == 0:
+                    b0_wrong_total += 1
+                    b0_wrong_gold_in_para += g_in
+
+            if n_ok == g_samples - 1 and len(audit_samples["boundary_7_of_8"]) < 10 and wrong_cands:
+                wc0 = wrong_cands[0]
+                audit_samples["boundary_7_of_8"].append({
+                    "id": f"gsm8k:{split_name}:{i}",
+                    "gold": row["answer"].rsplit("####", 1)[-1].strip(),
+                    "extracted": wc0["extracted"],
+                    "tm_rule": wc0["tm_rule"],
+                    "gold_in_final_para": wc0["gold_in_final_para"],
+                    "wrong_tail": wc0["text"][-300:],
+                })
+            elif n_ok == 0 and len(audit_samples["boundary_0_of_8"]) < 10 and wrong_cands:
+                wc0 = wrong_cands[0]
+                audit_samples["boundary_0_of_8"].append({
+                    "id": f"gsm8k:{split_name}:{i}",
+                    "gold": row["answer"].rsplit("####", 1)[-1].strip(),
+                    "extracted": wc0["extracted"],
+                    "tm_rule": wc0["tm_rule"],
+                    "gold_in_final_para": wc0["gold_in_final_para"],
+                    "wrong_tail": wc0["text"][-300:],
+                })
+
+            raw_rec = {
+                "id": f"gsm8k:{split_name}:{i}",
+                "source_index": int(i),
+                "question": row["question"],
+                "gold": row["answer"],
+                "n_correct": n_ok,
+                "G": int(g_samples),
+                "keep": bool(res["keep"]),
+                "reason": str(res["reason"]),
+                "selected_index": res["selected"]["selected_index"] if res["selected"] else None,
+                "candidates": res["scored_candidates"],
+            }
+            chunk_raw_lines.append(json.dumps(raw_rec))
+
             if res["keep"]:
                 sel = res["selected"]
                 buckets[res["difficulty_bucket"]] += 1
@@ -112,7 +185,7 @@ def _generate_frontier_split(
                     source_index=int(i),
                     gold=row["answer"],
                 )
-                item["hard_rft_n_correct"] = int(res["n_correct"])
+                item["hard_rft_n_correct"] = n_ok
                 item["hard_rft_G"] = int(g_samples)
                 item["hard_rft_bucket"] = str(res["difficulty_bucket"])
                 item["hard_rft_selected_index"] = int(sel["selected_index"])
@@ -122,12 +195,19 @@ def _generate_frontier_split(
             else:
                 dropped_wrong += 1
 
+        # P1-1 fix: persist EVERY chunk to gzipped JSONL immediately (crash-safe!)
+        with gzip.open(str(raw_out_gz), "at", encoding="utf-8") as gzf:
+            gzf.write("\n".join(chunk_raw_lines) + "\n")
+        if mirror_raw_gz is not None:
+            pec.mirror_file_bytes(raw_out_gz, mirror_raw_gz)
+
         elapsed = time.time() - t0
         done = min(start + chunk_size, len(indices))
         eta = (elapsed / max(done, 1)) * (len(indices) - done)
         print(
             f"  [hard_rft:{split_name}] {done}/{len(indices)} prompts | kept={len(tokenized_rows)} "
-            f"(easy_drop={dropped_easy}, wrong_drop={dropped_wrong}) | elapsed={elapsed:.0f}s ETA~{eta:.0f}s",
+            f"(easy_drop={dropped_easy}, wrong_drop={dropped_wrong}) | "
+            f"7/8_gold_in_para={b7_wrong_gold_in_para}/{b7_wrong_total} | elapsed={elapsed:.0f}s ETA~{eta:.0f}s",
             flush=True,
         )
 
@@ -144,9 +224,21 @@ def _generate_frontier_split(
         "kept_mean_completion_tokens": round(
             float(np.mean([x["completion_tokens"] for x in tokenized_rows])), 2
         ) if tokenized_rows else None,
+        "phrasing_audit_p1_2": {
+            "wrong_total": int(wrong_total),
+            "wrong_with_gold_in_final_para": int(wrong_gold_in_para),
+            "wrong_with_gold_in_final_para_pct": round(100.0 * wrong_gold_in_para / max(wrong_total, 1), 2),
+            "boundary_7_of_8_wrong_total": int(b7_wrong_total),
+            "boundary_7_of_8_gold_in_final_para": int(b7_wrong_gold_in_para),
+            "boundary_7_of_8_gold_in_final_para_pct": round(100.0 * b7_wrong_gold_in_para / max(b7_wrong_total, 1), 2),
+            "boundary_0_of_8_wrong_total": int(b0_wrong_total),
+            "boundary_0_of_8_gold_in_final_para": int(b0_wrong_gold_in_para),
+            "boundary_0_of_8_gold_in_final_para_pct": round(100.0 * b0_wrong_gold_in_para / max(b0_wrong_total, 1), 2),
+        },
+        "raw_rollouts_gz": str(raw_out_gz),
         "wall_sec": round(time.time() - t0, 1),
     })
-    return tokenized_rows, yield_stats
+    return tokenized_rows, yield_stats, audit_samples
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -180,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
     val_idx = [int(i) for i in base_manifest["val_indices"]]
 
     cfg = {
-        "stage": "phase_e_prepare_hard_rft_v1_single_bos",
+        "stage": "phase_e_prepare_hard_rft_v2_raw_gz_and_audit",
         "model_rev": pec.LLAMA31_8B_REV,
         "gsm8k_rev": pec.GSM8K_REV,
         "prompt_template_sha256": tmpl_sha,
@@ -232,12 +324,14 @@ def main(argv: list[str] | None = None) -> int:
         seed=int(args.seed),
     )
 
-    tr_items, tr_stats = _generate_frontier_split(
+    tr_items, tr_stats, tr_audit = _generate_frontier_split(
         llm=llm,
         tokenizer=tokenizer,
         rows=train_rows,
         indices=train_idx,
         split_name="train",
+        raw_out_gz=args.out_dir / "hard_rft_raw_rollouts_train.jsonl.gz",
+        mirror_raw_gz=(args.mirror_dir / "hard_rft_raw_rollouts_train.jsonl.gz") if args.mirror_dir else None,
         g_samples=args.G,
         min_correct=args.min_correct,
         max_correct=args.max_correct,
@@ -247,12 +341,14 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         chunk_size=args.chunk_size,
     )
-    va_items, va_stats = _generate_frontier_split(
+    va_items, va_stats, va_audit = _generate_frontier_split(
         llm=llm,
         tokenizer=tokenizer,
         rows=train_rows,
         indices=val_idx,
         split_name="val",
+        raw_out_gz=args.out_dir / "hard_rft_raw_rollouts_val.jsonl.gz",
+        mirror_raw_gz=(args.mirror_dir / "hard_rft_raw_rollouts_val.jsonl.gz") if args.mirror_dir else None,
         g_samples=args.G,
         min_correct=args.min_correct,
         max_correct=args.max_correct,
@@ -264,16 +360,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     del llm
 
-    if len(tr_items) < 500:
-        raise AssertionError(f"Hard-RFT train frontier too small: {len(tr_items)} < 500")
-    if len(va_items) < 30:
-        raise AssertionError(f"Hard-RFT val frontier too small: {len(va_items)} < 30")
-
+    # P1-1 fix: save ALL outputs BEFORE checking minimum-yield assertions!
     pdc.write_jsonl_atomic(args.out_dir / "hard_rft_train.jsonl", tr_items)
     pdc.write_jsonl_atomic(args.out_dir / "hard_rft_val.jsonl", va_items)
     summary = {"identity_sha256": id_sha, "config": cfg, "train": tr_stats, "val": va_stats}
     pdc.write_json_atomic(args.out_dir / "config.json", cfg)
     pdc.write_json_atomic(args.out_dir / "hard_rft_data_summary.json", summary)
+    pdc.write_json_atomic(args.out_dir / "hard_rft_boundary_audit.json", {"train": tr_audit, "val": va_audit})
+    if args.mirror_dir:
+        pec.mirror_dir_bytes(args.out_dir, args.mirror_dir)
+
+    if len(tr_items) < 500:
+        raise AssertionError(f"Hard-RFT train frontier too small: {len(tr_items)} < 500 (saved to {args.out_dir})")
+    if len(va_items) < 30:
+        raise AssertionError(f"Hard-RFT val frontier too small: {len(va_items)} < 30 (saved to {args.out_dir})")
+
     pec.mark_unit_complete(
         args.out_dir,
         identity_sha256=id_sha,
@@ -285,7 +386,8 @@ def main(argv: list[str] | None = None) -> int:
         pec.upload_folder_to_hf(args.out_dir, path_in_repo=f"{pec.HF_BACKUP_PREFIX}/hard_rft/data")
     print(
         f"[DONE hard_rft data] train={len(tr_items)}/{len(train_idx)} ({tr_stats['kept_pct']}%), "
-        f"val={len(va_items)}/{len(val_idx)} ({va_stats['kept_pct']}%), buckets={tr_stats['difficulty_buckets']}",
+        f"val={len(va_items)}/{len(val_idx)} ({va_stats['kept_pct']}%), "
+        f"phrasing_audit={tr_stats['phrasing_audit_p1_2']}",
         flush=True,
     )
     return 0

@@ -388,7 +388,7 @@ def _run_pytorch_vs_vllm_parity_gate(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase E vLLM BF16 LoRA Evaluator, Parity Gate, Scout & Track 2 Gate")
-    ap.add_argument("--mode", choices=("scout", "hard_rft_gate", "gold_sparse", "gold", "k2_gate", "k2_full", "parity_gate"), required=True)
+    ap.add_argument("--mode", choices=("scout", "hard_rft_gate", "hard_rft_full", "gold_sparse", "gold", "k2_gate", "k2_full", "parity_gate"), required=True)
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
     ap.add_argument("--data-dir", type=Path, default=Path("/root/phase-e-work/data"))
     ap.add_argument("--work-root", type=Path, default=Path("/root/phase-e-work"))
@@ -404,7 +404,9 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.mode == "k2_full":
-        pec.assert_track2_gate_allows_full(args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
+        pec.assert_regime_gate_allows_full("k2", args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
+    elif args.mode == "hard_rft_full":
+        pec.assert_regime_gate_allows_full("hard_rft", args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
 
     gsm8k_path = args.data_dir / "gsm8k_test1319.jsonl"
     math500_path = args.data_dir / "math500_test.jsonl"
@@ -428,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
     regime = (
         "scout"
         if args.mode == "scout"
-        else ("hard_rft" if args.mode == "hard_rft_gate" else ("gold" if args.mode in ("gold", "gold_sparse") else "k2"))
+        else ("hard_rft" if args.mode in ("hard_rft_gate", "hard_rft_full") else ("gold" if args.mode in ("gold", "gold_sparse") else "k2"))
     )
     specs = _build_track_model_specs(
         regime,

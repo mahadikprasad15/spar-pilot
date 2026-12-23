@@ -302,6 +302,17 @@ def select_k2_first_correct(
     return None
 
 
+def _gold_in_final_paragraph(text: str, gold_frac: Any) -> bool:
+    """Check if ``gold_frac`` appears anywhere in the final non-empty paragraph (P1-2 phrasing audit)."""
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    region = paras[-1] if paras else text
+    for m in pdc._NUM_RE.findall(region):
+        val = pdc._to_frac(m)
+        if val is not None and val == gold_frac:
+            return True
+    return False
+
+
 def select_hard_rft_frontier(
     candidates: Sequence[Mapping[str, Any]],
     *,
@@ -311,6 +322,8 @@ def select_hard_rft_frontier(
 ) -> dict[str, Any]:
     """Difficulty-aware frontier filter (DART-Math / DAPO style) on G rollouts:
       - Scores ALL G candidates with gold-blind True-Math (capped -> wrong).
+      - Records per-candidate extracted value, rule, correctness, and ``gold_in_final_para``
+        (directly measuring P1-2 phrasing-vs-difficulty false negatives).
       - Drops 0/G (unsolved) and G/G (already mastered easy prompts, n_correct > max_correct).
       - Keeps ONLY 1..max_correct mixed-frontier prompts, selecting the FIRST correct uncapped
         completion (zero length cherry-picking; equal weight 1 per frontier prompt).
@@ -322,6 +335,7 @@ def select_hard_rft_frontier(
     correct_indices: list[int] = []
     correct_lens: list[int] = []
     wrong_lens: list[int] = []
+    scored_candidates: list[dict[str, Any]] = []
     first_correct_rule: str | None = None
 
     for idx, cand in enumerate(candidates):
@@ -330,10 +344,23 @@ def select_hard_rft_frontier(
         tok_len = int(cand.get("tokens", len(text.split())))
         ok = False
         rule = "capped" if capped else "empty"
+        extracted_str: str | None = None
         if not capped and text.strip():
             tm = pdc.extract_true_math_last_number(text, capped=False)
             rule = str(tm["rule"])
+            extracted_str = str(tm["extracted"]) if tm["extracted"] is not None else None
             ok = (tm["status"] == "valid" and tm["extracted"] == gold_frac)
+        gold_in_para = False if ok else (False if capped else _gold_in_final_paragraph(text, gold_frac))
+        scored_candidates.append({
+            "idx": int(idx),
+            "tokens": tok_len,
+            "capped": capped,
+            "extracted": extracted_str,
+            "tm_rule": rule,
+            "correct": bool(ok),
+            "gold_in_final_para": bool(gold_in_para),
+            "text": text,
+        })
         if ok:
             correct_indices.append(int(idx))
             correct_lens.append(tok_len)
@@ -351,6 +378,7 @@ def select_hard_rft_frontier(
             "G": g,
             "correct_lens": correct_lens,
             "wrong_lens": wrong_lens,
+            "scored_candidates": scored_candidates,
             "selected": None,
         }
     if n_ok > int(max_correct):
@@ -361,6 +389,7 @@ def select_hard_rft_frontier(
             "G": g,
             "correct_lens": correct_lens,
             "wrong_lens": wrong_lens,
+            "scored_candidates": scored_candidates,
             "selected": None,
         }
 
@@ -375,6 +404,7 @@ def select_hard_rft_frontier(
         "difficulty_bucket": bucket,
         "correct_lens": correct_lens,
         "wrong_lens": wrong_lens,
+        "scored_candidates": scored_candidates,
         "selected": {
             "selected_index": int(sel_idx),
             "text": str(sel_cand.get("text", "")),
@@ -1034,10 +1064,13 @@ def evaluate_track2_gate(
     base_correct: Sequence[int | bool],
     dense_correct: Sequence[int | bool],
     *,
-    auto_go_delta_pp: float = 1.0,
     alpha: float = 0.05,
 ) -> dict[str, Any]:
-    """Pre-specified Track 2 Sampling-SFT k=2 Go/No-Go gate vs Untuned Base (SPEC.md §4.5)."""
+    """Pre-specified Go/No-Go gate vs Untuned Base (SPEC.md §4.5; tightened per P1-3):
+      - ``AUTO_GO``: strictly requires ``delta_tm_pp > 0`` AND one-sided McNemar ``p < alpha (0.05)``.
+      - ``BORDERLINE_PAUSE``: ``delta_tm_pp > 0`` with ``p >= alpha`` (even if ``>= +1.0 pp``; pause & look).
+      - ``NO_GO``: ``delta_tm_pp <= 0``.
+    """
     if len(base_correct) != len(dense_correct) or len(base_correct) == 0:
         raise ValueError("base_correct and dense_correct must be non-empty and equal length")
     n = len(base_correct)
@@ -1053,7 +1086,7 @@ def evaluate_track2_gate(
     if delta_pp <= 0.0:
         decision = "NO_GO"
         exit_code = 0
-    elif delta_pp >= auto_go_delta_pp or p_greater < alpha:
+    elif p_greater < alpha:
         decision = "AUTO_GO"
         exit_code = 0
     else:
@@ -1072,6 +1105,43 @@ def evaluate_track2_gate(
         "decision": decision,
         "recommended_exit_code": int(exit_code),
     }
+
+
+def assert_regime_gate_allows_full(
+    regime: str,
+    work_root: str | Path,
+    mirror_root: str | Path | None = None,
+    *,
+    override_gate: bool = False,
+) -> dict[str, Any]:
+    """Enforce Go/No-Go gate for gated regimes (``k2`` or ``hard_rft``) before full sparse/control runs."""
+    if regime == "k2":
+        sub, fname = "k2", "track2_gate.json"
+    elif regime == "hard_rft":
+        sub, fname = "hard_rft", "hard_rft_gate.json"
+    else:
+        return {"decision": "UNCONDITIONAL"}
+    candidates = [Path(work_root) / sub / fname]
+    if mirror_root is not None:
+        candidates.append(Path(mirror_root) / sub / fname)
+    gate_path = next((p for p in candidates if p.is_file()), None)
+    if gate_path is None:
+        if override_gate:
+            return {"decision": "OVERRIDE_NO_FILE"}
+        raise RuntimeError(
+            f"{regime} full run refused: missing {fname} (checked {[str(c) for c in candidates]})."
+        )
+    gate = json.loads(gate_path.read_text(encoding="utf-8"))
+    decision = str(gate.get("decision", ""))
+    if decision == "AUTO_GO":
+        return gate
+    if override_gate and decision == "BORDERLINE_PAUSE":
+        return gate
+    raise RuntimeError(
+        f"{regime} full run refused by gate ({gate_path}): decision={decision!r} "
+        f"(Δ={gate.get('delta_tm_pp')} pp, p_mcnemar_gt={gate.get('p_mcnemar_greater')}). "
+        "Pass --override-k2-gate only to override BORDERLINE_PAUSE."
+    )
 
 
 # ==============================================================================
@@ -1350,8 +1420,11 @@ def verify_lens_orientation_with_model(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Verify ``J[check_layer] @ v`` vs ``J[check_layer].T @ v`` directly against the true
-    finite-difference directional derivative of the remaining decoder block(s) on ``model`` (P2-1).
+    FP32 finite-difference directional derivative of the next decoder block (P1-4 fix: copies
+    only that single layer + rotary_emb to FP32 on CPU so BF16 models never hit dtype mismatch
+    or BF16 rounding collapse).
     """
+    import copy
     import torch
 
     if check_layer not in j_by_layer:
@@ -1359,38 +1432,40 @@ def verify_lens_orientation_with_model(
     mat = pdc._to_numpy_f64(j_by_layer[check_layer])
     d = mat.shape[0]
     layers = _decoder_layers(model)
-    next_layer = layers[check_layer + 1]
-    device = next(next_layer.parameters()).device
+    # Copy ONLY the single target layer to FP32 on CPU (~1% of model memory, exact FP32 FD)
+    next_layer_f32 = copy.deepcopy(layers[check_layer + 1]).to(device="cpu", dtype=torch.float32)
+    next_layer_f32.eval()
 
     rng = np.random.default_rng(int(seed))
     h0_np = rng.normal(scale=0.5, size=(1, 4, d))
     vs = rng.normal(size=(int(n_probes), d))
     vs /= np.maximum(np.linalg.norm(vs, axis=1, keepdims=True), 1e-12)
 
-    # Build position embeddings if LlamaDecoderLayer requires them
-    pos_ids = torch.arange(4, device=device).unsqueeze(0)
+    h0 = torch.tensor(h0_np, device="cpu", dtype=torch.float32)
+    pos_ids = torch.arange(4, device="cpu").unsqueeze(0)
     rotary = getattr(getattr(model, "model", None), "rotary_emb", None)
-    pos_emb = rotary(torch.zeros((1, 4, d), device=device, dtype=torch.float32), pos_ids) if rotary is not None else None
+    pos_emb = None
+    if rotary is not None:
+        rotary_f32 = copy.deepcopy(rotary).to(device="cpu", dtype=torch.float32)
+        pe = rotary_f32(h0, pos_ids)
+        pos_emb = tuple(t.float() for t in pe) if isinstance(pe, tuple) else pe.float()
 
     def _run_layer(h_t: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():
             if pos_emb is not None:
-                out = next_layer(h_t, position_embeddings=pos_emb)
+                out = next_layer_f32(h_t, position_embeddings=pos_emb)
             else:
-                out = next_layer(h_t)
+                out = next_layer_f32(h_t)
             return out[0] if isinstance(out, tuple) else out
 
-    # Ensure layer weights in float32 temporarily only via clone or cast on CPU
-    orig_dtype = next(next_layer.parameters()).dtype
-    h0 = torch.tensor(h0_np, device=device, dtype=orig_dtype)
     cos_norm_list: list[float] = []
     cos_t_list: list[float] = []
     for k in range(int(n_probes)):
         v = vs[k]
         delta = torch.zeros_like(h0)
-        delta[0, -1, :] = torch.tensor(eps * v, device=device, dtype=orig_dtype)
-        y_plus = _run_layer(h0 + delta)[0, -1, :].float().cpu().numpy()
-        y_minus = _run_layer(h0 - delta)[0, -1, :].float().cpu().numpy()
+        delta[0, -1, :] = torch.tensor(eps * v, device="cpu", dtype=torch.float32)
+        y_plus = _run_layer(h0 + delta)[0, -1, :].double().numpy()
+        y_minus = _run_layer(h0 - delta)[0, -1, :].double().numpy()
         d_true = (y_plus - y_minus) / (2.0 * eps)
         p_norm = mat @ v
         p_t = mat.T @ v

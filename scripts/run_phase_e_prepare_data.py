@@ -349,15 +349,14 @@ def main(argv: list[str] | None = None) -> int:
             llm_engine=llm,
         )
         del llm
-        if len(k2_train) < 5500:
-            raise AssertionError(f"k=2 train yield too low: {len(k2_train)} < 5500")
-        if len(k2_val) < 370:
-            raise AssertionError(f"k=2 val yield too low: {len(k2_val)} < 370")
-
         pdc.write_jsonl_atomic(args.out_dir / "k2_raw_rollouts_train.jsonl", raw_tr)
         pdc.write_jsonl_atomic(args.out_dir / "k2_raw_rollouts_val.jsonl", raw_va)
         pdc.write_jsonl_atomic(args.out_dir / "k2_train.jsonl", k2_train)
         pdc.write_jsonl_atomic(args.out_dir / "k2_val.jsonl", k2_val)
+        if len(k2_train) < 5500:
+            raise AssertionError(f"k=2 train yield too low: {len(k2_train)} < 5500 (raw rollouts saved to {args.out_dir})")
+        if len(k2_val) < 370:
+            raise AssertionError(f"k=2 val yield too low: {len(k2_val)} < 370 (raw rollouts saved to {args.out_dir})")
         k2_stats = {
             "skipped": False,
             "train_yield": len(k2_train),

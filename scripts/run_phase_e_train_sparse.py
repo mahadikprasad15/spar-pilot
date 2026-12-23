@@ -330,7 +330,7 @@ def _run_one_seed(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase E Stages 2B & 3B: Sparse L0 discovery (s42 & s43)")
-    ap.add_argument("--regime", choices=("gold", "k2"), required=True)
+    ap.add_argument("--regime", choices=("gold", "k2", "hard_rft"), required=True)
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
     ap.add_argument("--data-dir", type=Path, default=Path("/root/phase-e-work/data"))
     ap.add_argument("--work-root", type=Path, default=Path("/root/phase-e-work"))
@@ -351,8 +351,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--upload-hf", action="store_true")
     args = ap.parse_args(argv)
 
-    if args.regime == "k2":
-        pec.assert_track2_gate_allows_full(args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
+    if args.regime in ("k2", "hard_rft"):
+        pec.assert_regime_gate_allows_full(args.regime, args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
 
     regime_dir = args.work_root / args.regime
     mirror_regime = args.mirror_root / args.regime if args.mirror_root else None
