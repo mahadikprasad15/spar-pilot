@@ -30,7 +30,7 @@ header>p{margin-top:14px;font-size:18px;color:#d3dcf3}
 .grid .c b{display:block;font:600 16px/1.25 "Red Hat Display",sans-serif;margin-bottom:3px}
 .grid .c.s-partial span,.grid .c.s-partial b{background:var(--bg);box-decoration-break:clone;-webkit-box-decoration-break:clone;padding:0 3px}.grid .c.s-partial b{display:table}
 sup{font-size:12px;line-height:0;font-weight:600;color:var(--hot-t)}
-.three{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:32px;margin-top:24px}
+.three{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:36px 64px;margin-top:24px}
 .three p{font-size:15px;color:var(--mute);margin-top:12px}
 .bar{display:grid;grid-template-columns:minmax(0,9.5em) minmax(0,1fr);gap:10px;align-items:center;margin-top:12px;font-size:14px;line-height:1.25}
 .plot{position:relative;height:26px}.plot u{position:absolute;top:-6px;bottom:-6px;width:1px;background:var(--mute)}
@@ -59,12 +59,12 @@ code{overflow-wrap:anywhere;font-size:.92em}
 <p>Read left to right: each question only makes sense once the one before it is answered. A training method with no effect has nothing to explain, and a neuron's meaning says little until it has beaten random neurons.</p>
 <div class="key" id="key"></div><div class="scroll"><div class="grid" id="grid"></div></div>
 <p id="src" style="font-size:14px"></p></section>
-<section class="tint"><h2>What training did to accuracy</h2><p>Change from the untuned model in percentage points (pp), all on one scale. Grey bars were tested and are not distinguishable from zero. The MATH-500 bars have no significance test recorded.</p><div class="three" id="bars"></div></section>
+<section class="tint"><h2>What training did to accuracy</h2><p>Change from the untuned model in percentage points (pp), all on one scale. Grey bars were tested and are not distinguishable from zero. </p><div class="three" id="bars"></div></section>
 <section><div class="split"><div><h2 id="lt"></h2><p id="lb" style="margin-top:12px;color:var(--mute)"></p></div><div id="lr"></div></div></section>
 <section class="tint"><h2>The route so far</h2><div class="lanes" id="steps"></div></section>
 <section><h2>What to run next, and what each result would decide</h2><p>My suggested order: cheapest first, then whatever unlocks the most.</p><ol class="queue" id="queue"></ol></section>
 <section class="tint"><div class="split"><div><h2>Supported now</h2><ul id="yes"></ul></div><div><h2>Not supported yet</h2><ul id="no"></ul></div></div></section>
-<section><h2>All headline results</h2><p>Blank means the number is not in the repository or the flow chart.</p><div class="scroll"><table><thead><tr><th>Model</th><th>Training problems</th><th>GSM8K</th><th>Change</th><th>Hard questions</th><th>MATH-500</th><th>Training gain</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<section><h2>All headline results</h2><p>Blank means the number has not been recorded in any source used here.</p><div class="scroll"><table><thead><tr><th>Model</th><th>Training problems</th><th>GSM8K</th><th>Change</th><th>Answer length, tokens</th><th>Hard questions</th><th>MATH-500</th><th>Training gain</th></tr></thead><tbody id="rows"></tbody></table></div></section>
 <section class="tint"><h2>Records to put right</h2><dl id="fix"></dl>
 <p style="margin-top:28px;font-size:14px">Updated <span id="upd"></span>. To change this page, edit <code>docs/tracker/tracker.json</code> and run <code>python -m docs.tracker.build</code>.</p></section>
 <script>
@@ -72,7 +72,7 @@ code{overflow-wrap:anywhere;font-size:.92em}
 const D=/*DATA*/null;
 const $=i=>document.getElementById(i),e=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const S={done:'Done',partial:'Partly done',next:'Next up',open:'Not run',gated:'Waits on a gate',skipped:'Skipped'};
-const mark=s=>s==='chart'?'<sup title="Only in Neon\'s chart">N</sup>':s==='calc'?'<sup title="Worked out here">W</sup>':'';
+const mark=s=>s==='chart'?'<sup title="Only in Neon\'s chart">N</sup>':s==='report'?'<sup title="Neon\'s results summary">R</sup>':s==='calc'?'<sup title="Worked out here">W</sup>':'';
 $('head').textContent=D.headline;$('stand').textContent=D.standfirst;$('upd').textContent=D.updated;
 $('now').innerHTML=D.now.map(n=>`<div><span>${e(n.k)}</span><b>${e(n.v)}</b><small>${e(n.d)}</small></div>`).join('');
 $('key').innerHTML=Object.keys(S).map(k=>`<span><i class="s-${k}"></i>${S[k]}</span>`).join('');
@@ -80,7 +80,7 @@ let last='';
 $('grid').innerHTML='<div class="q head"></div>'+D.rungs.map(r=>`<div class="q head"><b>${e(r.q)}</b><small>${e(r.h)}</small></div>`).join('')+D.regimes.map(g=>{
  const t=g.track!==last?`<div class="t">${e(last=g.track)}</div>`:'';
  return t+`<div class="r"><b>${e(g.name)}</b><small>${e(g.note)}</small></div>`+g.cells.map((c,i)=>`<div class="c s-${c.status}" title="${S[c.status]}" data-q="${e(D.rungs[i].q)}"><b>${e(c.v)}${mark(c.source)}</b><span>${e(c.t)}</span></div>`).join('')}).join('');
-$('src').innerHTML=`<sup>N</sup> ${e(D.sources.chart)}. <sup>W</sup> ${e(D.sources.calc)}. Unmarked: ${e(D.sources.repo.toLowerCase())}.`;
+$('src').innerHTML=`<sup>N</sup> ${e(D.sources.chart)}. <sup>R</sup> ${e(D.sources.report)}. <sup>W</sup> ${e(D.sources.calc)}. Unmarked: ${e(D.sources.repo.toLowerCase())}.`;
 const fmt=v=>(v>0?'+':v<0?'−':'')+Math.abs(v).toFixed(2).replace(/0$/,'');
 const bar=(r,lo,hi)=>{const x=v=>(v-lo)/(hi-lo)*100,z=x(0);
  if(r.v===null)return `<div class="bar"><span>${e(r.label)}</span><div class="plot"><u style="left:${z}%"></u><em style="left:calc(${z}% + 6px);color:var(--hot-t)">not run</em></div></div>`;
@@ -95,8 +95,8 @@ $('lr').innerHTML='<h3>Change from untuned, pp</h3>'+D.lesson.rows.map(r=>bar(r,
 $('steps').innerHTML=D.steps.map(l=>`<div><h3>${e(l.lane)}</h3><p>${e(l.note)}</p><ol>${l.steps.map(s=>`<li><i class="s-${s.status}"></i><b>${e(s.name)}${mark(s.source)}</b><span>${e(s.r)}</span>${s.status==='done'?'':`<em>${S[s.status]}</em>`}</li>`).join('')}</ol></div>`).join('');
 $('queue').innerHTML=D.queue.map(q=>`<li><div><h3>${e(q.n)}</h3><small>${e(q.cost)}</small></div><span><b>Why</b>${e(q.why)}</span><span><b>What it decides</b>${e(q.if)}</span></li>`).join('');
 for(const k of['yes','no'])$(k).innerHTML=D.claims[k].map(c=>`<li>${e(c)}</li>`).join('');
-const L=['Model','Training problems','GSM8K','Change','Hard questions','MATH-500','Training gain'];
-$('rows').innerHTML=D.results.map(r=>`<tr>${[r.model,r.train,r.gsm,r.delta,r.hard,r.math,r.rec].map((v,i)=>`<td data-l="${L[i]}">${e(v)}${i?'':mark(r.source)}</td>`).join('')}</tr>`).join('');
+const L=['Model','Training problems','GSM8K','Change','Answer length','Hard questions','MATH-500','Training gain'];
+$('rows').innerHTML=D.results.map(r=>`<tr>${[r.model,r.train,r.gsm,r.delta,r.len,r.hard,r.math,r.rec].map((v,i)=>`<td data-l="${L[i]}">${e(v)}${i?'':mark(r.source)}</td>`).join('')}</tr>`).join('');
 $('fix').innerHTML=D.fix.map(f=>`<div><dt>${e(f.t)}</dt><dd>${e(f.d)}</dd></div>`).join('');
 }
 </script></body></html>
