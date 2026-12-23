@@ -1,0 +1,668 @@
+"""CPU-only contract tests for Phase E (Llama-3.1-8B-Instruct full-GSM8K Gold + Gated k=2).
+
+Covers every contract in ``.scratch/phase-e-llama8b-full-gsm8k/SPEC.md`` §6:
+  1. Deterministic 7,000 / 473 split, disjointness, and zero test leakage.
+  2. Llama-3.1 tokenization: single BOS (128000), single supervised <|eot_id|> (128009),
+     exact prompt/completion boundary, loud refusal of double BOS or missing EOT.
+  3. k=2 first-correct filter (no length cherry-picking, capped rejection, empty drop).
+  4. FastRewireMLP: frozen BF16 trunk + FP32 trainables, step-0 zero-change, and
+     right-padded microbatch=4 parity vs unpadded microbatch=1 loss & gradients.
+  5. Algebraically exact RewireMLP -> Rank-1 PEFT LoRA export (exact logit parity,
+     exact row sparsity nnz(B) <= nz, exact adapter_config.json schema, optional PeftModel check).
+  6. s42 lambda band calibration (in-band keep, <6 halve once, >50 double once, s43 lock).
+  7. Track 2 k=2 Go/No-Go gate (AUTO_GO, BORDERLINE_PAUSE, NO_GO).
+  8. Content-addressed identity_sha256 resume & abort safety (P1-1 regression).
+  9. Llama-3.1 CE decomp taxonomy (<|eot_id|> in newlines_eos) + Neuronpedia J[0..30]
+     with Layer-31 identity transport, O(S,R) / C(R<-S) coverage, and write-space SVD.
+"""
+from __future__ import annotations
+
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from pilot_eval import phase_e_common as pec
+
+
+# ==============================================================================
+# Lightweight CPU Mocks (no downloads)
+# ==============================================================================
+
+class _MockLlama3Tokenizer:
+    bos_token_id = 128000
+    eos_token_id = 128009
+    pad_token_id = 128001
+    unk_token_id = -1
+
+    def __init__(self, *, double_bos_bug: bool = False, drop_eot_bug: bool = False):
+        self.double_bos_bug = double_bos_bug
+        self.drop_eot_bug = drop_eot_bug
+        self._vocab: dict[str, int] = {
+            "<|begin_of_text|>": 128000,
+            "<|end_of_text|>": 128001,
+            "<|eot_id|>": 128009,
+        }
+        self._inv: dict[int, str] = {v: k for k, v in self._vocab.items()}
+        self._next_id = 10
+
+    def _id_for(self, tok: str) -> int:
+        if tok not in self._vocab:
+            self._vocab[tok] = self._next_id
+            self._inv[self._next_id] = tok
+            self._next_id += 1
+        return self._vocab[tok]
+
+    def convert_tokens_to_ids(self, tok: str) -> int:
+        return self._vocab.get(tok, -1)
+
+    def apply_chat_template(self, msgs, *, tokenize=False, add_generation_prompt=False, **kwargs):
+        assert not tokenize
+        parts = ["<|begin_of_text|>"]
+        for m in msgs:
+            parts.append(f"<|start_header_id|>{m['role']}<|end_header_id|>\n\n{m['content']}")
+            if not (self.drop_eot_bug and m["role"] == "assistant"):
+                parts.append("<|eot_id|>")
+        if add_generation_prompt:
+            parts.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
+        return "".join(parts)
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        ids: list[int] = []
+        if add_special_tokens or self.double_bos_bug:
+            ids.append(self.bos_token_id)
+        # Split preserving special tokens verbatim
+        specials = ("<|begin_of_text|>", "<|eot_id|>", "<|end_of_text|>")
+        i = 0
+        while i < len(text):
+            matched = False
+            for sp in specials:
+                if text.startswith(sp, i):
+                    ids.append(self._vocab[sp])
+                    i += len(sp)
+                    matched = True
+                    break
+            if matched:
+                continue
+            if text[i].isspace():
+                ids.append(self._id_for(text[i]))
+                i += 1
+                continue
+            j = i + 1
+            while j < len(text) and not any(text.startswith(sp, j) for sp in specials) and not text[j].isspace():
+                j += 1
+            ids.append(self._id_for(text[i:j]))
+            i = j
+        return ids
+
+    def decode(self, token_ids, skip_special_tokens: bool = False) -> str:
+        out = []
+        for tid in token_ids:
+            s = self._inv.get(int(tid), "?")
+            if skip_special_tokens and int(tid) in (128000, 128001, 128009):
+                continue
+            out.append(s)
+        return "".join(out)
+
+
+def _make_tiny_llama_model(*, n_layers: int = 3, hidden: int = 16, inter: int = 32, vocab: int = 64, dtype=None):
+    import torch
+    from torch import nn
+    import torch.nn.functional as F
+
+    if dtype is None:
+        dtype = torch.bfloat16
+
+    class TinyMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(hidden, inter, bias=False)
+            self.up_proj = nn.Linear(hidden, inter, bias=False)
+            self.down_proj = nn.Linear(inter, hidden, bias=False)
+            self.act_fn = F.silu
+
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class TinyAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(hidden, hidden, bias=False)
+            self.k_proj = nn.Linear(hidden, hidden, bias=False)
+            self.v_proj = nn.Linear(hidden, hidden, bias=False)
+            self.o_proj = nn.Linear(hidden, hidden, bias=False)
+
+        def forward(self, x, attention_mask=None):
+            B, T, D = x.shape
+            q = self.q_proj(x)
+            k = self.k_proj(x)
+            v = self.v_proj(x)
+            scores = (q @ k.transpose(-2, -1)) / math.sqrt(D)
+            causal = torch.triu(torch.ones(T, T, device=x.device, dtype=torch.bool), diagonal=1)
+            scores = scores.masked_fill(causal.unsqueeze(0), float("-inf"))
+            if attention_mask is not None:
+                # key mask: [B, 1, T]
+                key_pad = (attention_mask == 0).unsqueeze(1)
+                scores = scores.masked_fill(key_pad, float("-inf"))
+                # avoid NaN rows when a padded query has no unmasked keys before it
+                scores = torch.where(torch.isinf(scores).all(dim=-1, keepdim=True), torch.zeros_like(scores), scores)
+            w = torch.softmax(scores.float(), dim=-1).to(x.dtype)
+            return self.o_proj(w @ v)
+
+    class TinyLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = TinyAttn()
+            self.mlp = TinyMLP()
+
+        def forward(self, x, attention_mask=None):
+            x = x + self.self_attn(x, attention_mask=attention_mask)
+            x = x + self.mlp(x)
+            return x
+
+    class TinyBackbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(vocab, hidden)
+            self.layers = nn.ModuleList([TinyLayer() for _ in range(n_layers)])
+
+        def forward(self, input_ids, attention_mask=None):
+            x = self.embed_tokens(input_ids)
+            for layer in self.layers:
+                x = layer(x, attention_mask=attention_mask)
+            return x
+
+    class TinyOutput:
+        def __init__(self, logits):
+            self.logits = logits
+
+    class TinyCausalLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = TinyBackbone()
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+        def forward(self, input_ids, attention_mask=None, use_cache=False):
+            h = self.model(input_ids, attention_mask=attention_mask)
+            return TinyOutput(self.lm_head(h))
+
+    torch.manual_seed(7)
+    m = TinyCausalLM().to(dtype=dtype)
+    return m
+
+
+# ==============================================================================
+# Contract Tests (SPEC.md §6)
+# ==============================================================================
+
+class TestPhaseEContracts(unittest.TestCase):
+    def test_1_split_7000_473_deterministic_and_disjoint(self):
+        train_a, val_a = pec.build_gsm8k_train_val_split(7473, n_train=7000, seed=2026)
+        train_b, val_b = pec.build_gsm8k_train_val_split(7473, n_train=7000, seed=2026)
+        self.assertEqual(len(train_a), 7000)
+        self.assertEqual(len(val_a), 473)
+        self.assertEqual(train_a, train_b)
+        self.assertEqual(val_a, val_b)
+        self.assertEqual(train_a, sorted(train_a))
+        self.assertEqual(val_a, sorted(val_a))
+        self.assertTrue(set(train_a).isdisjoint(val_a))
+        self.assertEqual(set(train_a) | set(val_a), set(range(7473)))
+
+        # Leakage check catches exact normalized question overlap
+        pec.assert_no_question_overlap(["What is 2 + 2?"], ["What is 3 + 3?"])
+        with self.assertRaises(AssertionError):
+            pec.assert_no_question_overlap(["What is  2 + 2? "], ["what is 2 + 2?"])
+
+    def test_2_llama3_tokenization_no_double_bos_and_single_eot(self):
+        tok = _MockLlama3Tokenizer()
+        item = pec.tokenize_llama3_sft_item(
+            tok,
+            question="Alice has 3 apples and buys 4 more. How many?",
+            target="3 + 4 = 7.\n#### 7",
+            item_id="gsm8k:train:0",
+            source_index=0,
+            gold="3 + 4 = 7.\n#### 7",
+        )
+        ids = item["input_ids"]
+        p_len = item["prompt_tokens"]
+        labels = item["labels"]
+        self.assertEqual(ids[0], 128000)
+        self.assertNotEqual(ids[1], 128000)
+        self.assertEqual(ids[-1], 128009)
+        self.assertEqual(ids[p_len:].count(128009), 1)
+        self.assertEqual(labels[:p_len], [-100] * p_len)
+        self.assertEqual(labels[p_len:], ids[p_len:])
+
+        # Double-BOS must fail loudly
+        tok_double_bos = _MockLlama3Tokenizer(double_bos_bug=True)
+        with self.assertRaises(AssertionError):
+            pec.tokenize_llama3_sft_item(
+                tok_double_bos,
+                question="Q?",
+                target="Answer 5",
+                item_id="x:0",
+                source_index=0,
+                gold="#### 5",
+            )
+
+        # Missing <|eot_id|> must fail loudly
+        tok_no_eot = _MockLlama3Tokenizer(drop_eot_bug=True)
+        with self.assertRaises(AssertionError):
+            pec.tokenize_llama3_sft_item(
+                tok_no_eot,
+                question="Q?",
+                target="Answer 5",
+                item_id="x:1",
+                source_index=1,
+                gold="#### 5",
+            )
+
+    def test_3_k2_first_correct_filter_no_length_cherry_pick(self):
+        # Completion 0 is longer but correct -> must pick completion 0 (zero length cherry-picking!)
+        pick_0 = pec.select_k2_first_correct(
+            candidates=[
+                {"text": "Step 1: 2 + 2 = 4. Step 2: Therefore the answer is 4.", "tokens": 45, "capped": False},
+                {"text": "4", "tokens": 2, "capped": False},
+            ],
+            gold="#### 4",
+        )
+        self.assertIsNotNone(pick_0)
+        self.assertEqual(pick_0["selected_index"], 0)
+
+        # Completion 0 is wrong (or capped), completion 1 is right -> picks 1
+        pick_1 = pec.select_k2_first_correct(
+            candidates=[
+                {"text": "The answer is 4", "tokens": 1024, "capped": True},
+                {"text": "2 + 2 = 4. Final answer: 4", "tokens": 12, "capped": False},
+            ],
+            gold="#### 4",
+        )
+        self.assertIsNotNone(pick_1)
+        self.assertEqual(pick_1["selected_index"], 1)
+
+        # Both wrong -> returns None
+        pick_none = pec.select_k2_first_correct(
+            candidates=[
+                {"text": "The answer is 5", "tokens": 8, "capped": False},
+                {"text": "The answer is 6", "tokens": 8, "capped": False},
+            ],
+            gold="#### 4",
+        )
+        self.assertIsNone(pick_none)
+
+    def test_4_fast_rewire_bf16_trunk_fp32_trainables_and_padding_invariance(self):
+        import torch
+
+        model = _make_tiny_llama_model(n_layers=2, hidden=16, inter=32, vocab=64, dtype=torch.bfloat16)
+        mods = pec.install_fast_rewire(model, rank=1, seed=42, mask_init=1.0)
+        self.assertEqual(len(mods), 2)
+
+        # Base params frozen in bf16; rewire params trainable in fp32
+        for name, p in model.named_parameters():
+            if pec.is_fast_rewire_parameter(name):
+                self.assertEqual(p.dtype, torch.float32)
+                self.assertTrue(p.requires_grad)
+            else:
+                self.assertEqual(p.dtype, torch.bfloat16)
+                self.assertFalse(p.requires_grad)
+
+        # Step-0 zero-change (B = 0)
+        inp = torch.tensor([[1, 5, 9, 12, 3]], dtype=torch.long)
+        with torch.no_grad():
+            y_on = model(input_ids=inp).logits
+            with pec.fast_rewire_off(model):
+                y_off = model(input_ids=inp).logits
+        self.assertTrue(torch.equal(y_on, y_off))
+
+        # Now set non-zero B and verify right-padded microbatch=4 matches unpadded microbatch=1 loss & grads
+        torch.manual_seed(11)
+        for m in mods:
+            with torch.no_grad():
+                m.rewire_B_gate.normal_(0.0, 0.1)
+                m.rewire_B_up.normal_(0.0, 0.1)
+
+        # Test in fp32 trunk to verify exact mathematical padding invariance (<1e-5)
+        model_f32 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=32, vocab=64, dtype=torch.float32)
+        mods_f32 = pec.install_fast_rewire(model_f32, rank=1, seed=42, mask_init=1.0)
+        for m in mods_f32:
+            with torch.no_grad():
+                m.rewire_B_gate.normal_(0.0, 0.1)
+                m.rewire_B_up.normal_(0.0, 0.1)
+
+        items = [
+            {"input_ids": [1, 4, 5, 6, 7], "labels": [-100, -100, 5, 6, 7]},
+            {"input_ids": [1, 8, 9, 10, 11, 12, 13, 14], "labels": [-100, -100, -100, 10, 11, 12, 13, 14]},
+            {"input_ids": [1, 2, 3, 4], "labels": [-100, 2, 3, 4]},
+            {"input_ids": [1, 15, 16, 17, 18, 19], "labels": [-100, -100, 16, 17, 18, 19]},
+        ]
+        # Unpadded microbatch=1 accumulated sum
+        total_tok = sum(sum(1 for y in it["labels"][1:] if y != -100) for it in items)
+        model_f32.zero_grad()
+        loss_mb1 = 0.0
+        for it in items:
+            ids = torch.tensor([it["input_ids"]], dtype=torch.long)
+            lbl = torch.tensor([it["labels"]], dtype=torch.long)
+            nll_sum, n_tok = pec.compute_batch_nll_sum(model_f32, ids, lbl, attention_mask=torch.ones_like(ids))
+            (nll_sum / total_tok).backward()
+            loss_mb1 += float(nll_sum.item()) / total_tok
+        grads_mb1 = {n: p.grad.detach().clone() for n, p in pec.fast_rewire_trainable_parameters(model_f32)}
+
+        # Right-padded microbatch=4
+        batch = pec.collate_right_padded(items, pad_token_id=0, pad_to_multiple_of=8)
+        model_f32.zero_grad()
+        nll_sum_4, n_tok_4 = pec.compute_batch_nll_sum(
+            model_f32, batch["input_ids"], batch["labels"], attention_mask=batch["attention_mask"]
+        )
+        self.assertEqual(n_tok_4, total_tok)
+        (nll_sum_4 / total_tok).backward()
+        loss_mb4 = float(nll_sum_4.item()) / total_tok
+        self.assertAlmostEqual(loss_mb1, loss_mb4, places=5)
+        for n, p in pec.fast_rewire_trainable_parameters(model_f32):
+            max_err = float((p.grad - grads_mb1[n]).abs().max().item())
+            self.assertLess(max_err, 1e-5, f"grad mismatch on {n}: {max_err}")
+
+    def test_5_export_rewire_to_peft_lora_exact_equivalence(self):
+        import torch
+        from safetensors.torch import load_file
+
+        for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 5e-3)):
+            model = _make_tiny_llama_model(n_layers=3, hidden=16, inter=32, vocab=64, dtype=dtype)
+            mods = pec.install_fast_rewire(model, rank=1, seed=42, mask_init=1.0)
+            torch.manual_seed(99)
+            for m in mods:
+                with torch.no_grad():
+                    m.rewire_B_gate.normal_(0.0, 0.25)
+                    m.rewire_B_up.normal_(0.0, 0.25)
+            active = {0: [2, 11], 1: [], 2: [5, 19, 30]}
+            pec.set_fast_rewire_frozen_binary_mask(model, active)
+
+            with tempfile.TemporaryDirectory() as td:
+                export_info = pec.export_rewire_to_peft_lora(
+                    model, td, base_model_name="meta-llama/Llama-3.1-8B-Instruct"
+                )
+                cfg = json.loads((Path(td) / "adapter_config.json").read_text())
+                self.assertEqual(cfg["peft_type"], "LORA")
+                self.assertEqual(cfg["r"], 1)
+                self.assertEqual(cfg["lora_alpha"], 1)
+                self.assertEqual(cfg["target_modules"], ["gate_proj", "up_proj"])
+                self.assertEqual(export_info["nz_total"], 5)
+
+                sd = load_file(str(Path(td) / "adapter_model.safetensors"))
+                # Exact row sparsity check
+                nnz_b = sum(
+                    int(torch.count_nonzero(t).item())
+                    for k, t in sd.items()
+                    if ".lora_B." in k
+                )
+                self.assertLessEqual(nnz_b, 2 * 5)
+
+                # Verify exact algebraic forward equivalence: W x + B (A x) * (alpha/r)
+                inp = torch.tensor([[1, 7, 13, 21, 33, 4]], dtype=torch.long)
+                with torch.no_grad():
+                    logits_rewire = model(input_ids=inp).logits.float()
+
+                # Verify exact algebraic forward equivalence using additive LoRA branch
+                # (exact operation executed by PEFT PeftModel & vLLM LoRA: W x + B (A x) * (alpha/r))
+                base_copy = _make_tiny_llama_model(n_layers=3, hidden=16, inter=32, vocab=64, dtype=dtype)
+                base_sd = {k: v for k, v in model.state_dict().items() if not pec.is_fast_rewire_parameter(k)}
+                base_copy.load_state_dict(base_sd, strict=True)
+
+                class _LoraLinear(torch.nn.Module):
+                    def __init__(self, base_linear, a_w, b_w):
+                        super().__init__()
+                        self.base_linear = base_linear
+                        self.a_w = a_w
+                        self.b_w = b_w
+
+                    def forward(self, x):
+                        out = self.base_linear(x)
+                        delta = (x.float() @ self.a_w.T) @ self.b_w.T
+                        return out + delta.to(out.dtype)
+
+                for l_idx, layer in enumerate(base_copy.model.layers):
+                    for part in ("gate", "up"):
+                        proj = getattr(layer.mlp, f"{part}_proj")
+                        a = sd[f"base_model.model.model.layers.{l_idx}.mlp.{part}_proj.lora_A.weight"].float()
+                        b = sd[f"base_model.model.model.layers.{l_idx}.mlp.{part}_proj.lora_B.weight"].float()
+                        setattr(layer.mlp, f"{part}_proj", _LoraLinear(proj, a, b))
+
+                with torch.no_grad():
+                    logits_lora = base_copy(input_ids=inp).logits.float()
+
+                max_diff = float((logits_rewire - logits_lora).abs().max().item())
+                self.assertLess(max_diff, tol, f"dtype={dtype}: max_diff={max_diff} >= {tol}")
+
+    def test_6_lambda_band_calibration_and_s43_lock(self):
+        lam0 = pec.headroom_scaled_lambda(delta_ce_dense=0.1777)
+        self.assertAlmostEqual(lam0, 6e-4, places=8)
+
+        # In band -> keep
+        d_ok = pec.decide_lambda_calibration(lam0, nz=14, val_ce_recovery=0.91)
+        self.assertEqual(d_ok["action"], "accept")
+        self.assertAlmostEqual(d_ok["next_lambda"], lam0)
+
+        # Too sparse (nz < 6) -> halve once
+        d_lo = pec.decide_lambda_calibration(lam0, nz=3, val_ce_recovery=0.82)
+        self.assertEqual(d_lo["action"], "halve")
+        self.assertAlmostEqual(d_lo["next_lambda"], 0.5 * lam0)
+
+        # Low recovery (< 0.75) -> halve once
+        d_rec = pec.decide_lambda_calibration(lam0, nz=10, val_ce_recovery=0.68)
+        self.assertEqual(d_rec["action"], "halve")
+        self.assertAlmostEqual(d_rec["next_lambda"], 0.5 * lam0)
+
+        # Too dense (nz > 50) -> double once
+        d_hi = pec.decide_lambda_calibration(lam0, nz=72, val_ce_recovery=0.97)
+        self.assertEqual(d_hi["action"], "double")
+        self.assertAlmostEqual(d_hi["next_lambda"], 2.0 * lam0)
+
+    def test_7_track2_go_nogo_gate_decisions(self):
+        # Case A: >= +1.0 pp -> AUTO_GO
+        g1 = pec.evaluate_track2_gate(
+            base_correct=[1] * 770 + [0] * 230,
+            dense_correct=[1] * 770 + [1] * 15 + [0] * 215,
+        )
+        self.assertEqual(g1["decision"], "AUTO_GO")
+
+        # Case B: +0.6 pp with strong paired McNemar p < 0.05 (b=8, c=0 -> p=1/256) -> AUTO_GO
+        g2 = pec.evaluate_track2_gate(
+            base_correct=[1] * 992 + [0] * 8,
+            dense_correct=[1] * 1000,
+        )
+        self.assertEqual(g2["decision"], "AUTO_GO")
+        self.assertLess(g2["p_mcnemar_greater"], 0.05)
+
+        # Case C: +0.3 pp with noisy flips (b=23, c=20 -> p ~ 0.38) -> BORDERLINE_PAUSE
+        g3 = pec.evaluate_track2_gate(
+            base_correct=[1] * 750 + [1] * 20 + [0] * 23 + [0] * 207,
+            dense_correct=[1] * 750 + [0] * 20 + [1] * 23 + [0] * 207,
+        )
+        self.assertEqual(g3["decision"], "BORDERLINE_PAUSE")
+
+        # Case D: <= 0 pp -> NO_GO
+        g4 = pec.evaluate_track2_gate(
+            base_correct=[1] * 770 + [0] * 230,
+            dense_correct=[1] * 768 + [0] * 232,
+        )
+        self.assertEqual(g4["decision"], "NO_GO")
+
+    def test_8_identity_sha256_resume_and_abort_safety(self):
+        with tempfile.TemporaryDirectory() as td:
+            unit_dir = Path(td) / "dense_gold"
+            id_a = pec.compute_identity_sha256({"model_rev": "abc", "max_tokens": 1024, "ckpt": "h1"})
+            id_b = pec.compute_identity_sha256({"model_rev": "abc", "max_tokens": 1536, "ckpt": "h1"})
+            self.assertNotEqual(id_a, id_b)
+
+            # Complete unit under id_a -> resumable under id_a, NOT under id_b
+            pec.mark_unit_complete(unit_dir, identity_sha256=id_a, payload={"n": 1319})
+            self.assertTrue(pec.is_unit_complete(unit_dir, expected_identity_sha256=id_a, required_n=1319))
+            self.assertFalse(pec.is_unit_complete(unit_dir, expected_identity_sha256=id_b, required_n=1319))
+            self.assertFalse(pec.is_unit_complete(unit_dir, expected_identity_sha256=id_a, required_n=500))
+
+            # Unlink before re-run; simulated abort leaves unit incomplete
+            pec.invalidate_unit_completion(unit_dir)
+            self.assertFalse(pec.is_unit_complete(unit_dir, expected_identity_sha256=id_a, required_n=1319))
+
+    def test_9_llama3_ce_decomp_taxonomy_and_l31_lens_boundary(self):
+        from pilot_eval import phase_d_common as pdc
+
+        # Verify <|eot_id|> (128009) lands in newlines_eos & formatting_delim
+        tids = [10, 11, 12, 128009]
+        tstrs = ["Therefore", " 42", ".", "<|eot_id|>"]
+        tags = pdc.classify_response_tokens(tids, tstrs, special_ids=pec.LLAMA3_SPECIAL_IDS)
+        self.assertEqual(tags[-1]["fine"], "newlines_eos")
+        self.assertEqual(tags[-1]["coarse"], "formatting_delim")
+
+        # Verify Neuronpedia J[0..30] + Layer 31 identity transport, O(S,R), C(R<-S), and SVD
+        rng = np.random.default_rng(123)
+        d = 12
+        downs = {0: rng.normal(size=(d, 8)), 31: rng.normal(size=(d, 8))}
+        # Orthogonal J[0]; Layer 31 absent -> must use identity I_d
+        q0, _ = np.linalg.qr(rng.normal(size=(d, d)))
+        j_map = {0: q0}
+
+        s_set = [{"layer": 0, "idx": 1}, {"layer": 31, "idx": 3}]
+        r_same = [{"layer": 0, "idx": 1}, {"layer": 31, "idx": 3}]
+        cov_self = pec.compute_subspace_coverage_and_overlap(
+            s_set, r_same, downs, j_by_layer=j_map, final_layer=31
+        )
+        self.assertAlmostEqual(cov_self["overlap_O_S_R"], 1.0, places=5)
+        self.assertAlmostEqual(cov_self["energy_coverage_C_R_from_S"], 1.0, places=5)
+
+        # Write-space SVD returns orthonormal top-k directions with finite explained variance sum <= 1
+        svd_res = pec.compute_write_space_svd(s_set, downs, j_by_layer=j_map, final_layer=31, top_k=2)
+        self.assertEqual(svd_res["vectors"].shape, (2, d))
+        self.assertLessEqual(sum(svd_res["explained_variance_ratio"]), 1.0 + 1e-6)
+        self.assertGreater(svd_res["participation_ratio"], 0.99)
+
+    def test_10_real_sparse_l0_loop_freeze_polish_and_lora_export(self):
+        import torch
+        from scripts import run_phase_e_train_sparse as ts
+
+        model = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.bfloat16)
+        pec.install_fast_rewire(model, rank=1, seed=42, mask_init=1.0)
+        items = [
+            {"input_ids": [1, 4, 5, 6, 7, 8], "labels": [-100, -100, 5, 6, 7, 8]},
+            {"input_ids": [1, 9, 10, 11, 12], "labels": [-100, -100, 10, 11, 12]},
+            {"input_ids": [1, 13, 14, 15, 16, 17, 18], "labels": [-100, -100, -100, 15, 16, 17, 18]},
+            {"input_ids": [1, 2, 3, 4, 5], "labels": [-100, 2, 3, 4, 5]},
+        ]
+        res = ts.run_sparse_l0_loop(
+            model,
+            train_items=items,
+            val_items=items[:2],
+            l0_lambda=1e-3,
+            total_steps=4,
+            freeze_after_step=2,
+            warmup_steps=1,
+            microbatch=2,
+            grad_accum=2,
+            read_lr=3e-3,
+            mask_lr=0.10,
+            pad_token_id=0,
+            eval_batch_size=2,
+        )
+        self.assertEqual(res["hardening"]["freeze_step"], 2)
+        self.assertIn("val_ce_before", res["hardening"])
+        self.assertIn("val_ce_after", res["hardening"])
+        # Verify frozen masks export cleanly to Rank-1 PEFT LoRA
+        with tempfile.TemporaryDirectory() as td:
+            exp = pec.export_rewire_to_peft_lora(model, td)
+            self.assertEqual(exp["nz_total"], res["nz_final"])
+
+    def test_11_real_frozen_mask_control_loop_keeps_inactive_rows_zero(self):
+        import torch
+        from scripts import run_phase_e_train_controls as tc
+
+        model = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.bfloat16)
+        pec.install_fast_rewire(model, rank=1, seed=42, mask_init=1.0)
+        active = {0: [3, 9], 1: [5]}
+        items = [
+            {"input_ids": [1, 4, 5, 6, 7, 8], "labels": [-100, -100, 5, 6, 7, 8]},
+            {"input_ids": [1, 9, 10, 11, 12], "labels": [-100, -100, 10, 11, 12]},
+            {"input_ids": [1, 13, 14, 15, 16, 17, 18], "labels": [-100, -100, -100, 15, 16, 17, 18]},
+            {"input_ids": [1, 2, 3, 4, 5], "labels": [-100, 2, 3, 4, 5]},
+        ]
+        res = tc.run_frozen_mask_loop(
+            model,
+            active_by_layer=active,
+            train_items=items,
+            val_items=items[:2],
+            read_seed=1500,
+            data_seed=42,
+            total_steps=3,
+            warmup_steps=1,
+            microbatch=2,
+            grad_accum=2,
+            read_lr=3e-3,
+            pad_token_id=0,
+            eval_batch_size=2,
+        )
+        self.assertEqual(res["total_steps"], 3)
+        # Verify EVERY inactive row of rewire_B_{gate,up} remained exact 0.0
+        for mod in pec.fast_rewire_modules(model):
+            allowed = set(active[mod.layer])
+            for part in ("gate", "up"):
+                b = getattr(mod, f"rewire_B_{part}").detach().cpu()
+                for row_i in range(b.shape[0]):
+                    if row_i not in allowed:
+                        self.assertEqual(float(b[row_i].abs().max().item()), 0.0)
+
+    def test_12_real_dense_loop_and_pod_wipe_mirror_restore(self):
+        import torch
+        from scripts import run_phase_e_train_dense as td_mod
+
+        # 1. Real dense training loop on tiny CPU model (fp32 params trainable)
+        model = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+        items = [
+            {"input_ids": [1, 4, 5, 6, 7, 8], "labels": [-100, -100, 5, 6, 7, 8]},
+            {"input_ids": [1, 9, 10, 11, 12], "labels": [-100, -100, 10, 11, 12]},
+            {"input_ids": [1, 13, 14, 15, 16, 17, 18], "labels": [-100, -100, -100, 15, 16, 17, 18]},
+            {"input_ids": [1, 2, 3, 4, 5], "labels": [-100, 2, 3, 4, 5]},
+        ]
+        res = td_mod.run_dense_training_loop(
+            model,
+            train_items=items,
+            val_items=items[:2],
+            epochs=2.0,
+            microbatch=2,
+            grad_accum=2,
+            lr=1e-3,
+            min_lr_ratio=0.1,
+            warmup_steps=1,
+            seed=42,
+            pad_token_id=0,
+            eval_batch_size=2,
+            base_val_ce=4.2,
+        )
+        self.assertEqual(res["total_steps"], 2)
+        self.assertGreaterEqual(len(res["val_curve"]), 2)
+
+        # 2. Pod-wipe mirror restore
+        with tempfile.TemporaryDirectory() as td:
+            local_u = Path(td) / "local_nvme" / "unit"
+            mirror_u = Path(td) / "workspace_mirror" / "unit"
+            id_sha = pec.compute_identity_sha256({"k": "v"})
+            (mirror_u).mkdir(parents=True)
+            (mirror_u / "payload.txt").write_text("saved-on-volume")
+            pec.mark_unit_complete(mirror_u, identity_sha256=id_sha, payload={"n": 1319})
+
+            # Local NVMe is empty -> restores seamlessly from mirror
+            restored = pec.restore_from_mirror_if_needed(
+                local_u, mirror_u, expected_identity_sha256=id_sha, required_n=1319
+            )
+            self.assertTrue(restored)
+            self.assertEqual((local_u / "payload.txt").read_text(), "saved-on-volume")
+            self.assertTrue(pec.is_unit_complete(local_u, expected_identity_sha256=id_sha, required_n=1319))
+
+
+if __name__ == "__main__":
+    unittest.main()

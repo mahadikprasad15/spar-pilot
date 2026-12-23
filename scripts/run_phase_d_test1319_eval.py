@@ -605,6 +605,13 @@ def _summarize_group_stats(
         if expected_n is not None and (s.get("n") != expected_n or len(per_item) != expected_n):
             skipped_stale[m["name"]] = f"n={s.get('n')} (per_item={len(per_item)}) != expected {expected_n}"
             continue
+        if (s.get("stage3_c150_parity") or {}).get("status") == "drift_abort":
+            skipped_stale[m["name"]] = "stage3_c150_parity drift_abort"
+            continue
+        exp_isha = m.get("identity_sha256")
+        if exp_isha and s.get("identity_sha256") and s.get("identity_sha256") != exp_isha:
+            skipped_stale[m["name"]] = f"summary identity_sha256 mismatch ({str(s.get('identity_sha256'))[:8]} != {exp_isha[:8]})"
+            continue
         if expected_qids_sha256 is not None:
             cfg_p = out_dir / m["name"] / "config.json"
             if cfg_p.is_file():
@@ -744,12 +751,21 @@ def _check_resume_match(
     try:
         s = json.loads(sum_p.read_text(encoding="utf-8"))
         saved_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+        done = json.loads(done_p.read_text(encoding="utf-8"))
     except Exception as exc:
         return False, f"unreadable JSON ({exc})", None
+    if done.get("complete") is not True:
+        return False, "complete.json is not complete=True", None
     if s.get("n") != expected_n or len(s.get("per_item", [])) != expected_n:
         return False, f"n={s.get('n')} != requested n={expected_n}", None
     if saved_cfg.get("identity_sha256") != expected_identity_sha256:
-        return False, "identity_sha256 changed (checkpoint, cap, batch_size, prompt, or questions)", None
+        return False, "config.json identity_sha256 changed", None
+    if s.get("identity_sha256") != expected_identity_sha256:
+        return False, "summary.json identity_sha256 mismatch (interrupted re-run or stale summary)", None
+    if done.get("identity_sha256") != expected_identity_sha256:
+        return False, "complete.json identity_sha256 mismatch", None
+    if (s.get("stage3_c150_parity") or {}).get("status") == "drift_abort":
+        return False, "previous run aborted on stage3_c150_parity drift_abort", None
     return True, "exact identity match", s
 
 
@@ -925,6 +941,7 @@ def main() -> int:
             continue
         if done_p.exists():
             print(f"[{idx}/{len(models)}] RE-RUN ({reason}): {m['name']}")
+            done_p.unlink()
 
         m_dir.mkdir(parents=True, exist_ok=True)
         pdc.write_json_atomic(
@@ -1018,6 +1035,12 @@ def main() -> int:
             any_scorer_fail = True
 
         pdc.write_json_atomic(sum_p, res)
+        if drift_abort is not None:
+            # Write summary.json for post-mortem inspection, NEVER write complete.json, and abort immediately.
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            raise RuntimeError(drift_abort)
+
         pdc.write_json_atomic(
             done_p,
             {
@@ -1048,8 +1071,6 @@ def main() -> int:
         pdc.write_json_atomic(out_dir / "test1319_summary.json", roll)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        if drift_abort is not None:
-            raise RuntimeError(drift_abort)
 
     roll = _summarize_group_stats(
         out_dir, models,

@@ -1,0 +1,209 @@
+# Phase E Technical Specification — Llama-3.1-8B-Instruct Full-GSM8K Sparse Rewiring (Gold + Gated `k=2`)
+
+**Date:** 2026-12-23  
+**Companion Design Doc:** [DESIGN.md](./DESIGN.md)  
+**Branch:** `sparse-rewiring/phase-e`  
+**Output Root (RunPod Volume):** `/workspace/neuron-audit/c-attribution/phase-e/`  
+**HF Backup Repo:** `Prasadmahadik/spar-sparse-rewiring-artifacts` (prefix `phase-e/`)  
+**Local NVMe Work Root:** `/root/phase-e-work/` (never put caches or clones on `/workspace`)
+
+---
+
+## 1. Pinned Inputs, Prompt Template & Split Locks
+
+Every script MUST verify these exact pins before starting work and record them in every `config.json`:
+
+| Asset | Repo / Source | Exact Pinned Revision / Identity |
+|---|---|---|
+| Base Model | `meta-llama/Llama-3.1-8B-Instruct` | `0e9e39f249a16976918f6564b8830bc894c89659` (`32` layers, `d=4096`, `n=14336`, `N=458,752`) |
+| GSM8K Dataset | `openai/gsm8k` | `740312add88f781978c0658806c59bc2815b9866` (`main/train-00000-of-00001.parquet` `7,473` rows, `main/test-00000-of-00001.parquet` `1,319` rows) |
+| MATH-500 OOD | `HuggingFaceH4/MATH-500` | `6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be` (`test.jsonl`, `500` rows) |
+| Neuronpedia J-Lens | `neuronpedia/jacobian-lens` | `llama3.1-8b-it/jlens/Salesforce-wikitext/Llama-3.1-8B-Instruct_jacobian_lens.pt` (`31 × [4096, 4096]` FP16) |
+| Neuronpedia R-Lens | `neuronpedia/jacobian-lens` | `llama3.1-8b-it/rlens/Salesforce-wikitext/Llama-3.1-8B-Instruct_rlens.pt` (`31 × [4096, 4096]` FP16) |
+| Prompt Template | `render_chat_prompt` (`run_phase_e_headroom_probe.py`) | `system="You are a helpful assistant."`, `user="Solve this math problem step by step.\n\n{question}"`, `prompt_template_sha256 == "66f595512096d413f9dca7a049e1e43fd7e39cd0bf7252159df43f0f6a2d5c31"` |
+| Special Token IDs | Llama-3.1 tokenizer | `bos_token_id = 128000`, `eot_token_id = 128009`, `stop_token_ids = [128001, 128009]` |
+| Step 0 Base Anchor | `headroom_probe_summary.json` | `test-1319 TM = 0.770281` (`1016/1319`), `v3 = 0.733131`, `len = 241.8`, `MATH-500 = 0.4380` (`219/500`) |
+
+### 1.1 Deterministic `7,000 / 473` Train/Val Split Contract
+- Take all `7,473` rows of pinned `openai/gsm8k` `train` split (`index = 0..7472`).
+- Shuffle indices with `random.Random(2026).shuffle(indices)`.
+- **`train_indices = sorted(indices[:7000])`** (`7,000` rows), **`val_indices = sorted(indices[7000:])`** (`473` rows).
+- **Hard assertions:**
+  - `len(train_indices) == 7000`, `len(val_indices) == 473`, `set(train_indices).isdisjoint(val_indices)`.
+  - Zero normalized question-text overlap between `train ∪ val` and `test-1319`.
+  - Persist `split_manifest.json` containing `train_indices`, `val_indices`, and SHA-256 digests of the serialized train/val/test JSONLs.
+
+### 1.2 Llama-3.1 Tokenization & Completion-Only Supervision Contract
+For every training/validation item `(question, target_text)`:
+1. Render `prompt = render_chat_prompt(tok, GSM8K_USER_TEMPLATE.format(question=question))`.
+2. Render `full = tok.apply_chat_template([{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}, {"role": "user", "content": ...}, {"role": "assistant", "content": target_text}], tokenize=False, add_generation_prompt=False)`.
+3. Encode BOTH with **`add_special_tokens=False`** (MANDATORY: `apply_chat_template` already prepends `<|begin_of_text|>`).
+4. **Hard assertions on 100% of items (zero silent drops):**
+   - `tokens[0] == 128000` and `tokens[1] != 128000` (forbids double BOS!).
+   - `tokens[:len(prefix)] == prefix` (exact prompt/completion boundary!).
+   - `tokens[-1] == 128009` (`<|eot_id|>`) and `tokens[len(prefix):].count(128009) == 1`.
+   - `labels == [-100] * len(prefix) + tokens[len(prefix):]` (completion-only loss, including the single supervised `<|eot_id|>`).
+   - `len(tokens) <= 2048` (no truncation allowed; assert `max_len <= 2048`).
+
+---
+
+## 2. Module & Script Layout (`spar-pilot`)
+
+All sealed Phase A–C modules (`rewire_module.py`, `sft.py`, `sparse_rewiring_plan.py`) remain **100% unmodified**. Phase E adds:
+
+| File | Responsibility |
+|---|---|
+| `pilot_eval/phase_e_common.py` | `FastRewireMLP` (BF16 base + FP32 `rewire_A/B/log_alpha`), `export_rewire_to_peft_lora`, dynamic right-padded collator, `SharedMaskCache` for microbatches, deterministic `full_order` builder, `identity_sha256` content-addressed resume helpers, Neuronpedia `J/R-Lens` loader + orientation verifier + `O(S,R)` / `C(R←S)` / SVD math, safe `/workspace` byte-copy (`shutil.copyfile`). |
+| `scripts/run_phase_e_prepare_data.py` | Stage 1: Builds locked `7,000/473` split, tokenizes Gold train/val, generates `k=2` vLLM BF16 rollouts (`T=0.7`, `top_p=0.95`, `seed=2026`, `max_new_tokens=1024`) on all `7,473` rows, applies `True-Math` first-correct filter, saves `gold_{train,val}.jsonl` and `k2_{train,val}.jsonl` + `data_manifest.json`. |
+| `scripts/run_phase_e_train_dense.py` | Stages 2A & 3A: Trains Rank-1 Dense LoRA (`gold` or `k2`) in BF16 trunk + FP32 LoRA with SDPA & grad-ckpt; evaluates `val473` CE every `0.5` epochs; saves PEFT adapter + `config.json` + `steps.jsonl` + `val_ce_curve.json` + `complete.json`. |
+| `scripts/run_phase_e_train_sparse.py` | Stages 2B & 3B: Trains Sparse $L_0$ `FastRewireMLP` (`s42`, `s43`) with headroom-scaled $\lambda$ + `s42` band-check rule (`6 ≤ nz ≤ 50`), freeze at `step=960` (`hardening.json`), polish `961..1024`, exports algebraically exact Rank-1 PEFT LoRA (`lora_export/`), saves `rewire_state.safetensors`, `survivors.json`, `steps.jsonl`, `config.json`, `complete.json`. |
+| `scripts/run_phase_e_train_controls.py` | Stages 2C & 3C: Trains `2× Arm B Reset-L₀` (`s42`, `s43`) + `8× Arm C Random LNM` (`m0..m7`) with frozen binary masks (`λ=0`, `z_j=1`), writes `timing_projection.json` after Reset-L₀ `s42`, exports each checkpoint's exact Rank-1 PEFT LoRA (`lora_export/`). |
+| `scripts/run_phase_e_vllm_eval.py` | Stages 2D, 3A-gate & 3D: Runs a single persistent vLLM BF16 engine (`enable_lora=True`, `max_lora_rank=1`) across `base`, `dense`, `sparse_l0`, `reset_l0`, and `random_lnm` on `test-1319` + `MATH-500`, runs the 150-Q PyTorch-vs-vLLM parity gate, and enforces Track 2's Go/No-Go gate (`track2_gate.json`). |
+| `scripts/run_phase_e_analyze.py` | Stages 2D & 3D Analysis: (1) `val473` Per-Token CE Decomposition (3 coarse + 6 fine + `post_equals_digit` + 1st-vs-2nd `<<`), (2) CPU Exp A/B/C via `analyze_test1319_behavior.py` + `MATH-500` L1–L5 breakdown, (3) Neuronpedia `J/R-Lens` 18-probe decoding, 1,000-draw real-neuron null, `O(S,R)` / `C(R←S)` energy coverage, and write-space SVD. |
+| `scripts/run_phase_e_track.sh` | Clean operator shell driver (`NO_STOP=1` default, `--track gold|k2_gate|k2_full`, HF upload after each stage, zero bare `set -e` in interactive snippets). |
+| `tests/test_phase_e_contracts.py` | Full CPU-only unit test suite run before touching any GPU. |
+
+---
+
+## 3. Mathematical & Implementation Contracts
+
+### 3.1 `FastRewireMLP` (BF16 Frozen Trunk + FP32 Trainables)
+- Wraps each Llama-3.1 `LlamaMLP` (`gate_proj`, `up_proj`, `down_proj`, `act_fn`, zero bias).
+- Base weights stay frozen in `torch.bfloat16` (`requires_grad=False`).
+- Trainable parameters (`dtype=torch.float32`, `requires_grad=True`):
+  - `rewire_A_gate`, `rewire_A_up`: shape `[1, 4096]`, initialized from CPU `torch.Generator().manual_seed(seed + layer)` as `N(0, 1) / sqrt(4096)` (gate drawn first, then up).
+  - `rewire_B_gate`, `rewire_B_up`: shape `[14336, 1]`, initialized to exact `0.0`.
+  - `rewire_log_alpha`: shape `[14336]`, initialized to `1.0`.
+- Forward pass:
+  ```python
+  gate = self.gate_proj(x)
+  up = self.up_proj(x)
+  if self.enabled:
+      x_f32 = x.float()
+      z = self.gate_values().float()  # [n]
+      d_gate = z * ((x_f32 @ self.rewire_A_gate.T) @ self.rewire_B_gate.T)
+      d_up   = z * ((x_f32 @ self.rewire_A_up.T)   @ self.rewire_B_up.T)
+      gate = gate + d_gate.to(gate.dtype)
+      up   = up   + d_up.to(up.dtype)
+  return self.down_proj(self.act_fn(gate) * up)
+  ```
+- **Hard-Concrete constants (identical to Phases A–D):** `beta = 2/3`, `gamma = -0.1`, `zeta = 1.1`, `log_alpha_init = 1.0`, freeze rule `z_det > 0` (`log_alpha > -ln(11)` → `+20.0`, else `-20.0`).
+- **Padding invariance contract:** Dynamic right-padding to longest sequence in microbatch (`microbatch = 4`, padded to multiple of 8, `attention_mask` 1 on real tokens and 0 on pad, `labels = -100` on pad). Loss per optimizer step uses **exact step-token denominator** (`sum_tokens_in_step(nll) / total_supervised_tokens_in_step`), independent of microbatch grouping.
+
+### 3.2 Algebraically Exact `RewireMLP → Rank-1 PEFT LoRA` Export (`export_rewire_to_peft_lora`)
+Given a frozen binary `FastRewireMLP` checkpoint (`log_alpha ∈ {+20, -20}`, deterministic gate $z \in \{0, 1\}^{14336}$):
+- For every layer `l ∈ 0..31` and `part ∈ {gate, up}`:
+  - `lora_A` key: `base_model.model.model.layers.{l}.mlp.{part}_proj.lora_A.weight` = `rewire_A_{part}` (`shape [1, 4096]`, stored in `bfloat16` or `float32` safetensors; store in **`float32`** so PEFT/vLLM casts cleanly without double rounding!).
+  - `lora_B` key: `base_model.model.model.layers.{l}.mlp.{part}_proj.lora_B.weight` = `(z.unsqueeze(1) * rewire_B_{part})` (`shape [14336, 1]`, exact `0.0` on all `14,336 - k_l` inactive rows!).
+- `adapter_config.json`:
+  ```json
+  {
+    "peft_type": "LORA",
+    "task_type": "CAUSAL_LM",
+    "base_model_name_or_path": "meta-llama/Llama-3.1-8B-Instruct",
+    "r": 1,
+    "lora_alpha": 1,
+    "lora_dropout": 0.0,
+    "bias": "none",
+    "target_modules": ["gate_proj", "up_proj"],
+    "inference_mode": true
+  }
+  ```
+- **Hard verification contract:**
+  1. `count_nonzero(lora_B) <= 2 * nz` (exact row sparsity preserved).
+  2. CPU unit test on toy Llama model: `max|logits_fast_rewire - logits_peft_lora| < 1e-5` (FP32) and `< 5e-3` (BF16).
+  3. **GPU PyTorch-vs-vLLM Parity Gate:** On the first `150` `test-1319` questions (`seed=0` fixed slice `0..149`), evaluate `dense_gold` and `gold_sparse_s42` with BOTH PyTorch BF16 (`FastRewireMLP` / `PeftModel`) and vLLM BF16 (`LoRARequest`). Assert `|acc_vllm - acc_pt| <= 0.015` (`1.5 pp`) and `|mean_len_vllm - mean_len_pt| <= 8.0` tokens. Log `parity_gate.json`; abort if violated!
+
+---
+
+## 4. Stage-by-Stage Training & Gating Specifications
+
+### 4.1 Stage 1 — Data Prep & `k=2` Rollout Generation (`run_phase_e_prepare_data.py`)
+- **Gold Targets:** Exact raw GSM8K `answer` strings for `train_indices` (`7,000`) and `val_indices` (`473`).
+- **`k=2` Rollouts (vLLM BF16):**
+  - `SamplingParams(n=2, temperature=0.7, top_p=0.95, max_tokens=1024, stop_token_ids=[128001, 128009], seed=2026)`.
+  - Run on all `7,000` train prompts and `473` val prompts (`14,946` completions total; `~5.5 min` on H100/A100).
+  - **First-correct deterministic filter:** Score both completions with `True-Math` (`extract_true_math_last_number`, `capped = (len_tok >= 1024)`). If completion `0` is correct and uncapped, select `0`; else if completion `1` is correct and uncapped, select `1`; else drop prompt. (Zero length cherry-picking; exact parity with Qwen2.5 `k=2`!).
+  - Assert train yield `>= 5,500` (`~6,230` expected from `89.03%` `pass@2`) and val yield `>= 370` (`~421` expected).
+  - Save full raw rollouts (`k2_raw_rollouts_{train,val}.jsonl`) plus tokenized supervised files (`gold_{train,val}.jsonl`, `k2_{train,val}.jsonl`) and `data_manifest.json` (with SHA-256 of every file).
+
+### 4.2 Stages 2A & 3A — Dense LoRA (`run_phase_e_train_dense.py`)
+- **Architecture:** PEFT `LoraConfig(r=1, lora_alpha=1, lora_dropout=0.0, bias="none", target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"])`.
+- **Precision:** Base frozen `torch.bfloat16`; LoRA `A/B` trainable `torch.float32`; `attn_implementation="sdpa"`; `gradient_checkpointing=True` (`use_reentrant=False`).
+- **Schedule:** `2` full epochs (`875` steps for `7,000` Gold; `floor(2 * N_k2 / 16)` ≈ `778` steps for `k=2`), `microbatch = 4`, `grad_accum = 4` (`B_eff = 16`), `AdamW(lr=1e-4, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)`, `max_grad_norm = 1.0`, linear warmup `20` steps + cosine decay to `1e-5`, deterministic epoch shuffle (`seed = 42`).
+- **Validation Logging:** Evaluate `val473` (or `k2_val`) completion-only CE in FP32 logits (`logits.float()`) at epochs `0.0` (exact Base CE), `0.5`, `1.0`, `1.5`, `2.0`. Always export the **final 2-epoch adapter** (zero val-set early-stopping bias) and record `val_ce_base`, `val_ce_dense`, and `delta_ce_dense = val_ce_base - val_ce_dense`.
+
+### 4.3 Stages 2B & 3B — Sparse $L_0$ Discovery (`run_phase_e_train_sparse.py`)
+- **Seeds:** `s42` (`seed=42`, `mask_noise_seed=1042`) and `s43` (`seed=43`, `mask_noise_seed=1043`).
+- **Hyperparameters:**
+  - `rank = 1`, `microbatch = 4`, `grad_accum = 4` (`B_eff = 16`), `examples_per_mask = 4` (1 shared uniform noise draw per microbatch, cached across gradient-checkpointing recomputes).
+  - `total_steps = 1024`, `warmup_steps = 32`, `freeze_after_step = 960` (`64` polish steps `961..1024`), cosine decay to `0.0` (`sp.lr_multiplier`).
+  - `read_lr = 3.0e-3` (`AdamW`, `betas=(0.9, 0.99)`, `clip_norm=1.0`), `mask_lr = 0.10` (`AdamW`, `betas=(0.9, 0.99)`, unclipped).
+  - **Initial $\lambda$:** $\lambda_{\text{init}} = 6.0 \times 10^{-4} \cdot (\Delta\text{CE}_{\text{dense}} / 0.1777)$.
+  - **Pre-specified `s42` Band Check (zero `test-1319` peeking):** After `s42` finishes:
+    - Target band: `6 <= nz <= 50` AND `val_ce_recovery >= 0.80`.
+    - If `nz < 6` or `val_ce_recovery < 0.75`: set `lambda = 0.5 * lambda_init` and rerun `s42` once (`s42_cal`).
+    - If `nz > 50`: set `lambda = 2.0 * lambda_init` and rerun `s42` once (`s42_cal`).
+    - Lock the resulting `lambda_final` for `s43` and record both in `lambda_calibration.json`.
+  - **Hardening Gate at `step = 960`:** Clear `SharedMaskCache`, install deterministic gate (`set_gate(model, None)`) **BEFORE** computing `val_ce_before`, then freeze `log_alpha` (`+20 / -20`, `requires_grad=False`), compute `val_ce_after`, write `hardening.json`, assert `val_ce_after - val_ce_before < 0.003`.
+  - **Save Order (Crash-Safe):** Save `rewire_state.safetensors`, `lora_export/`, `survivors.json`, `steps.jsonl`, `config.json` **before** running hardening assertion or eval; write `complete.json` (with `identity_sha256`) only after all invariants pass.
+
+### 4.4 Stages 2C & 3C — Matched Controls (`run_phase_e_train_controls.py`)
+- **Arm B (`Reset-L₀`, `2` runs):** `reset_l0_s42`, `reset_l0_s43` — loads exact survivor IDs from `s42`/`s43`, freezes `log_alpha ∈ {+20, -20}`, resets `A ~ N(0,1)/√4096` and `B = 0`, trains `1,024` steps at `B_eff = 16`, `read_lr = 3.0e-3`, `warmup = 32`, cosine to `0`, `λ = 0`, exact same `full_order` data permutation, final step-1024 checkpoint only.
+- **Arm C (`Random LNM`, `M = 8` runs, `m0..m7`, seeds `1500 + 17*m`):**
+  - Reference survivor set: `s42` (recorded in manifest; if `s42` and `s43` differ by `> 2×` in `nz`, log warning).
+  - Exclusion set: `E = survivors(s42) ∪ survivors(s43)` (strictly excluded per layer!).
+  - Within each layer `l` with `n_l > 0` survivors, sample `n_l` distinct non-survivor indices whose `down_proj` column L2 norm is within `±10%` of each target survivor's norm (widen to `±15%` only if `< 20` candidates; log `realized_norm_ratio` and `widened_count`).
+  - Identical training recipe to Arm B (`1,024` steps, `B_eff = 16`, `read_lr = 3.0e-3`, `λ = 0`, final checkpoint only, zero `val473` peeking).
+- **Timing Gate:** Immediately after `reset_l0_s42` finishes, write `timing_projection.json` (`sec_per_step`, `min_per_run`, `projected_total_hours`, `est_cost_usd`). If `--max-projected-hours` is exceeded, exit cleanly without corrupting state.
+
+### 4.5 Track 2 `k=2` Go/No-Go Gate (`run_phase_e_vllm_eval.py --mode k2_gate`)
+Evaluates `base` and `dense_k2` on full `test-1319` (`+ MATH-500`) in vLLM BF16 and writes `track2_gate.json`:
+- Compute `delta_tm_pp = 100.0 * (tm_dense_k2 - tm_base)`, paired McNemar `b` (`base wrong, dense right`), `c` (`base right, dense wrong`), and exact one-sided binomial `p_mcnemar_greater = P(Bin(b+c, 0.5) >= b)`.
+- **Decision Rule (strictly pre-specified):**
+  - **`AUTO_GO`**: `delta_tm_pp >= +1.0` **OR** (`delta_tm_pp > 0.0` AND `p_mcnemar_greater < 0.05`).
+  - **`BORDERLINE_PAUSE`**: `0.0 < delta_tm_pp < +1.0` AND `p_mcnemar_greater >= 0.05` (script exits with code `10` so researcher reviews `val473 ΔCE`, `5+ steps` subgroup lift, and `MATH-500` OOD delta before proceeding).
+  - **`NO_GO`**: `delta_tm_pp <= 0.0` (script runs Exp A/B/C for `dense_k2` vs `base`, archives the negative result, and stops Track 2 with exit code `0`).
+
+### 4.6 Evaluation, Scorer & Analysis Spec (`run_phase_e_vllm_eval.py` + `run_phase_e_analyze.py`)
+- **vLLM Greedy Eval:** `temperature=0.0`, `max_tokens=1024` (`GSM8K test-1319`) and `max_tokens=1536` (`MATH-500`), `stop_token_ids=[128001, 128009]`, `enable_lora=True`, `max_lora_rank=1`, `dtype="bfloat16"`. Save full `responses.jsonl` + `config.json` + `summary.json` + `complete.json` per model.
+- **Dual Scorer Guard:** Score every GSM8K response with both `True-Math` and `flexible-v3`; log every `v3_ok_tm_miss` ID; assert `tokens_mean > 10.0` (collapsed controls flagged without crashing other models) and `v3_ok_tm_miss <= 5`.
+- **Stage 1 CE Decomposition on `val473`:** Exact additive 3-coarse (`formatting_delim`, `numeric_op`, `reasoning_prose`) + 6-fine (`newlines_eos`, `syntax_markup`, `digits_only`, `math_ops`, `discourse_transitions`, `reasoning_prose_body`) + `post_equals_digit` + 1st-vs-2nd `<<` occurrence, with `10,000`-resample problem-level paired bootstrap 95% CIs (`FP32` logits). Note Llama-3.1 EOS token ID (`128009`) explicitly included in `newlines_eos` and `formatting_delim`!
+- **CPU Experiments A, B, and C:** Run `scripts/analyze_test1319_behavior.py` directly on each track's `test-1319` responses against pinned `openai/gsm8k` parquet (zero missing-text risk):
+  - **Exp A:** Headline `TM`, `v3`, McNemar vs Base, fixes/regressions, flip rates, conditional lengths.
+  - **Exp B:** All 4 axes (`steps_1_2 / 3_4 / 5+`, `DAG depth 1–2 / 3–4 / 5+`, `math tiers`, `%/$/÷/frac/multi-op` + `2×2` deconfounded interactions) with exact 10-test BH-FDR `q`-values and multivariable OLS.
+  - **Exp C:** All 9 teacher-fidelity metrics (`dense_regression_repro`, `exact_wrong_answer_agree`, `directional_flip_agree`, `cohen_kappa_vs_dense`, `flip_set_jaccard`, `intermediate_op_jaccard_mean`, etc.) + exact Mann-Whitney U (`2` `Reset-L₀` vs `8` `Random LNM`).
+  - **OOD Bonus (`MATH-500`):** Overall + `L1..L5` accuracy, length, cap rate, and `Reset-L₀` vs `Random LNM` comparison.
+- **Neuronpedia `J-Lens` & `R-Lens` Decoding + Subspace / SVD Audit:**
+  - Load `Llama-3.1-8B-Instruct_jacobian_lens.pt` and `Llama-3.1-8B-Instruct_rlens.pt` (`J[0..30]` `[4096, 4096]` FP16, identity `I` for layer `31`).
+  - **Orientation Sanity Check (mandatory before decoding):** Verify on Layer 30 random vectors whether `J[30] @ v` or `J[30].T @ v` has higher cosine similarity with exact 1-layer Jacobian / identity diagonal, and assert `cos > 0.5`!
+  - Compute for every sparse seed, Reset-L₀, and Random LNM draw: (a) 18 formatting probes `max|z|` in Logit / J-Lens / R-Lens space, (b) `1,000`-draw real-neuron null, (c) full principal-angle spectrum (`cos_spectrum`), `O(S, R)` overlap, and `C(R ← S)` write-energy coverage in raw + J-Lens + R-Lens spaces, and (d) top-$k$ SVD of winning vs losing `Random LNM` write subspaces (`J/R-Lens` top-token readouts).
+
+---
+
+## 5. Content-Addressed Resume, Durability & Pod Rules
+
+Incorporating every Phase D review fix (`P1-1..P2-3`) and `docs/agents/experiment-lessons.md`:
+1. **`identity_sha256` binding:** Every unit (`dense`, `sparse`, `control`, `eval`) hashes `{model_rev, dataset_sha256, checkpoint_sha256, hyperparams, prompt_template_sha256, max_tokens}` and writes it into `config.json`, `summary.json`, and `complete.json`. Resume skips a unit **if and only if** `complete.json` exists, parses cleanly, matches `identity_sha256`, and passes count/integrity checks (`n == 1319` for `test-1319`, `n == 500` for `MATH-500`).
+2. **Unlink before overwrite:** Whenever a unit is re-run, `complete.json` is unlinked **first** before writing new outputs; any abort/failure exits **without** writing `complete.json`.
+3. **Container & Cache Rules:**
+   - Recommended RunPod image: official `vllm/vllm-openai` (matched PyTorch + vLLM, zero `deep_gemm` patch needed) with `≥ 120 GB` container disk.
+   - `export HF_HOME=/root/.hf_cache PIP_CACHE_DIR=/root/.pip_cache HF_HUB_ENABLE_HF_TRANSFER=0`.
+   - Clone repo to `/root/spar-pilot`, models to `/root/models/`, lenses to `/root/lenses/`.
+   - Copy completed artifacts to `/workspace/neuron-audit/c-attribution/phase-e/` via `shutil.copyfile` (never `shutil.copy2`) and upload to HF after each stage.
+   - **Pod never auto-stops by default** (`NO_STOP=1`).
+
+---
+
+## 6. CPU Unit-Test Acceptance Criteria (`tests/test_phase_e_contracts.py`)
+
+Before launching ANY GPU Pod, `pytest tests/test_phase_e_contracts.py` MUST pass 100% on CPU (using `fastai-env` with torch, zero skips, zero downloads):
+1. **`test_split_7000_473_deterministic_and_disjoint`:** Verifies exact `7,000/473` sizes, disjointness, determinism across calls, and zero overlap with mock test rows.
+2. **`test_llama3_tokenization_no_double_bos_and_single_eot`:** Uses a mock Llama-3 tokenizer with `<|begin_of_text|>` (`128000`) and `<|eot_id|>` (`128009`), verifying single BOS, exact prompt/completion boundary, single supervised `<|eot_id|>`, and loud rejection if double BOS or missing `<|eot_id|>` occurs.
+3. **`test_k2_first_correct_filter_no_length_cherry_pick`:** Verifies completion `0` wins over shorter correct completion `1`, completion `1` wins when `0` is wrong or capped, and `(wrong, wrong)` drops cleanly.
+4. **`test_fast_rewire_bf16_trunk_fp32_trainables_and_padding_invariance`:** On a tiny Llama-shaped toy model, verifies base weights stay `bfloat16`, `rewire_*` stay `float32`, zero-change at step 0 (`B = 0`), and right-padded `microbatch = 4` matches unpadded `microbatch = 1` loss & gradients within tolerance.
+5. **`test_export_rewire_to_peft_lora_exact_equivalence`:** Hardens a toy `FastRewireMLP` to binary `z ∈ {0, 1}`, exports via `export_rewire_to_peft_lora`, loads into real `peft.PeftModel`, and asserts `max|logits_rewire - logits_peft| < 1e-5` (FP32) and `< 5e-3` (BF16), exact row sparsity (`nnz(B) <= nz`), and exact `adapter_config.json` schema.
+6. **`test_lambda_band_calibration_and_s43_lock`:** Verifies `s42` band rule (`in_band` keeps $\lambda$, `nz < 6` halves once, `nz > 50` doubles once, and `s43` locks the final $\lambda$).
+7. **`test_track2_go_nogo_gate_decisions`:** Verifies `AUTO_GO` (`+1.2 pp` or `+0.6 pp` with `p < 0.05`), `BORDERLINE_PAUSE` (`+0.4 pp`, `p = 0.25`), and `NO_GO` (`-0.2 pp` and `0.0 pp`).
+8. **`test_identity_sha256_resume_and_abort_safety`:** Reproduces Phase D `P1-1` scenario: changing `max_tokens` or adapter hash invalidates resume, unlinks old `complete.json`, and an aborted re-run is never skipped on subsequent restart.
+9. **`test_llama3_ce_decomp_taxonomy_and_l31_lens_boundary`:** Verifies `<|eot_id|>` (`128009`) lands in `newlines_eos` / `formatting_delim` with exact additivity (`< 1e-6`), and Neuronpedia `J[0..30]` + Layer `31` identity transport works cleanly with `O(S,R)` / `C(R←S)` identities.

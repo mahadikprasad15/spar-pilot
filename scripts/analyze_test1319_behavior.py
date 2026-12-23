@@ -46,10 +46,12 @@ from pilot_eval import phase_d_common as pdc  # noqa: E402
 
 CALC_TAG_RE = re.compile(r"<<([^<>]*)>>")
 OP_RE = re.compile(r"[+\-*/]")
-NUM_TOKEN_RE = re.compile(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+# Match numbers with optional leading decimal (.5) and thousands commas; unary minus handled contextually.
+NUM_TOKEN_RE = re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+")
+EXPR_NUM_RE = re.compile(r"(?:(?<=^)|(?<=[+\-*/(=,\s]))-(?:\s*)(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)|(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)")
 FRAC_RE = re.compile(r"\b\d+/\d+\b")
-DEC_RE = re.compile(r"\b\d+\.\d+\b")
-EQ_EXPR_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*([+\-*/×÷x])\s*(-?\d+(?:\.\d+)?)")
+DEC_RE = re.compile(r"(?:\b\d+\.\d+|\B\.\d+)\b")
+EQ_EXPR_RE = re.compile(r"((?:(?<=^)|(?<=[+\-*/(=,\s]))-?(?:\d+(?:\.\d+)?|\.\d+)|(?:\d+(?:\.\d+)?|\.\d+))\s*([+\-*/])\s*(-?(?:\d+(?:\.\d+)?|\.\d+))")
 SENT_SPLIT_RE = re.compile(r"[.!?]+")
 
 COMPARATIVE_PHRASE_RE = re.compile(
@@ -60,12 +62,59 @@ COMPARATIVE_PHRASE_RE = re.compile(
 
 
 def _norm_num_str(s: str) -> str | None:
-    f = pdc._to_frac(s)
+    s_clean = re.sub(r"\s+", "", str(s))
+    f = pdc._to_frac(s_clean)
     if f is None:
         return None
     if f.denominator == 1:
         return str(f.numerator)
     return f"{float(f):.6g}"
+
+
+def _extract_expr_numbers(expr: str) -> set[str]:
+    """Extract numeric operands from an arithmetic expression without turning binary subtraction
+    (e.g. ``25-5``) into a negative operand ``-5``. Unary minus is preserved only at expression
+    start or immediately following an operator or ``(``.
+    """
+    s = re.sub(r"\s+", "", expr)
+    out: set[str] = set()
+    i = 0
+    n = len(s)
+    prev_is_value = False
+    while i < n:
+        ch = s[i]
+        sign = ""
+        if ch == "-" and not prev_is_value:
+            sign = "-"
+            i += 1
+        m = NUM_TOKEN_RE.match(s, i)
+        if m:
+            norm = _norm_num_str(sign + m.group(0))
+            if norm is not None:
+                out.add(norm)
+            i = m.end()
+            prev_is_value = True
+        else:
+            if sign:
+                prev_is_value = False
+                continue
+            prev_is_value = ch == ")"
+            i += 1
+    return out
+
+
+def _normalize_text_for_ops(text: str) -> str:
+    """Normalize common math/currency notation (``$``, commas, ``\\times``, ``\\div``, ``×``, ``÷``)
+    so intermediate arithmetic-op Jaccard measures operations rather than formatting style.
+    """
+    t = text.replace("\\times", "*").replace("\\cdot", "*").replace("\\div", "/")
+    t = t.replace("×", "*").replace("÷", "/")
+    # Strip currency symbol directly before numbers ($5 -> 5) and thousands commas (1,200 -> 1200)
+    t = re.sub(r"\$(?=\s*-?(?:\d|\.\d))", "", t)
+    t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", t)
+    # Normalize spaced ' x ' between numbers to '*'
+    t = re.sub(r"(?<=\d)\s+[xX]\s+(?=-?(?:\d|\.\d))", " * ", t)
+    return t
 
 
 def compute_dag_dependency_depth(gold_solution: str) -> int:
@@ -84,7 +133,7 @@ def compute_dag_dependency_depth(gold_solution: str) -> int:
             lhs, rhs = raw.rsplit("=", 1)
         else:
             lhs, rhs = raw, ""
-        lhs_set = {x for x in (_norm_num_str(m) for m in NUM_TOKEN_RE.findall(lhs)) if x is not None}
+        lhs_set = _extract_expr_numbers(lhs)
         rhs_norm = _norm_num_str(rhs)
         lhs_nums.append(lhs_set)
         rhs_vals.append(rhs_norm)
@@ -274,10 +323,12 @@ def load_model_records(model_dir: Path) -> dict[str, dict[str, Any]]:
             tm = pdc.extract_true_math_last_number(text, capped=bool(r.get("capped", False)))
             by_id[qid]["extracted"] = str(tm["extracted"]) if tm["extracted"] is not None else None
             by_id[qid]["gold"] = r.get("gold")
+            norm_text = _normalize_text_for_ops(text)
             ops = set()
-            for a, op, b in EQ_EXPR_RE.findall(text):
-                op_norm = "*" if op in ("×", "x") else ("/" if op == "÷" else op)
-                ops.add(f"{a}{op_norm}{b}")
+            for a, op, b in EQ_EXPR_RE.findall(norm_text):
+                na, nb = _norm_num_str(a), _norm_num_str(b)
+                if na is not None and nb is not None:
+                    ops.add(f"{na}{op}{nb}")
             by_id[qid]["ops_set"] = ops
     return by_id
 
@@ -676,7 +727,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Zero-GPU CPU behavioral analysis of test-1319 (Astra Exp A, B, C)")
     ap.add_argument("--test1319-dir", required=True, help="Directory containing base/, dense_k2/, etc.")
     ap.add_argument("--features-csv", default=None, help="Optional precomputed gsm8k_test_1319_features.csv")
-    ap.add_argument("--gsm8k-parquet", default=None, help="Optional local GSM8K test parquet for DAG dep_depth & questions")
+    ap.add_argument("--gsm8k-parquet", default=None, help="Local GSM8K test parquet for full question text, DAG dep_depth & linguistic features")
+    ap.add_argument("--allow-no-question-text", action="store_true", help="Explicitly allow running without --gsm8k-parquet or --features-csv (question features will be empty)")
     ap.add_argument("--cohort150-items", default=None, help="Optional cohort150 JSON for composition & resampling audit")
     ap.add_argument("--out-json", default=None, help="Output JSON path (default: <test1319-dir>/behavioral_analysis.json)")
     args = ap.parse_args()
@@ -689,15 +741,28 @@ def main() -> int:
     if "base" not in model_dirs:
         raise FileNotFoundError(f"Missing base/summary.json under {tdir}")
 
-    records = {name: load_model_records(p) for name, p in model_dirs.items()}
-    qids = sorted(records["base"].keys(), key=lambda s: int(s.split(":")[-1]))
+    raw_records = {name: load_model_records(p) for name, p in model_dirs.items()}
+    qids = sorted(raw_records["base"].keys(), key=lambda s: int(s.split(":")[-1]))
     expected_n = len(qids)
-    # Keep only models evaluated on the exact same question set
-    records = {k: v for k, v in records.items() if len(v) == expected_n and set(v.keys()) == set(qids)}
+    qids_set = set(qids)
+    records: dict[str, dict[str, dict[str, Any]]] = {}
+    dropped_models: dict[str, str] = {}
+    for k, v in raw_records.items():
+        if len(v) == expected_n and set(v.keys()) == qids_set:
+            records[k] = v
+        else:
+            dropped_models[k] = f"n={len(v)} (expected {expected_n}) or mismatched question IDs"
+    if dropped_models:
+        print(f"[WARN] Dropped {len(dropped_models)} incomplete/mismatched model(s) from analysis: {dropped_models}")
 
-    # Build features (prefer parquet for full DAG dep_depth + linguistic; fall back to CSV or responses gold)
+    # Build features: fail loudly on missing/mistyped parquet or CSV unless --allow-no-question-text is explicit
+    if args.gsm8k_parquet and not Path(args.gsm8k_parquet).is_file():
+        raise FileNotFoundError(f"--gsm8k-parquet not found: {args.gsm8k_parquet}")
+    if args.features_csv and not Path(args.features_csv).is_file():
+        raise FileNotFoundError(f"--features-csv not found: {args.features_csv}")
+
     features: dict[str, dict[str, Any]] = {}
-    if args.gsm8k_parquet and Path(args.gsm8k_parquet).is_file():
+    if args.gsm8k_parquet:
         import pyarrow.parquet as pq
 
         tbl = pq.read_table(args.gsm8k_parquet)
@@ -705,7 +770,7 @@ def main() -> int:
             qid = f"gsm8k:test:{idx}"
             if qid in records["base"]:
                 features[qid] = extract_question_features(idx, q_txt, a_txt)
-    elif args.features_csv and Path(args.features_csv).is_file():
+    elif args.features_csv:
         features = load_features_from_csv(args.features_csv)
         # Augment with DAG dep_depth straight from base/responses.jsonl gold strings if present!
         for q in qids:
@@ -714,12 +779,17 @@ def main() -> int:
                 dd = compute_dag_dependency_depth(g)
                 features[q]["dep_depth"] = dd
                 features[q]["depth_group"] = "depth_0" if dd == 0 else ("depth_1_2" if dd <= 2 else ("depth_3_4" if dd <= 4 else "depth_5_plus"))
-    else:
-        # Fallback: extract directly from gold field in base/responses.jsonl (question text unavailable -> words=0)
+    elif args.allow_no_question_text:
+        print("[WARN] Running without --gsm8k-parquet or --features-csv (--allow-no-question-text): question-text features (%, $, fractions, words) will be 0!")
         for q in qids:
             idx = int(q.split(":")[-1])
             g = str(records["base"][q].get("gold") or "")
             features[q] = extract_question_features(idx, "", g)
+    else:
+        raise ValueError(
+            "Experiment B requires question text: pass --gsm8k-parquet <path> or --features-csv <path> "
+            "(or pass --allow-no-question-text to run explicitly without question-text features)."
+        )
 
     # Experiment A: Transitions vs base for every model
     exp_a = {
@@ -734,7 +804,7 @@ def main() -> int:
         for name in exp_b_targets
     }
 
-    # Experiment C: Learned (Reset-L0) vs Random (LNM / LM) behavioral fidelity to Dense
+    # Experiment C: Learned (Reset-L0) vs Random (LNM / LM) behavioral fidelity to Dense (+ GRPO single-pair)
     exp_c: dict[str, Any] = {}
     for regime, dense_name in (("k2", "dense_k2"), ("gold", "dense_gold")):
         if dense_name not in records:
@@ -774,6 +844,16 @@ def main() -> int:
                     }
         exp_c[regime] = {"per_model": per_m, "reset_l0_vs_lnm_rank_tests": rank_tests}
 
+    if "dense_offgrpo" in records and "offgrpo_distill_r2_4n" in records:
+        exp_c["offgrpo"] = {
+            "per_model": {
+                "offgrpo_distill_r2_4n": compute_exp_c_fidelity(
+                    qids, records["base"], records["dense_offgrpo"], records["offgrpo_distill_r2_4n"]
+                )
+            },
+            "note": "Single sparse distilled model vs dense_offgrpo (no GRPO random controls in manifest).",
+        }
+
     # Optional cohort150 composition + resampling audit
     c150_audit: dict[str, Any] = {}
     if args.cohort150_items and Path(args.cohort150_items).is_file():
@@ -788,6 +868,7 @@ def main() -> int:
     result = {
         "n_questions": expected_n,
         "models_analyzed": sorted(records.keys()),
+        "dropped_models": dropped_models,
         "exp_a_transitions": exp_a,
         "exp_b_subgroups": exp_b,
         "exp_c_fidelity": exp_c,
