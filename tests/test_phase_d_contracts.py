@@ -596,15 +596,25 @@ def test_test1319_manifest_and_summary_contracts(tmp_path):
     assert sha1 != sha2
 
     (m_dir / "responses.jsonl").write_text("{}\n{}\n", encoding="utf-8")
-    pdc.write_json_atomic(m_dir / "summary.json", {"n": 2, "per_item": [{}, {}]})
-    pdc.write_json_atomic(m_dir / "complete.json", {"complete": True, "n": 2})
+    pdc.write_json_atomic(m_dir / "summary.json", {"n": 2, "per_item": [{}, {}], "identity_sha256": sha1})
+    pdc.write_json_atomic(m_dir / "complete.json", {"complete": True, "n": 2, "identity_sha256": sha1})
     # Missing config.json -> must NOT skip
     assert t1319._check_resume_match(m_dir, sha1, 2)[0] is False
-    # Matching config.json -> MUST skip
+    # Matching config + summary + complete -> MUST skip
     pdc.write_json_atomic(m_dir / "config.json", {"identity": id1, "identity_sha256": sha1})
     assert t1319._check_resume_match(m_dir, sha1, 2)[0] is True
     # Changed cap (sha2 != sha1) -> must NOT skip!
     assert t1319._check_resume_match(m_dir, sha2, 2)[0] is False
+    # P1-1: Interrupted re-run (config updated to sha2, but summary/complete still sha1) -> must NOT skip!
+    pdc.write_json_atomic(m_dir / "config.json", {"identity": id2, "identity_sha256": sha2})
+    assert t1319._check_resume_match(m_dir, sha2, 2)[0] is False
+    # P1-1: drift_abort in summary.json -> must NEVER skip even if hashes match!
+    pdc.write_json_atomic(m_dir / "config.json", {"identity": id1, "identity_sha256": sha1})
+    pdc.write_json_atomic(
+        m_dir / "summary.json",
+        {"n": 2, "per_item": [{}, {}], "identity_sha256": sha1, "stage3_c150_parity": {"status": "drift_abort"}},
+    )
+    assert t1319._check_resume_match(m_dir, sha1, 2)[0] is False
 
 
 def test_test1319_restore_rewire_and_lora_overlay(tmp_path):
@@ -706,6 +716,15 @@ def test_analyze_test1319_behavior_dag_and_exp_abc(tmp_path):
     f_flat = ab.extract_question_features(1, q_flat, a_flat)
     assert f_flat["calculator_tags"] == 2
     assert f_flat["dep_depth"] == 1  # independent parallel expressions
+
+    # P1-3: Subtraction & leading-dot decimal DAG dependency (25-5 must link to prior RHS=5, not -5!)
+    a_sub = "First <<2+3=5>>5, then <<25-5=20>>20, then <<20*.5=10>>10.\n#### 10"
+    assert ab.compute_dag_dependency_depth(a_sub) == 3
+
+    # P2-2: Style-normalized intermediate arithmetic ops ($, commas, \times)
+    norm_latex = ab._normalize_text_for_ops("Cost is $1,200 + $300 and 5 \\times $3")
+    ops_found = {f"{ab._norm_num_str(a)}{op}{ab._norm_num_str(b)}" for a, op, b in ab.EQ_EXPR_RE.findall(norm_latex)}
+    assert "1200+300" in ops_found and "5*3" in ops_found
 
     # 2. Exp A + B + C end-to-end on synthetic 8-question fixture
     qids = [f"q{i}" for i in range(8)]
