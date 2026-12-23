@@ -1,7 +1,7 @@
 {
  "updated": "2026-12-23",
  "headline": "Gold training hurts both models. On Llama, five neurons copy most of its loss on long problems and little of the rest.",
- "standfirst": "The 5-neuron model recovers 89% of the training gain but only a third of the overall accuracy loss: 19 questions against 58. All of its net loss is on problems with 5 or more steps. Whether it has to be those five neurons is still open, because the random-neuron control has been run on Qwen only.",
+ "standfirst": "The 5-neuron model recovers 89% of the training gain. It loses 26 questions on problems with 5 or more steps, against 36 for full Gold training, but only 7 against 26 on medium ones. Whether it has to be those five neurons is still open, because the random-neuron control has been run on Qwen only.",
  "now": [
   {
    "k": "Next run",
@@ -377,7 +377,7 @@
   },
   {
    "title": "GSM8K, 5 or more solution steps",
-   "note": "225 of the 1,319 questions. On Llama: q = 0.0004 dense, 0.044 with 7 neurons, 0.003 with 5. The 5-neuron model gains 3.3 pp on problems with 1–2 steps.",
+   "note": "225 of the 1,319 questions. No test is recorded for these drops themselves. The gap between 5+ and 1–2 steps is significant for all three Llama models; see the next section.",
    "rows": [
     {
      "label": "Qwen Gold",
@@ -403,7 +403,7 @@
   },
   {
    "title": "GSM8K, reasoning depth 5 or more",
-   "note": "Only 67 questions, so one question is 1.5 pp. On Llama: q = 0.002 dense, 0.20 with 7 neurons, 0.036 with 5. Qwen's figure predates a fix to how depth is counted.",
+   "note": "Only 67 questions, so one question is 1.5 pp. The gap to depth 1–2 is significant for dense and 5 neurons, not for 7. Qwen's figure predates a fix to how depth is counted.",
    "rows": [
     {
      "label": "Qwen Gold",
@@ -419,7 +419,6 @@
     {
      "label": "Llama Gold, 7 neurons",
      "v": -10.5,
-     "ns": true,
      "source": "report"
     },
     {
@@ -647,7 +646,8 @@
    "On Qwen Gold, the discovered neurons match the dense model's behaviour better than 8 matched random sets on 6 of 9 measures.",
    "About 0.005% of the MLP neurons recover over 90% of Qwen Gold's training gain.",
    "On Llama, 5 trained neurons are enough to shorten answers and reproduce 26 of the 36 questions dense Gold loses on 5+ step problems.",
-   "The 5- and 7-neuron models really do differ on MATH-500: 59 questions of 500, p < 0.01 even in the worst case."
+   "The 5- and 7-neuron models really do differ on MATH-500: 59 questions of 500, p < 0.01 even in the worst case.",
+   "On Llama, Gold widens the gap between long and short problems: significant for dense and both sparse seeds."
   ],
   "no": [
    "That the sparse models copy dense Gold as a whole: 89% of the training gain comes with only 33–55% of the accuracy loss.",
@@ -655,7 +655,9 @@
    "That sampling SFT improves accuracy: flat on Qwen, p = 0.24 on Llama.",
    "That GRPO improves accuracy: 150 questions only.",
    "Which neurons cause the MATH-500 loss. The two sets come from different seeds, and nothing has been ablated.",
-   "That the 5-neuron model leaves MATH-500 intact: it is 10 questions lower, with no test recorded."
+   "That the 5-neuron model leaves MATH-500 intact: it is 10 questions lower, with no test recorded.",
+   "That Gold ignores percent, division or fractions: those tests are inconclusive, and division is close (q = 0.06 and 0.09).",
+   "That Gold really improves short problems: the lifts are 12–21 questions, with no test recorded for them."
   ]
  },
  "fix": [
@@ -674,6 +676,14 @@
   {
    "t": "No sparse-rewiring run is in the catalog",
    "d": "The project rule says a run is unfinished until it is registered there. That is also why many results on this page trace only to Neon's chart."
+  },
+  {
+   "t": "Untuned Llama's group scores shifted by one question",
+   "d": "The summary table had 72.9% on 5+ steps and 80.6% at depth 5+; the full breakdown has 72.4% and 79.1%. The overall 78.01% is the same in both, so two baseline runs or scorings are in use."
+  },
+  {
+   "t": "The regression result is missing",
+   "d": "The analysis script also fits steps, operations, depth, question length and content together. That output (joint_lpm_hc1) can say which kind of difficulty matters once the others are held fixed."
   }
  ],
  "results": [
@@ -715,7 +725,7 @@
    "train": "None",
    "gsm": "78.01%",
    "delta": "",
-   "hard": "Base: 72.9% (5+ steps), 80.6% (depth 5+)",
+   "hard": "Base: 72.4% (5+ steps), 79.1% (depth 5+)",
    "math": "45.6% (chart: 44.4%)",
    "rec": "",
    "source": "report",
@@ -726,7 +736,7 @@
    "train": "7,000",
    "gsm": "73.62%",
    "delta": "−4.4 pp",
-   "hard": "−16.0 pp (5+ steps), q = 0.0004; −22.4 pp (depth 5+), q = 0.002",
+   "hard": "−16.0 pp (5+ steps); −22.4 pp (depth 5+)",
    "math": "32.8%",
    "rec": "CE gain 0.834",
    "source": "report",
@@ -737,7 +747,7 @@
    "train": "7,000",
    "gsm": "75.59%",
    "delta": "−2.4 pp",
-   "hard": "−9.8 pp (5+ steps), q = 0.044; −10.5 pp (depth 5+), q = 0.20",
+   "hard": "−9.8 pp (5+ steps); −10.5 pp (depth 5+)",
    "math": "31.8%",
    "rec": "88.96%, 7 neurons",
    "source": "report",
@@ -748,7 +758,7 @@
    "train": "7,000",
    "gsm": "76.57%",
    "delta": "−1.4 pp",
-   "hard": "−11.6 pp (5+ steps), q = 0.003; −14.9 pp (depth 5+), q = 0.036",
+   "hard": "−11.6 pp (5+ steps); −14.9 pp (depth 5+)",
    "math": "43.6%",
    "rec": "89.15%, 5 neurons; writes << >> 81.9% and #### 77.0%",
    "source": "report",
@@ -765,5 +775,305 @@
    "source": "chart",
    "len": ""
   }
- ]
+ ],
+ "breakdown": {
+  "source": "report",
+  "title": "Where Gold helps and hurts Llama",
+  "note": "Net questions gained or lost against the untuned model. The question groups in different blocks overlap: they cut the same 1,319 questions in different ways.",
+  "models": [
+   "Dense Gold",
+   "7 neurons",
+   "5 neurons"
+  ],
+  "total": [
+   -58,
+   -32,
+   -19
+  ],
+  "slices": [
+   {
+    "axis": "Solution steps",
+    "name": "1–2",
+    "n": 422,
+    "net": [
+     6,
+     0,
+     14
+    ]
+   },
+   {
+    "axis": "Solution steps",
+    "name": "3–4",
+    "n": 654,
+    "net": [
+     -26,
+     -10,
+     -7
+    ]
+   },
+   {
+    "axis": "Solution steps",
+    "name": "5 or more",
+    "n": 225,
+    "net": [
+     -36,
+     -22,
+     -26
+    ]
+   },
+   {
+    "axis": "Solution steps",
+    "name": "No step tags",
+    "n": 18,
+    "net": [
+     -2,
+     0,
+     0
+    ]
+   },
+   {
+    "axis": "Reasoning depth",
+    "name": "1–2",
+    "n": 605,
+    "net": [
+     -5,
+     -5,
+     2
+    ]
+   },
+   {
+    "axis": "Reasoning depth",
+    "name": "3–4",
+    "n": 629,
+    "net": [
+     -36,
+     -20,
+     -11
+    ]
+   },
+   {
+    "axis": "Reasoning depth",
+    "name": "5 or more",
+    "n": 67,
+    "net": [
+     -15,
+     -7,
+     -10
+    ]
+   },
+   {
+    "axis": "Arithmetic operations",
+    "name": "1–2",
+    "n": 344,
+    "net": [
+     11,
+     8,
+     15
+    ]
+   },
+   {
+    "axis": "Arithmetic operations",
+    "name": "3–4",
+    "n": 556,
+    "net": [
+     -12,
+     -4,
+     0
+    ]
+   },
+   {
+    "axis": "Arithmetic operations",
+    "name": "5 or more",
+    "n": 390,
+    "net": [
+     -51,
+     -31,
+     -30
+    ]
+   },
+   {
+    "axis": "Question length",
+    "name": "Shortest quarter",
+    "n": 350,
+    "net": [
+     15,
+     21,
+     16
+    ]
+   },
+   {
+    "axis": "Question length",
+    "name": "Longest quarter",
+    "n": 323,
+    "net": [
+     -36,
+     -29,
+     -27
+    ]
+   },
+   {
+    "axis": "Steps with division or percent",
+    "name": "1–2 steps, division",
+    "n": 157,
+    "net": [
+     12,
+     7,
+     13
+    ]
+   },
+   {
+    "axis": "Steps with division or percent",
+    "name": "5+ steps, no percent",
+    "n": 174,
+    "net": [
+     -25,
+     -15,
+     -18
+    ]
+   },
+   {
+    "axis": "Steps with division or percent",
+    "name": "5+ steps, percent",
+    "n": 51,
+    "net": [
+     -11,
+     -7,
+     -8
+    ]
+   }
+  ],
+  "gapnote": "Each gap is the change on the harder group minus the change on the easier one, in pp, with its corrected q-value. Filled cells pass q < 0.05. The first seven are largely one finding: all 67 depth-5+ questions are also 5+ step questions, and 218 of the 225 5+ step questions are among those with 5+ operations. The last three found no clear effect of content, which is not proof of none; the division gap comes close.",
+  "gaps": [
+   {
+    "name": "5+ against 1–2 steps",
+    "gap": [
+     -17.42,
+     -9.78,
+     -14.87
+    ],
+    "q": [
+     0.0004,
+     0.0435,
+     0.0033
+    ]
+   },
+   {
+    "name": "5+ against 4 or fewer steps",
+    "gap": [
+     -13.99,
+     -8.86,
+     -12.2
+    ],
+    "q": [
+     0.0006,
+     0.0435,
+     0.0057
+    ]
+   },
+   {
+    "name": "5+ against 1–2 operations",
+    "gap": [
+     -16.27,
+     -10.27,
+     -12.05
+    ],
+    "q": [
+     0.0001,
+     0.0177,
+     0.0033
+    ]
+   },
+   {
+    "name": "Longest against shortest questions",
+    "gap": [
+     -15.43,
+     -14.98,
+     -12.93
+    ],
+    "q": [
+     0.0004,
+     0.0003,
+     0.0033
+    ]
+   },
+   {
+    "name": "5+ against 1–2 steps, no percent",
+    "gap": [
+     -17.2,
+     -8.88,
+     -13.95
+    ],
+    "q": [
+     0.0006,
+     0.1131,
+     0.0093
+    ]
+   },
+   {
+    "name": "Depth 5+ against 1–2",
+    "gap": [
+     -21.56,
+     -9.62,
+     -15.26
+    ],
+    "q": [
+     0.0022,
+     0.2044,
+     0.0359
+    ]
+   },
+   {
+    "name": "Several operations in a step, yes against no",
+    "gap": [
+     -7.22,
+     -6.93,
+     -5.45
+    ],
+    "q": [
+     0.0217,
+     0.0338,
+     0.064
+    ]
+   },
+   {
+    "name": "Percent, yes against no",
+    "gap": [
+     -0.6,
+     -0.35,
+     -0.86
+    ],
+    "q": [
+     0.894,
+     0.93,
+     0.828
+    ]
+   },
+   {
+    "name": "Fraction, yes against no",
+    "gap": [
+     3.63,
+     -1.83,
+     -2.9
+    ],
+    "q": [
+     0.516,
+     0.771,
+     0.561
+    ]
+   },
+   {
+    "name": "Division, yes against no",
+    "gap": [
+     5.32,
+     1.7,
+     5.7
+    ],
+    "q": [
+     0.094,
+     0.663,
+     0.06
+    ]
+   }
+  ]
+ }
 }

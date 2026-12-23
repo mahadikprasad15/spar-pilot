@@ -19,6 +19,9 @@ def test_shipped_data_is_valid_and_page_is_current():
     (lambda d: d["results"][0].update(source="nowhere"), "source"),
     (lambda d: d["bars"][0]["rows"][0].pop("source"), "source"),
     (lambda d: d["steps"][0]["steps"][0].update(status="?"), "status"),
+    (lambda d: d["breakdown"].pop("source"), "source"),
+    (lambda d: d["breakdown"]["slices"][0]["net"].append(1), "breakdown"),
+    (lambda d: d["breakdown"]["slices"][0]["net"].__setitem__(0, 99), "add up"),
 ])
 def test_validation_rejects_broken_data(breakage, message):
     data = copy.deepcopy(build.load())

@@ -47,6 +47,7 @@ sup{font-size:12px;line-height:0;font-weight:600;color:var(--hot-t)}
 .queue li::before{content:counter(q);font:700 30px/1 "Red Hat Display",sans-serif;color:var(--hot-t)}.queue small{display:block;font-size:14px;color:var(--mute);margin-top:4px}.queue span{font-size:15px}.queue span b{display:block;font-size:13px;color:var(--mute);font-weight:500}
 .split ul{margin:12px 0 0;padding-left:20px}.split li{margin-bottom:9px}
 table{border-collapse:collapse;width:100%;font-size:14px;margin-top:18px;font-variant-numeric:tabular-nums}th{text-align:left;font-weight:600;color:var(--mute)}td,th{padding:9px 12px 9px 0;border-bottom:1px solid var(--line);vertical-align:top}td:first-child{font-weight:600}
+table.bd{max-width:1000px;margin-inline:0}@media(min-width:601px){.bd td,.bd th{padding-left:10px}}.bd small{color:var(--ink);font-size:13px}.bd .ax td{font:600 15px "Red Hat Display",sans-serif;padding-top:18px;background:none}.bd .sig{background:var(--done)}
 dl{margin:20px auto 0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,380px),1fr));gap:20px 56px}dt{font-weight:600}dd{margin:3px 0 0;color:var(--mute);font-size:15px}
 code{overflow-wrap:anywhere;font-size:.92em}
 @media(max-width:760px){.queue li{grid-template-columns:34px minmax(0,1fr)}.queue li>*{grid-column:2}
@@ -60,12 +61,14 @@ code{overflow-wrap:anywhere;font-size:.92em}
 <div class="key" id="key"></div><div class="scroll"><div class="grid" id="grid"></div></div>
 <p id="src" style="font-size:14px"></p></section>
 <section class="tint"><h2>What training did to accuracy</h2><p>Change from the untuned model in percentage points (pp), all on one scale. Grey bars were tested and are not distinguishable from zero. </p><div class="three" id="bars"></div></section>
-<section><div class="split"><div><h2 id="lt"></h2><p id="lb" style="margin-top:12px;color:var(--mute)"></p></div><div id="lr"></div></div></section>
-<section class="tint"><h2>The route so far</h2><div class="lanes" id="steps"></div></section>
-<section><h2>What to run next, and what each result would decide</h2><p>My suggested order: cheapest first, then whatever unlocks the most.</p><ol class="queue" id="queue"></ol></section>
-<section class="tint"><div class="split"><div><h2>Supported now</h2><ul id="yes"></ul></div><div><h2>Not supported yet</h2><ul id="no"></ul></div></div></section>
-<section><h2>All headline results</h2><p>Blank means the number has not been recorded in any source used here.</p><div class="scroll"><table><thead><tr><th>Model</th><th>Training problems</th><th>GSM8K</th><th>Change</th><th>Answer length, tokens</th><th>Hard questions</th><th>MATH-500</th><th>Training gain</th></tr></thead><tbody id="rows"></tbody></table></div></section>
-<section class="tint"><h2>Records to put right</h2><dl id="fix"></dl>
+<section><h2 id="bt"></h2><p id="bn"></p><div class="scroll"><table class="bd"><thead id="bh"></thead><tbody id="bb"></tbody></table></div>
+<h3 style="margin-top:36px">Is the long-against-short gap real?</h3><p id="gn" style="margin-top:8px;color:var(--mute)"></p><div class="scroll"><table class="bd"><thead id="gh"></thead><tbody id="gb"></tbody></table></div></section>
+<section class="tint"><div class="split"><div><h2 id="lt"></h2><p id="lb" style="margin-top:12px;color:var(--mute)"></p></div><div id="lr"></div></div></section>
+<section><h2>The route so far</h2><div class="lanes" id="steps"></div></section>
+<section class="tint"><h2>What to run next, and what each result would decide</h2><p>My suggested order: cheapest first, then whatever unlocks the most.</p><ol class="queue" id="queue"></ol></section>
+<section><div class="split"><div><h2>Supported now</h2><ul id="yes"></ul></div><div><h2>Not supported yet</h2><ul id="no"></ul></div></div></section>
+<section class="tint"><h2>All headline results</h2><p>Blank means the number has not been recorded in any source used here.</p><div class="scroll"><table><thead><tr><th>Model</th><th>Training problems</th><th>GSM8K</th><th>Change</th><th>Answer length, tokens</th><th>Hard questions</th><th>MATH-500</th><th>Training gain</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<section><h2>Records to put right</h2><dl id="fix"></dl>
 <p style="margin-top:28px;font-size:14px">Updated <span id="upd"></span>. To change this page, edit <code>docs/tracker/tracker.json</code> and run <code>python -m docs.tracker.build</code>.</p></section>
 <script>
 {
@@ -90,6 +93,13 @@ const bar=(r,lo,hi)=>{const x=v=>(v-lo)/(hi-lo)*100,z=x(0);
  const lab=r.lo!=null?`${fmt(r.lo)} to ${fmt(r.v)}`:fmt(r.v);
  return `<div class="bar" title="${e(r.label)}: ${lab} pp"><span>${e(r.label)}${r.flag?`<br><b style="color:var(--hot-t)">${e(r.flag)}</b>`:''}</span><div class="plot"><u style="left:${z}%"></u>${extra}<i class="${k}" style="left:${a}%;width:${w}%${extra?';border-radius:0':''}"></i><em style="left:calc(${neg?z:x(r.v)}% + 6px)">${lab}${mark(r.source)}</em></div></div>`};
 $('bars').innerHTML=D.bars.map(b=>`<div><h3>${e(b.title)}</h3>${b.rows.map(r=>bar(r,-25,16)).join('')}<p>${e(b.note)}</p></div>`).join('');
+const B=D.breakdown,sg=v=>(v>0?'+':v<0?'−':'')+Math.abs(v);let ax='';
+$('bt').textContent=B.title;$('bn').textContent=B.note;$('gn').textContent=B.gapnote;
+$('bh').innerHTML=`<tr><th>Group</th><th>Questions</th>${B.models.map(m=>`<th>${e(m)}</th>`).join('')}</tr>`;
+const cell=(v,n,m)=>`<td data-l="${e(m)}" style="background:color-mix(in srgb,var(${v<0?'--hot':'--blue'}) ${Math.min(45,Math.abs(v)/n*220)}%,transparent)"><b>${sg(v)}</b> <small>${fmt(v/n*100)} pp</small></td>`;
+$('bb').innerHTML=`<tr><td>All GSM8K</td><td data-l="Questions">1319</td>${B.total.map((v,i)=>cell(v,1319,B.models[i])).join('')}</tr>`+B.slices.map(s=>(s.axis!==ax?`<tr class="ax"><td colspan="5">${e(ax=s.axis)}</td></tr>`:'')+`<tr><td>${e(s.name)}</td><td data-l="Questions">${s.n}</td>${s.net.map((v,i)=>cell(v,s.n,B.models[i])).join('')}</tr>`).join('');
+$('gh').innerHTML=`<tr><th>Gap</th>${B.models.map(m=>`<th>${e(m)}</th>`).join('')}</tr>`;
+$('gb').innerHTML=B.gaps.map(g=>`<tr><td>${e(g.name)}</td>${g.gap.map((v,i)=>`<td data-l="${e(B.models[i])}" class="${g.q[i]<.05?'sig':''}"><b>${fmt(v)}</b> <small>q = ${g.q[i]}</small></td>`).join('')}</tr>`).join('');
 $('lt').textContent=D.lesson.title;$('lb').textContent=D.lesson.body;
 $('lr').innerHTML='<h3>Change from untuned, pp</h3>'+D.lesson.rows.map(r=>bar(r,-3,8)).join('');
 $('steps').innerHTML=D.steps.map(l=>`<div><h3>${e(l.lane)}</h3><p>${e(l.note)}</p><ol>${l.steps.map(s=>`<li><i class="s-${s.status}"></i><b>${e(s.name)}${mark(s.source)}</b><span>${e(s.r)}</span>${s.status==='done'?'':`<em>${S[s.status]}</em>`}</li>`).join('')}</ol></div>`).join('');

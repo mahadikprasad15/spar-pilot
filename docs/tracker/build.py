@@ -37,6 +37,16 @@ def validate(data: dict) -> None:
     for chart in data["bars"]:
         for row in chart["rows"]:
             check(row, f"{chart['title']} / {row['label']}")
+    table = data["breakdown"]
+    check(table, "breakdown")
+    for row in table["slices"] + table["gaps"]:
+        values = row["net"] if "net" in row else row["gap"]
+        if len(values) != len(table["models"]):
+            raise ValueError(f"breakdown {row['name']}: needs one value per model")
+    for i, model in enumerate(table["models"]):
+        total = sum(r["net"][i] for r in table["slices"] if r["axis"] == "Solution steps")
+        if total != table["total"][i]:
+            raise ValueError(f"breakdown {model}: step groups do not add up to the overall change")
     for row in data["results"]:
         check(row, f"result {row['model']}")
     for lane in data["steps"]:
