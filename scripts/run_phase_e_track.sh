@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Phase E Track Driver (Llama-3.1-8B-Instruct Full-GSM8K: Gold + Gated k=2)
+# Follows docs/agents/experiment-lessons.md:
+#   - NO_STOP=1 by default (NEVER auto-stops Pod!).
+#   - Keeps HF_HOME, PIP_CACHE_DIR, models, lenses, and work dir on local NVMe (/root/).
+#   - Mirrors all completed units to /workspace via shutil.copyfile and backs up to HF.
+set -uo pipefail
+
+TRACK=""
+UPLOAD_HF=""
+SKIP_MATH500=""
+SKIP_PARITY=""
+MAX_PROJ_HRS=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --track) TRACK="$2"; shift 2 ;;
+    --upload-hf) UPLOAD_HF="--upload-hf"; shift ;;
+    --skip-math500) SKIP_MATH500="--skip-math500"; shift ;;
+    --skip-parity) SKIP_PARITY="1"; shift ;;
+    --max-projected-hours) MAX_PROJ_HRS="--max-projected-hours $2"; shift 2 ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -z "$TRACK" ]]; then
+  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|gold|k2_gate|k2_full> [--upload-hf] [--skip-math500]" >&2
+  exit 2
+fi
+
+export HF_HOME="/root/.hf_cache"
+export PIP_CACHE_DIR="/root/.pip_cache"
+export HF_HUB_ENABLE_HF_TRANSFER="0"
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOG_DIR="/workspace/neuron-audit/c-attribution/phase-e"
+mkdir -p "$LOG_DIR" "/root/.hf_cache" "/root/models" "/root/lenses" "/root/phase-e-work"
+LOG_FILE="${LOG_DIR}/phase_e_${TRACK}.log"
+
+run_step() {
+  local label="$1"
+  shift
+  echo "================================================================" | tee -a "$LOG_FILE"
+  echo "[Phase E] START ${label} at $(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$LOG_FILE"
+  echo "================================================================" | tee -a "$LOG_FILE"
+  "$@" 2>&1 | tee -a "$LOG_FILE"
+  local rc="${PIPESTATUS[0]}"
+  echo "[Phase E] END ${label} (exit=${rc}) at $(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$LOG_FILE"
+  return "$rc"
+}
+
+cd "$REPO_ROOT"
+
+case "$TRACK" in
+  prep)
+    run_step "Stage 1: Data Prep + k=2 Rollouts" \
+      python3 -u scripts/run_phase_e_prepare_data.py $UPLOAD_HF || exit $?
+    ;;
+
+  gold)
+    run_step "Stage 1: Ensure Data Prep (Gold + k=2)" \
+      python3 -u scripts/run_phase_e_prepare_data.py $UPLOAD_HF || exit $?
+    run_step "Stage 2A: Dense Gold LoRA" \
+      python3 -u scripts/run_phase_e_train_dense.py --regime gold $UPLOAD_HF || exit $?
+    run_step "Stage 2B: Sparse L0 Gold (s42 & s43)" \
+      python3 -u scripts/run_phase_e_train_sparse.py --regime gold $UPLOAD_HF || exit $?
+    if [[ -z "$SKIP_PARITY" ]]; then
+      run_step "Stage 2B-Gate: 150-Q PyTorch vs vLLM BF16 Parity Gate" \
+        python3 -u scripts/run_phase_e_vllm_eval.py --mode parity_gate || exit $?
+    fi
+    run_step "Stage 2C: Gold Controls (2 Reset-L0 + 8 Random LNM)" \
+      python3 -u scripts/run_phase_e_train_controls.py --regime gold $MAX_PROJ_HRS $UPLOAD_HF || exit $?
+    run_step "Stage 2D-Eval: Full Gold test-1319 + MATH-500 vLLM Eval" \
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode gold $SKIP_MATH500 $UPLOAD_HF || exit $?
+    run_step "Stage 2D-Analyze: Gold val473 CE Decomp + Exp A/B/C + J/R-Lenses" \
+      python3 -u scripts/run_phase_e_analyze.py --regime gold $UPLOAD_HF || exit $?
+    ;;
+
+  k2_gate)
+    run_step "Stage 1: Ensure Data Prep (Gold + k=2)" \
+      python3 -u scripts/run_phase_e_prepare_data.py $UPLOAD_HF || exit $?
+    run_step "Stage 3A: Dense k=2 LoRA" \
+      python3 -u scripts/run_phase_e_train_dense.py --regime k2 $UPLOAD_HF || exit $?
+    run_step "Stage 3A-Gate: Dense k=2 vs Base Go/No-Go Gate (test-1319 + MATH-500)" \
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode k2_gate $SKIP_MATH500 $UPLOAD_HF
+    rc=$?
+    run_step "Stage 3A-Behavior: Dense k=2 Exp A/B/C vs Base" \
+      python3 -u scripts/run_phase_e_analyze.py --regime k2 --only behavior $UPLOAD_HF || true
+    exit "$rc"
+    ;;
+
+  k2_full)
+    run_step "Stage 3B: Sparse L0 k=2 (s42 & s43)" \
+      python3 -u scripts/run_phase_e_train_sparse.py --regime k2 $UPLOAD_HF || exit $?
+    run_step "Stage 3C: k=2 Controls (2 Reset-L0 + 8 Random LNM)" \
+      python3 -u scripts/run_phase_e_train_controls.py --regime k2 $MAX_PROJ_HRS $UPLOAD_HF || exit $?
+    run_step "Stage 3D-Eval: Full k=2 test-1319 + MATH-500 vLLM Eval" \
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode k2_full $SKIP_MATH500 $UPLOAD_HF || exit $?
+    run_step "Stage 3D-Analyze: k=2 val473 CE Decomp + Exp A/B/C + J/R-Lenses" \
+      python3 -u scripts/run_phase_e_analyze.py --regime k2 $UPLOAD_HF || exit $?
+    ;;
+
+  *)
+    echo "Invalid --track '$TRACK' (expected prep|gold|k2_gate|k2_full)" >&2
+    exit 2
+    ;;
+esac
+
+echo "[Phase E] Track '${TRACK}' finished cleanly. Pod remains running (NO_STOP=1)." | tee -a "$LOG_FILE"

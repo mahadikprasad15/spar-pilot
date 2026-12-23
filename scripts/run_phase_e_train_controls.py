@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Phase E Stages 2C & 3C: Matched Controls (2× Arm B Reset-L0 + 8× Arm C Random LNM).
+
+Implements SPEC.md §4.4:
+  - Loads Llama-3.1-8B-Instruct ONCE in BF16 + SDPA, wraps ONCE with FastRewireMLP.
+  - Trains 2× Arm B Reset-L0 (s42, s43) + 8× Arm C Random LNM (m0..m7, layer + down_proj norm
+    matched within ±10% to s42, excluding s42 ∪ s43).
+  - Exact same 1,024-step budget (B_eff=16, read_lr=3e-3, warmup=32, cosine to 0, λ=0, final ckpt),
+    zero val473 peeking during training.
+  - Timing Gate immediately after Reset-L0 s42 writes timing_projection.json (optional clean stop
+    via --max-projected-hours).
+  - Exports each control's algebraically exact Rank-1 PEFT LoRA (`lora_export/`) for vLLM eval.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from pilot_eval import phase_d_common as pdc  # noqa: E402
+from pilot_eval import phase_e_common as pec  # noqa: E402
+
+
+def run_frozen_mask_loop(
+    model,
+    *,
+    active_by_layer: Mapping[int, Sequence[int]],
+    train_items: Sequence[dict[str, Any]],
+    val_items: Sequence[dict[str, Any]],
+    read_seed: int,
+    data_seed: int = 42,
+    total_steps: int = 1024,
+    warmup_steps: int = 32,
+    microbatch: int = 4,
+    grad_accum: int = 4,
+    read_lr: float = 3.0e-3,
+    pad_token_id: int = pec.LLAMA3_END_OF_TEXT_ID,
+    eval_batch_size: int = 8,
+    base_val_ce: float | None = None,
+    dense_delta_ce: float | None = None,
+) -> dict[str, Any]:
+    """Train a fixed binary neuron set from reset (A~N(0,1)/sqrt(d), B=0) with λ=0."""
+    import torch
+
+    device = next(model.parameters()).device
+    b_eff = int(microbatch) * int(grad_accum)
+    order = pec.build_multi_epoch_order(len(train_items), total_examples_needed=total_steps * b_eff, seed=data_seed)
+
+    torch.manual_seed(int(read_seed))
+    pec.reset_fast_rewire_reads(model, seed=read_seed)
+    pec.set_fast_rewire_frozen_binary_mask(model, active_by_layer)
+
+    read_params = [
+        p for name, p in pec.fast_rewire_trainable_parameters(model)
+        if "log_alpha" not in name and p.requires_grad
+    ]
+    if not read_params:
+        raise RuntimeError("No active trainable read parameters for frozen mask")
+
+    opt = torch.optim.AdamW(read_params, lr=float(read_lr), betas=(0.9, 0.99), eps=1e-8, weight_decay=0.0)
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt,
+        lr_lambda=lambda step_idx: pec.lr_multiplier(
+            min(step_idx + 1, total_steps), warmup=warmup_steps, total=total_steps, min_ratio=0.0
+        ),
+    )
+
+    model.train()
+    t0 = time.time()
+    step_logs: list[dict[str, Any]] = []
+
+    for step in range(1, total_steps + 1):
+        opt.zero_grad(set_to_none=True)
+        step_slice = order[(step - 1) * b_eff : step * b_eff]
+        step_items = [train_items[i] for i in step_slice]
+        total_step_tokens = sum(sum(1 for y in it["labels"][1:] if y != -100) for it in step_items)
+        step_nll = 0.0
+        for mb_i in range(0, b_eff, microbatch):
+            mb_items = step_items[mb_i : mb_i + microbatch]
+            batch = pec.collate_right_padded(mb_items, pad_token_id=pad_token_id, pad_to_multiple_of=8)
+            ids = batch["input_ids"].to(device)
+            lbl = batch["labels"].to(device)
+            mask = batch["attention_mask"].to(device)
+            nll_sum, _ = pec.compute_batch_nll_sum(model, ids, lbl, attention_mask=mask)
+            (nll_sum / float(total_step_tokens)).backward()
+            step_nll += float(nll_sum.item())
+
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(read_params, max_norm=1.0).item())
+        opt.step()
+        if step < total_steps:
+            sched.step()
+
+        if step % 128 == 0 or step == 1 or step == total_steps:
+            step_logs.append({
+                "step": step,
+                "train_ce": round(step_nll / float(total_step_tokens), 6),
+                "grad_norm": round(grad_norm, 4),
+            })
+
+    wall = time.time() - t0
+    ev_final = pec.eval_completion_ce(model, val_items, batch_size=eval_batch_size, pad_token_id=pad_token_id)
+    val_ce_final = float(ev_final["ce"])
+    val_ce_rec = None
+    if base_val_ce is not None and dense_delta_ce is not None and dense_delta_ce > 0:
+        val_ce_rec = (float(base_val_ce) - val_ce_final) / float(dense_delta_ce)
+
+    return {
+        "total_steps": int(total_steps),
+        "val_ce_final": round(val_ce_final, 6),
+        "val_ce_recovery": round(val_ce_rec, 6) if val_ce_rec is not None else None,
+        "wall_sec": round(wall, 2),
+        "sec_per_step": round(wall / max(total_steps, 1), 4),
+        "step_logs": step_logs,
+    }
+
+
+def _survivors_to_active_by_layer(survivors: Sequence[Mapping[str, Any]]) -> dict[int, list[int]]:
+    out: dict[int, list[int]] = {}
+    for s in survivors:
+        out.setdefault(int(s["layer"]), []).append(int(s["idx"]))
+    return {L: sorted(set(idxs)) for L, idxs in out.items()}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Phase E Stages 2C & 3C: Reset-L0 (2) + Random LNM (8)")
+    ap.add_argument("--regime", choices=("gold", "k2"), required=True)
+    ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
+    ap.add_argument("--data-dir", type=Path, default=Path("/root/phase-e-work/data"))
+    ap.add_argument("--work-root", type=Path, default=Path("/root/phase-e-work"))
+    ap.add_argument("--mirror-root", type=Path, default=Path("/workspace/neuron-audit/c-attribution/phase-e"))
+    ap.add_argument("--seeds", type=int, nargs="+", default=[42, 43])
+    ap.add_argument("--n-random", type=int, default=8)
+    ap.add_argument("--only-arm", choices=("all", "arm_b", "arm_c"), default="all")
+    ap.add_argument("--total-steps", type=int, default=1024)
+    ap.add_argument("--warmup-steps", type=int, default=32)
+    ap.add_argument("--microbatch", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--read-lr", type=float, default=3.0e-3)
+    ap.add_argument("--eval-batch-size", type=int, default=8)
+    ap.add_argument("--hourly-cost-usd", type=float, default=2.80)
+    ap.add_argument("--max-projected-hours", type=float, default=None)
+    ap.add_argument("--upload-hf", action="store_true")
+    args = ap.parse_args(argv)
+
+    regime_dir = args.work_root / args.regime
+    mirror_regime = args.mirror_root / args.regime if args.mirror_root else None
+
+    dense_summary = json.loads((regime_dir / f"dense_{args.regime}" / "summary.json").read_text(encoding="utf-8"))
+    base_val_ce = float(dense_summary["val_ce_base"])
+    dense_delta_ce = float(dense_summary["delta_ce_dense"])
+
+    survivors_by_seed: dict[int, list[dict[str, Any]]] = {}
+    exclude_by_layer: dict[int, set[int]] = {}
+    for s in args.seeds:
+        sp = regime_dir / f"sparse_{args.regime}_s{s}" / "survivors.json"
+        if not sp.exists():
+            raise FileNotFoundError(f"Missing sparse survivors for s{s}: {sp}")
+        surv = json.loads(sp.read_text(encoding="utf-8"))
+        survivors_by_seed[s] = surv
+        for item in surv:
+            exclude_by_layer.setdefault(int(item["layer"]), set()).add(int(item["idx"]))
+
+    ref_seed = args.seeds[0]
+    ref_survivors = survivors_by_seed[ref_seed]
+    if len(args.seeds) >= 2:
+        nz_a, nz_b = len(survivors_by_seed[args.seeds[0]]), len(survivors_by_seed[args.seeds[1]])
+        if max(nz_a, nz_b) > 2 * max(min(nz_a, nz_b), 1):
+            print(f"[WARN] s{args.seeds[0]} (nz={nz_a}) and s{args.seeds[1]} (nz={nz_b}) differ by >2x", flush=True)
+
+    train_path = args.data_dir / f"{args.regime}_train.jsonl"
+    val_path = args.data_dir / f"{args.regime}_val.jsonl"
+    train_items = pdc.load_items_or_sequences(train_path)
+    val_items = pdc.load_items_or_sequences(val_path)
+    train_sha = pec.file_sha256(train_path)
+    val_sha = pec.file_sha256(val_path)
+
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    print(f"[controls:{args.regime}] Loading Llama-3.1-8B BF16 + SDPA once ...", flush=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        str(args.model_dir),
+        torch_dtype=torch.bfloat16,
+        attn_implementation="sdpa",
+        local_files_only=True,
+    ).to("cuda")
+    model.config.use_cache = False
+    pec.install_fast_rewire(model, rank=1, seed=42, mask_init=pec.LOG_ALPHA_INIT)
+    model.enable_input_require_grads()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    # Compute exact down_proj column norms once for Random LNM sampling
+    down_norms_by_layer: dict[int, np.ndarray] = {}
+    for mod in pec.fast_rewire_modules(model):
+        with torch.no_grad():
+            down_norms_by_layer[int(mod.layer)] = (
+                mod.down_proj.weight.detach().float().norm(dim=0).cpu().numpy()
+            )
+
+    # Build ordered job list: Arm B (2× Reset-L0) then Arm C (8× Random LNM)
+    jobs: list[dict[str, Any]] = []
+    if args.only_arm in ("all", "arm_b"):
+        for s in args.seeds:
+            jobs.append({
+                "name": f"{args.regime}_reset_l0_s{s}",
+                "arm": "arm_b_reset_l0",
+                "read_seed": int(s),
+                "data_seed": int(s),
+                "active_by_layer": _survivors_to_active_by_layer(survivors_by_seed[s]),
+                "mask_meta": {"source": f"sparse_{args.regime}_s{s}", "k_total": len(survivors_by_seed[s])},
+            })
+    if args.only_arm in ("all", "arm_c"):
+        for m in range(int(args.n_random)):
+            draw_seed = 1500 + 17 * m
+            sampled = pdc.sample_random_k_mask(
+                ref_survivors,
+                down_norms_by_layer,
+                exclude_by_layer,
+                tier="layer_norm_matched",
+                draw_seed=draw_seed,
+            )
+            jobs.append({
+                "name": f"{args.regime}_layer_norm_matched_m{m}",
+                "arm": "arm_c_random_lnm",
+                "read_seed": int(draw_seed),
+                "data_seed": int(ref_seed),
+                "active_by_layer": sampled["active_by_layer"],
+                "mask_meta": sampled,
+            })
+
+    controls_root = regime_dir / "controls"
+    mirror_controls = (mirror_regime / "controls") if mirror_regime else None
+    all_summaries: list[dict[str, Any]] = []
+    timing_written = False
+
+    for j_idx, job in enumerate(jobs):
+        name = job["name"]
+        run_dir = controls_root / name
+        m_dir = (mirror_controls / name) if mirror_controls else None
+
+        active_canonical = {str(L): list(v) for L, v in sorted(job["active_by_layer"].items())}
+        cfg = {
+            "stage": "phase_e_control_v1",
+            "regime": args.regime,
+            "name": name,
+            "arm": job["arm"],
+            "model_rev": pec.LLAMA31_8B_REV,
+            "train_sha256": train_sha,
+            "val_sha256": val_sha,
+            "read_seed": job["read_seed"],
+            "data_seed": job["data_seed"],
+            "total_steps": int(args.total_steps),
+            "warmup_steps": int(args.warmup_steps),
+            "microbatch": int(args.microbatch),
+            "grad_accum": int(args.grad_accum),
+            "read_lr": float(args.read_lr),
+            "active_by_layer": active_canonical,
+        }
+        id_sha = pec.compute_identity_sha256(cfg)
+
+        if pec.restore_from_mirror_if_needed(run_dir, m_dir, expected_identity_sha256=id_sha):
+            s_prev = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+            all_summaries.append(s_prev)
+            print(
+                f"  [SKIP {j_idx+1}/{len(jobs)}] {name} | val_ce_rec={100.0*(s_prev['val_ce_recovery'] or 0):.2f}%",
+                flush=True,
+            )
+            continue
+
+        pec.invalidate_unit_completion(run_dir)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        res = run_frozen_mask_loop(
+            model,
+            active_by_layer=job["active_by_layer"],
+            train_items=train_items,
+            val_items=val_items,
+            read_seed=job["read_seed"],
+            data_seed=job["data_seed"],
+            total_steps=args.total_steps,
+            warmup_steps=args.warmup_steps,
+            microbatch=args.microbatch,
+            grad_accum=args.grad_accum,
+            read_lr=args.read_lr,
+            eval_batch_size=args.eval_batch_size,
+            base_val_ce=base_val_ce,
+            dense_delta_ce=dense_delta_ce,
+        )
+
+        state_path = pec.save_fast_rewire_state(model, run_dir / "rewire_state.safetensors")
+        lora_info = pec.export_rewire_to_peft_lora(model, run_dir / "lora_export", base_model_name=pec.LLAMA31_8B_REPO)
+        survivors = pec.extract_fast_rewire_survivors(model)
+        pdc.write_json_atomic(run_dir / "config.json", cfg)
+        pdc.write_json_atomic(run_dir / "mask_manifest.json", job["mask_meta"])
+        pdc.write_json_atomic(run_dir / "survivors.json", survivors)
+        pdc.write_jsonl_atomic(run_dir / "steps.jsonl", res["step_logs"])
+
+        summary = {
+            "identity_sha256": id_sha,
+            "regime": args.regime,
+            "name": name,
+            "arm": job["arm"],
+            "k_total": len(survivors),
+            "val_ce_base": round(base_val_ce, 6),
+            "delta_ce_dense": round(dense_delta_ce, 6),
+            "val_ce_final": res["val_ce_final"],
+            "val_ce_recovery": res["val_ce_recovery"],
+            "rewire_state_sha256": pec.file_sha256(state_path),
+            "lora_export_sha256": lora_info["weights_sha256"],
+            "wall_sec": res["wall_sec"],
+            "sec_per_step": res["sec_per_step"],
+        }
+        pdc.write_json_atomic(run_dir / "summary.json", summary)
+        pec.mark_unit_complete(
+            run_dir,
+            identity_sha256=id_sha,
+            payload={"val_ce_recovery": summary["val_ce_recovery"], "lora_export_sha256": summary["lora_export_sha256"]},
+        )
+        all_summaries.append(summary)
+        if m_dir is not None:
+            pec.mirror_dir_bytes(run_dir, m_dir)
+
+        print(
+            f"  [{j_idx+1}/{len(jobs)}] {name:28s} | k={summary['k_total']:3d} | "
+            f"CE rec={100.0*(summary['val_ce_recovery'] or 0):6.2f}% | "
+            f"{summary['sec_per_step']:.3f} s/step ({summary['wall_sec']:.1f}s)",
+            flush=True,
+        )
+
+        # Timing Gate right after the very first fresh run
+        if not timing_written:
+            timing_written = True
+            rem_runs = len(jobs) - (j_idx + 1)
+            proj_hrs = (summary["wall_sec"] * len(jobs)) / 3600.0
+            rem_hrs = (summary["wall_sec"] * rem_runs) / 3600.0
+            proj = {
+                "measured_on": name,
+                "sec_per_step": summary["sec_per_step"],
+                "sec_per_run": summary["wall_sec"],
+                "total_runs": len(jobs),
+                "remaining_runs": rem_runs,
+                "projected_total_hours": round(proj_hrs, 3),
+                "projected_remaining_hours": round(rem_hrs, 3),
+                "est_total_cost_usd": round(proj_hrs * args.hourly_cost_usd, 2),
+            }
+            pdc.write_json_atomic(controls_root / "timing_projection.json", proj)
+            if mirror_controls:
+                pec.mirror_file_bytes(controls_root / "timing_projection.json", mirror_controls / "timing_projection.json")
+            print(
+                f"  [Timing Gate] {summary['sec_per_step']:.3f} s/step -> ~{summary['wall_sec']/60:.1f} min/run | "
+                f"{len(jobs)} runs = ~{proj_hrs:.2f} hrs (~${proj['est_total_cost_usd']:.2f} @ ${args.hourly_cost_usd:.2f}/hr)",
+                flush=True,
+            )
+            if args.max_projected_hours is not None and proj_hrs > args.max_projected_hours:
+                print(
+                    f"[STOP] Projected {proj_hrs:.2f}h > --max-projected-hours {args.max_projected_hours}; stopping cleanly.",
+                    flush=True,
+                )
+                return 0
+
+    # Compute Arm B vs Arm C val CE recovery Mann-Whitney summary
+    b_recs = [100.0 * s["val_ce_recovery"] for s in all_summaries if s["arm"] == "arm_b_reset_l0" and s["val_ce_recovery"] is not None]
+    c_recs = [100.0 * s["val_ce_recovery"] for s in all_summaries if s["arm"] == "arm_c_random_lnm" and s["val_ce_recovery"] is not None]
+    stats_block: dict[str, Any] = {"arm_b_ce_rec_pct": b_recs, "arm_c_ce_rec_pct": c_recs}
+    if b_recs and c_recs:
+        stats_block["arm_b_mean"] = round(float(np.mean(b_recs)), 3)
+        stats_block["arm_c_mean"] = round(float(np.mean(c_recs)), 3)
+        stats_block["arm_c_std"] = round(float(np.std(c_recs, ddof=1)), 3) if len(c_recs) > 1 else 0.0
+        stats_block["gap_pp"] = round(float(np.mean(b_recs) - np.mean(c_recs)), 3)
+        stats_block["mwu_one_sided_greater"] = pdc.exact_mann_whitney_u_pvalue(b_recs, c_recs, alternative="greater")
+        stats_block["mwu_two_sided"] = pdc.exact_mann_whitney_u_pvalue(b_recs, c_recs, alternative="two-sided")
+
+    controls_summary = {
+        "regime": args.regime,
+        "n_runs": len(all_summaries),
+        "val_ce_stats": stats_block,
+        "runs": all_summaries,
+    }
+    pdc.write_json_atomic(controls_root / "controls_summary.json", controls_summary)
+    if mirror_controls:
+        pec.mirror_file_bytes(controls_root / "controls_summary.json", mirror_controls / "controls_summary.json")
+    if args.upload_hf:
+        pec.upload_folder_to_hf(controls_root, path_in_repo=f"{pec.HF_BACKUP_PREFIX}/{args.regime}/controls")
+    print(f"[DONE controls:{args.regime}] val CE stats: {stats_block}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
