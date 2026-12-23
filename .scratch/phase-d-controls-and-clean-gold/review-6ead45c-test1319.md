@@ -66,9 +66,10 @@ Fix: treat `-` as a sign only at the start of an expression or after an operator
 | Finding | Earlier record |
 | --- | --- |
 | P1-1 drift abort | **Repeat pattern.** `review-87474e3.md` (Notes) flagged Stage 2c for raising after `complete.json`, so a rerun skips it. `experiment-lessons.md` also has it: "Gate resumption on the decision, not just a completed calculation". |
-| P1-1 crashed re-run | **Incomplete fix.** `6c1e7b6` added the identity check, but it does not bind the identity to the saved results. |
-| P1-2 | Same family as the "missing inputs are skipped silently" finding in `review-87474e3.md`; new code. |
-| P1-3, P2-1, P2-2, P2-3 | New. No earlier record found. |
+| P1-1 crashed re-run | **Repeat pattern and incomplete fix.** `experiment-lessons.md` line 12: "Bind measurements and resumed work to their actual inputs". `6c1e7b6` added the identity check, but it does not bind the identity to the saved results. |
+| P1-2 | **Repeat pattern.** `experiment-lessons.md` line 13 already says to fail, or mark coverage incomplete, if question text cannot be read. Also the same family as the silent-skip finding in `review-87474e3.md`. |
+| P1-3, P2-1, P2-2 | New. No earlier record found. |
+| P2-3 | Related to the coverage lessons (`experiment-lessons.md` lines 113 and 134: compare what is present with what was expected), but this case is new. |
 
 The review whose "items 1-5" `6c1e7b6` addresses is not in the repo, so it could not be compared.
 
