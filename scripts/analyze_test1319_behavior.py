@@ -727,12 +727,8 @@ def main() -> int:
         for name, recs in records.items() if name != "base"
     }
 
-    # Experiment B: Subgroup & 4-axis complexity analysis for key models
-    exp_b_targets = [
-        n for n in ("dense_k2", "k2_reset_l0_s42", "k2_reset_l0_s43", "dense_gold", "gold_reset_l0_s42", "gold_reset_l0_s43",
-                    "dense_offgrpo", "dense_ongrpo", "offgrpo_distill_r2_4n")
-        if n in records
-    ]
+    # Experiment B: Subgroup & 4-axis complexity analysis for EVERY evaluated model (Dense, Reset-L0, Random controls, GRPO)
+    exp_b_targets = [n for n in sorted(records.keys()) if n != "base"]
     exp_b = {
         name: compute_exp_b_subgroups(qids, features, records["base"], records[name])
         for name in exp_b_targets
