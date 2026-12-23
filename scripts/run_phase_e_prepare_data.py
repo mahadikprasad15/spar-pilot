@@ -137,10 +137,11 @@ def _generate_k2_rollouts_vllm(
             enforce_eager=False,
         )
 
-    prompts = [
+    prompt_strs = [
         pec.render_llama3_prompt(tokenizer, pec.GSM8K_USER_TEMPLATE.format(question=rows[idx]["question"]))
         for idx in indices
     ]
+    prompt_inputs = pec.build_vllm_prompt_inputs(tokenizer, prompt_strs)
     sp = SamplingParams(
         n=2,
         temperature=float(temperature),
@@ -150,7 +151,8 @@ def _generate_k2_rollouts_vllm(
         seed=int(seed),
     )
     t0 = time.time()
-    outputs = llm_engine.generate(prompts, sp)
+    outputs = llm_engine.generate(prompt_inputs, sp)
+    pec.assert_vllm_output_single_bos(outputs)
     wall = time.time() - t0
     print(f"[k=2 rollouts:{split_name}] Generated {len(outputs)}×2 completions in {wall:.1f}s", flush=True)
 
@@ -237,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[split] GSM8K train={len(train_idx)} / val={len(val_idx)} / test={len(test_rows)} (0 overlap)", flush=True)
 
     identity_payload = {
-        "stage": "phase_e_prepare_data_v1",
+        "stage": "phase_e_prepare_data_v2_single_bos",
         "model_rev": pec.LLAMA31_8B_REV,
         "gsm8k_rev": pec.GSM8K_REV,
         "math500_rev": pec.MATH500_REV,
@@ -252,6 +254,8 @@ def main(argv: list[str] | None = None) -> int:
     id_sha = pec.compute_identity_sha256(identity_payload)
     if pec.restore_from_mirror_if_needed(args.out_dir, args.mirror_dir, expected_identity_sha256=id_sha):
         print(f"[SKIP] Data prep already complete & verified (id={id_sha[:12]}...)", flush=True)
+        if args.upload_hf:
+            pec.upload_folder_to_hf(args.out_dir, path_in_repo=f"{pec.HF_BACKUP_PREFIX}/data")
         return 0
 
     pec.invalidate_unit_completion(args.out_dir)
@@ -280,29 +284,31 @@ def main(argv: list[str] | None = None) -> int:
         )
         for i in val_idx
     ]
-    test_items = [
-        {
+    test_items = []
+    for i, r in enumerate(test_rows):
+        p_str = pec.render_llama3_prompt(tokenizer, pec.GSM8K_USER_TEMPLATE.format(question=r["question"]))
+        test_items.append({
             "id": f"gsm8k:test:{i}",
             "source_index": i,
             "question": r["question"],
             "gold": r["answer"],
-            "prompt": pec.render_llama3_prompt(tokenizer, pec.GSM8K_USER_TEMPLATE.format(question=r["question"])),
-        }
-        for i, r in enumerate(test_rows)
-    ]
+            "prompt": p_str,
+            "prompt_ids": pec.encode_llama3_prompt_ids(tokenizer, p_str),
+        })
     math500_raw = [json.loads(line) for line in assets["math500_jsonl"].read_text(encoding="utf-8").splitlines() if line.strip()]
-    math500_items = [
-        {
+    math500_items = []
+    for i, r in enumerate(math500_raw):
+        p_str = pec.render_llama3_prompt(tokenizer, pec.MATH500_USER_TEMPLATE.format(problem=r["problem"]))
+        math500_items.append({
             "id": f"math500:{i}",
             "source_index": i,
             "problem": r["problem"],
             "answer": r["answer"],
             "level": int(r.get("level", 0)),
             "subject": str(r.get("subject", "")),
-            "prompt": pec.render_llama3_prompt(tokenizer, pec.MATH500_USER_TEMPLATE.format(problem=r["problem"])),
-        }
-        for i, r in enumerate(math500_raw)
-    ]
+            "prompt": p_str,
+            "prompt_ids": pec.encode_llama3_prompt_ids(tokenizer, p_str),
+        })
 
     pdc.write_jsonl_atomic(args.out_dir / "gold_train.jsonl", gold_train)
     pdc.write_jsonl_atomic(args.out_dir / "gold_val.jsonl", gold_val)

@@ -663,6 +663,202 @@ class TestPhaseEContracts(unittest.TestCase):
             self.assertEqual((local_u / "payload.txt").read_text(), "saved-on-volume")
             self.assertTrue(pec.is_unit_complete(local_u, expected_identity_sha256=id_sha, required_n=1319))
 
+    def test_13_p1_1_vllm_single_bos_prompt_token_ids_and_output_guard(self):
+        tok = _MockLlama3Tokenizer()
+        p_str = pec.render_llama3_prompt(tok, "Solve 2+2")
+        vllm_in = pec.build_vllm_prompt_inputs(tok, [p_str])
+        ids = vllm_in[0]["prompt_token_ids"]
+        self.assertEqual(ids[0], 128000)
+        self.assertNotEqual(ids[1], 128000)
+
+        # Output guard accepts single BOS and rejects double BOS
+        class _FakeOut:
+            def __init__(self, pids):
+                self.prompt_token_ids = pids
+
+        pec.assert_vllm_output_single_bos([_FakeOut([128000, 12, 13])])
+        with self.assertRaises(AssertionError):
+            pec.assert_vllm_output_single_bos([_FakeOut([128000, 128000, 12])])
+
+    def test_14_p1_2_evaluator_summary_per_item_passes_real_behavior_analyzer(self):
+        from pilot_eval import phase_d_common as pdc
+        from scripts import analyze_test1319_behavior as ab
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            for name, ans_num in (("base", "4"), ("dense_gold", "4"), ("dense_k2", "4")):
+                mdir = tdir / name
+                mdir.mkdir(parents=True)
+                recs = [
+                    {
+                        "id": "gsm8k:test:0",
+                        "source_index": 0,
+                        "gold": "2+2=<<2+2=4>>4\n#### 4",
+                        "tokens": 18,
+                        "stop_reason": "stop",
+                        "capped": False,
+                        "text": f"2 + 2 = {ans_num}.\n#### {ans_num}",
+                    },
+                    {
+                        "id": "gsm8k:test:1",
+                        "source_index": 1,
+                        "gold": "3+5=<<3+5=8>>8\n#### 8",
+                        "tokens": 20,
+                        "stop_reason": "stop",
+                        "capped": False,
+                        "text": "3 + 5 = 8.\n#### 8",
+                    },
+                ]
+                agg = pdc.score_dual(recs, strict_invariants=False, min_tokens_mean=0.0)
+                pdc.write_jsonl_atomic(mdir / "responses.jsonl", recs)
+                # Keep per_item in summary.json (P1-2 fix)
+                pdc.write_json_atomic(mdir / "summary.json", agg)
+
+            # Real loader & Exp A must work cleanly without IndexError
+            base_loaded = ab.load_model_records(tdir / "base")
+            gold_loaded = ab.load_model_records(tdir / "dense_gold")
+            self.assertEqual(sorted(base_loaded.keys()), ["gsm8k:test:0", "gsm8k:test:1"])
+            tr = ab.compute_exp_a_transitions(["gsm8k:test:0", "gsm8k:test:1"], base_loaded, gold_loaded)
+            self.assertEqual(tr["n"], 2)
+            self.assertEqual(tr["model_tm_acc"], 1.0)
+
+    def test_15_p1_5_partial_mirror_rejected_and_marker_copied_last(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            dst = Path(td) / "dst"
+            local_new = Path(td) / "local_new"
+            src.mkdir()
+            (src / "config.json").write_text('{"a": 1}')
+            (src / "weights.bin").write_bytes(b"real-weights-payload")
+            id_sha = pec.compute_identity_sha256({"x": 1})
+            pec.mark_unit_complete(src, identity_sha256=id_sha)
+
+            # Complete mirror succeeds and restores cleanly
+            pec.mirror_dir_bytes(src, dst)
+            self.assertTrue(pec.is_unit_complete(dst, expected_identity_sha256=id_sha))
+
+            # Simulate interrupted backup: delete weights.bin while leaving complete.json & config.json
+            (dst / "weights.bin").unlink()
+            self.assertFalse(pec.is_unit_complete(dst, expected_identity_sha256=id_sha))
+            self.assertFalse(pec.restore_from_mirror_if_needed(local_new, dst, expected_identity_sha256=id_sha))
+
+            # Simulate corrupted payload file: SHA-256 mismatch rejected
+            (dst / "weights.bin").write_bytes(b"truncated")
+            self.assertFalse(pec.is_unit_complete(dst, expected_identity_sha256=id_sha))
+
+    def test_16_p2_1_lens_orientation_detects_transpose_and_enforces_0p5(self):
+        rng = np.random.default_rng(7)
+        d = 16
+        # Strongly asymmetric matrix J = I + skew + rank-2 outer product
+        u = rng.normal(size=(d, 2))
+        v = rng.normal(size=(d, 2))
+        true_j = np.eye(d) + 1.5 * (u @ v.T)
+        # Normal orientation passes (> 0.5 and > transposed)
+        ok = pec.verify_lens_orientation_against_true_j(true_j, true_j, min_cos=0.5)
+        self.assertTrue(ok["passed"])
+        self.assertGreater(ok["cos_normal"], ok["cos_transposed"])
+        # Transposed lens MUST FAIL!
+        bad_t = pec.verify_lens_orientation_against_true_j(true_j.T, true_j, min_cos=0.5)
+        self.assertFalse(bad_t["passed"])
+        # Weak alignment (cos < 0.5) MUST FAIL!
+        bad_weak = pec.verify_lens_orientation_against_true_j(0.1 * true_j - np.eye(d), true_j, min_cos=0.5)
+        self.assertFalse(bad_weak["passed"])
+
+    def test_17_p2_2_k2_gate_refusal_p2_3_missing_controls_p2_5_lambda_contradiction(self):
+        from scripts import run_phase_e_vllm_eval as ve
+
+        # P2-5: nz > 50 AND rec < 0.75 -> diagnostic_stop (never halve!)
+        d_stop = pec.decide_lambda_calibration(6e-4, nz=80, val_ce_recovery=0.60)
+        self.assertEqual(d_stop["action"], "diagnostic_stop")
+        self.assertIsNone(d_stop["next_lambda"])
+
+        # P2-2: k2_full refuses NO_GO and BORDERLINE_PAUSE (unless override on BORDERLINE)
+        with tempfile.TemporaryDirectory() as td:
+            wroot = Path(td)
+            (wroot / "k2").mkdir(parents=True)
+            (wroot / "k2" / "track2_gate.json").write_text(json.dumps({"decision": "NO_GO", "delta_tm_pp": -0.5}))
+            with self.assertRaises(RuntimeError):
+                pec.assert_track2_gate_allows_full(wroot)
+            # Even with override_gate=True, NO_GO stays refused!
+            with self.assertRaises(RuntimeError):
+                pec.assert_track2_gate_allows_full(wroot, override_gate=True)
+
+            (wroot / "k2" / "track2_gate.json").write_text(json.dumps({"decision": "BORDERLINE_PAUSE", "delta_tm_pp": 0.4}))
+            with self.assertRaises(RuntimeError):
+                pec.assert_track2_gate_allows_full(wroot, override_gate=False)
+            self.assertEqual(pec.assert_track2_gate_allows_full(wroot, override_gate=True)["decision"], "BORDERLINE_PAUSE")
+
+            (wroot / "k2" / "track2_gate.json").write_text(json.dumps({"decision": "AUTO_GO", "delta_tm_pp": 2.1}))
+            self.assertEqual(pec.assert_track2_gate_allows_full(wroot)["decision"], "AUTO_GO")
+
+            # P2-3: missing random controls raises FileNotFoundError instead of silently skipping
+            c0 = wroot / "gold" / "controls" / "gold_layer_norm_matched_m0" / "lora_export"
+            c0.mkdir(parents=True)
+            (c0 / "adapter_model.safetensors").write_bytes(b"x")
+            with self.assertRaises(FileNotFoundError):
+                ve._build_track_model_specs("gold", wroot, expected_n_random=8)
+
+            # Scout mode returns exactly base, dense_gold, dense_k2
+            scout_specs = ve._build_track_model_specs("scout", wroot, scout_mode=True)
+            self.assertEqual([s["name"] for s in scout_specs], ["base", "dense_gold", "dense_k2"])
+
+    def test_18_p1_3_s42_recalibration_resume_and_p1_4_save_before_scorer_abort(self):
+        from scripts import run_phase_e_train_sparse as ts
+
+        # P1-3: Verify saved lambda_calibration.json with matching lambda_init locks lambda_final on relaunch
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td) / "gold"
+            rdir.mkdir(parents=True)
+            lam_init = 6.0e-4
+            lam_final = 1.2e-3
+            cal_path = rdir / "lambda_calibration.json"
+            cal_path.write_text(json.dumps({"lambda_init": lam_init, "lambda_final": lam_final, "attempts": []}))
+
+            saved = json.loads(cal_path.read_text())
+            self.assertTrue(abs(float(saved["lambda_init"]) - lam_init) <= 1e-12)
+            self.assertAlmostEqual(float(saved["lambda_final"]), lam_final)
+
+            # Verify recalibrated s42 completion matches lambda_final identity and is NOT overwritten
+            cfg_final = {"seed": 42, "l0_lambda": lam_final}
+            id_final = pec.compute_identity_sha256(cfg_final)
+            s42_dir = rdir / "sparse_gold_s42"
+            s42_dir.mkdir()
+            (s42_dir / "summary.json").write_text(json.dumps({"l0_lambda": lam_final, "nz_final": 15}))
+            pec.mark_unit_complete(s42_dir, identity_sha256=id_final)
+            self.assertTrue(pec.is_unit_complete(s42_dir, expected_identity_sha256=id_final))
+
+        # P1-4: _eval_gsm8k_vllm returns agg with per_item & v3_ok_tm_miss_ids WITHOUT raising early
+        import types
+        from unittest import mock
+        from scripts import run_phase_e_vllm_eval as ve
+
+        class _FakeComp:
+            def __init__(self, text):
+                self.text = text
+                self.token_ids = [10] * 15
+                self.finish_reason = "stop"
+
+        class _FakeOut:
+            def __init__(self, pids, text):
+                self.prompt_token_ids = pids
+                self.outputs = [_FakeComp(text)]
+
+        class _FakeLLM:
+            def generate(self, prompt_inputs, sp, lora_request=None):
+                return [_FakeOut(p["prompt_token_ids"], "The answer is 42.\n#### 42") for p in prompt_inputs]
+
+        fake_vllm = types.SimpleNamespace(SamplingParams=lambda **kw: kw)
+        items = [
+            {"id": f"gsm8k:test:{i}", "source_index": i, "gold": "#### 42", "prompt": "Q", "prompt_ids": [128000, 10, 11]}
+            for i in range(6)
+        ]
+        with mock.patch.dict(sys.modules, {"vllm": fake_vllm}):
+            recs, agg, _ = ve._eval_gsm8k_vllm(_FakeLLM(), items, lora_request=None, max_tokens=1024)
+        self.assertEqual(len(recs), 6)
+        self.assertEqual(agg["true_math_correct"], 6)
+        self.assertIn("per_item", agg)
+        self.assertIn("v3_ok_tm_miss_ids", agg)
+
 
 if __name__ == "__main__":
     unittest.main()

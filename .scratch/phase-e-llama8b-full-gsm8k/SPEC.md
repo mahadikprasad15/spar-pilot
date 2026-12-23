@@ -141,10 +141,13 @@ Given a frozen binary `FastRewireMLP` checkpoint (`log_alpha ∈ {+20, -20}`, de
   - `read_lr = 3.0e-3` (`AdamW`, `betas=(0.9, 0.99)`, `clip_norm=1.0`), `mask_lr = 0.10` (`AdamW`, `betas=(0.9, 0.99)`, unclipped).
   - **Initial $\lambda$:** $\lambda_{\text{init}} = 6.0 \times 10^{-4} \cdot (\Delta\text{CE}_{\text{dense}} / 0.1777)$.
   - **Pre-specified `s42` Band Check (zero `test-1319` peeking):** After `s42` finishes:
-    - Target band: `6 <= nz <= 50` AND `val_ce_recovery >= 0.80`.
-    - If `nz < 6` or `val_ce_recovery < 0.75`: set `lambda = 0.5 * lambda_init` and rerun `s42` once (`s42_cal`).
-    - If `nz > 50`: set `lambda = 2.0 * lambda_init` and rerun `s42` once (`s42_cal`).
-    - Lock the resulting `lambda_final` for `s43` and record both in `lambda_calibration.json`.
+    - Target band: `6 <= nz <= 50` AND `val_ce_recovery >= 0.75`.
+    - Priority order (unambiguous):
+      1. If `nz > 50` AND `val_ce_recovery < 0.75`: halt as `diagnostic_stop` (too many neurons AND poor recovery indicates an optimization/LR issue; halving $\lambda$ would push `nz` even higher).
+      2. Else if `nz > 50`: set `lambda = 2.0 * lambda_init` and rerun `s42` once.
+      3. Else if `nz < 6` OR `val_ce_recovery < 0.75`: set `lambda = 0.5 * lambda_init` and rerun `s42` once.
+      4. Else (`6 <= nz <= 50` and `val_ce_recovery >= 0.75`): accept `lambda_init`.
+    - Lock the resulting `lambda_final` in `lambda_calibration.json` so both `s43` and any subsequent resume read `lambda_final` without overwriting calibrated `s42`.
   - **Hardening Gate at `step = 960`:** Clear `SharedMaskCache`, install deterministic gate (`set_gate(model, None)`) **BEFORE** computing `val_ce_before`, then freeze `log_alpha` (`+20 / -20`, `requires_grad=False`), compute `val_ce_after`, write `hardening.json`, assert `val_ce_after - val_ce_before < 0.003`.
   - **Save Order (Crash-Safe):** Save `rewire_state.safetensors`, `lora_export/`, `survivors.json`, `steps.jsonl`, `config.json` **before** running hardening assertion or eval; write `complete.json` (with `identity_sha256`) only after all invariants pass.
 
@@ -166,7 +169,7 @@ Evaluates `base` and `dense_k2` on full `test-1319` (`+ MATH-500`) in vLLM BF16 
   - **`NO_GO`**: `delta_tm_pp <= 0.0` (script runs Exp A/B/C for `dense_k2` vs `base`, archives the negative result, and stops Track 2 with exit code `0`).
 
 ### 4.6 Evaluation, Scorer & Analysis Spec (`run_phase_e_vllm_eval.py` + `run_phase_e_analyze.py`)
-- **vLLM Greedy Eval:** `temperature=0.0`, `max_tokens=1024` (`GSM8K test-1319`) and `max_tokens=1536` (`MATH-500`), `stop_token_ids=[128001, 128009]`, `enable_lora=True`, `max_lora_rank=1`, `dtype="bfloat16"`. Save full `responses.jsonl` + `config.json` + `summary.json` + `complete.json` per model.
+- **vLLM Greedy Eval:** `temperature=0.0`, `max_tokens=1024` (`GSM8K test-1319`) and `max_tokens=1536` (`MATH-500`), `stop_token_ids=[128001, 128009]`, `enable_lora=True`, `max_lora_rank=8` (compatible across vLLM v0.6–v0.16+), `dtype="bfloat16"`. Pass pre-tokenized `{"prompt_token_ids": ...}` (`add_special_tokens=False`) to every `llm.generate` call and assert single leading BOS (`128000`) on every returned `RequestOutput`. Save full `responses.jsonl` + `config.json` + `summary.json` (including `per_item`) + `complete.json` per model (for both GSM8K and MATH-500).
 - **Dual Scorer Guard:** Score every GSM8K response with both `True-Math` and `flexible-v3`; log every `v3_ok_tm_miss` ID; assert `tokens_mean > 10.0` (collapsed controls flagged without crashing other models) and `v3_ok_tm_miss <= 5`.
 - **Stage 1 CE Decomposition on `val473`:** Exact additive 3-coarse (`formatting_delim`, `numeric_op`, `reasoning_prose`) + 6-fine (`newlines_eos`, `syntax_markup`, `digits_only`, `math_ops`, `discourse_transitions`, `reasoning_prose_body`) + `post_equals_digit` + 1st-vs-2nd `<<` occurrence, with `10,000`-resample problem-level paired bootstrap 95% CIs (`FP32` logits). Note Llama-3.1 EOS token ID (`128009`) explicitly included in `newlines_eos` and `formatting_delim`!
 - **CPU Experiments A, B, and C:** Run `scripts/analyze_test1319_behavior.py` directly on each track's `test-1319` responses against pinned `openai/gsm8k` parquet (zero missing-text risk):

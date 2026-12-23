@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$TRACK" ]]; then
-  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|gold|k2_gate|k2_full> [--upload-hf] [--skip-math500]" >&2
+  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|gold|k2_gate|k2_full> [--upload-hf] [--skip-math500]" >&2
   exit 2
 fi
 
@@ -57,6 +57,19 @@ case "$TRACK" in
       python3 -u scripts/run_phase_e_prepare_data.py $UPLOAD_HF || exit $?
     ;;
 
+  scout)
+    run_step "Scout 1/5: Data Prep + Single-BOS k=2 Rollouts" \
+      python3 -u scripts/run_phase_e_prepare_data.py --skip-lens-download $UPLOAD_HF || exit $?
+    run_step "Scout 2/5: Dense Gold LoRA (2 ep, 7,000 train)" \
+      python3 -u scripts/run_phase_e_train_dense.py --regime gold $UPLOAD_HF || exit $?
+    run_step "Scout 3/5: Dense k=2 LoRA (2 ep, ~6,230 train)" \
+      python3 -u scripts/run_phase_e_train_dense.py --regime k2 $UPLOAD_HF || exit $?
+    run_step "Scout 4/5: Single-BOS vLLM Eval (Base + Dense Gold + Dense k=2 on test-1319 & MATH-500)" \
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode scout $SKIP_MATH500 $UPLOAD_HF || exit $?
+    run_step "Scout 5/5: CPU Exp A & Exp B Subgroup Breakdown (Dense Gold & Dense k=2 vs Base)" \
+      python3 -u scripts/run_phase_e_analyze.py --regime scout --only behavior $UPLOAD_HF || exit $?
+    ;;
+
   gold)
     run_step "Stage 1: Ensure Data Prep (Gold + k=2)" \
       python3 -u scripts/run_phase_e_prepare_data.py $UPLOAD_HF || exit $?
@@ -85,7 +98,7 @@ case "$TRACK" in
       python3 -u scripts/run_phase_e_vllm_eval.py --mode k2_gate $SKIP_MATH500 $UPLOAD_HF
     rc=$?
     run_step "Stage 3A-Behavior: Dense k=2 Exp A/B/C vs Base" \
-      python3 -u scripts/run_phase_e_analyze.py --regime k2 --only behavior $UPLOAD_HF || true
+      python3 -u scripts/run_phase_e_analyze.py --regime k2 --only behavior $UPLOAD_HF || exit $?
     exit "$rc"
     ;;
 
@@ -101,7 +114,7 @@ case "$TRACK" in
     ;;
 
   *)
-    echo "Invalid --track '$TRACK' (expected prep|gold|k2_gate|k2_full)" >&2
+    echo "Invalid --track '$TRACK' (expected prep|scout|gold|k2_gate|k2_full)" >&2
     exit 2
     ;;
 esac

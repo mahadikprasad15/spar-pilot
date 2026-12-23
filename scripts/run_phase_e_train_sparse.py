@@ -347,8 +347,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mask-lr", type=float, default=0.10)
     ap.add_argument("--eval-batch-size", type=int, default=8)
     ap.add_argument("--allow-hardening-drift", action="store_true")
+    ap.add_argument("--override-k2-gate", action="store_true")
     ap.add_argument("--upload-hf", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.regime == "k2":
+        pec.assert_track2_gate_allows_full(args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
 
     regime_dir = args.work_root / args.regime
     mirror_regime = args.mirror_root / args.regime if args.mirror_root else None
@@ -359,6 +363,30 @@ def main(argv: list[str] | None = None) -> int:
     base_val_ce = float(dense_summary["val_ce_base"])
     dense_delta_ce = float(dense_summary["delta_ce_dense"])
     lam_init = float(args.lambda_override) if args.lambda_override is not None else pec.headroom_scaled_lambda(dense_delta_ce)
+
+    # P1-3 fix: resume from saved lambda_calibration.json if it matches lam_init so relaunch never overwrites calibrated s42!
+    cal_path = regime_dir / "lambda_calibration.json"
+    mirror_cal_path = (mirror_regime / "lambda_calibration.json") if mirror_regime else None
+    if not cal_path.exists() and mirror_cal_path is not None and mirror_cal_path.exists():
+        pec.mirror_file_bytes(mirror_cal_path, cal_path)
+
+    cal_record: dict[str, Any] = {"lambda_init": lam_init, "attempts": []}
+    lambda_final = lam_init
+    already_calibrated = False
+    if cal_path.exists() and args.lambda_override is None and not args.no_calibrate_s42:
+        saved_cal = json.loads(cal_path.read_text(encoding="utf-8"))
+        if (
+            isinstance(saved_cal, dict)
+            and "lambda_final" in saved_cal
+            and abs(float(saved_cal.get("lambda_init", -1.0)) - lam_init) <= 1e-12
+        ):
+            cal_record = saved_cal
+            lambda_final = float(saved_cal["lambda_final"])
+            already_calibrated = True
+            print(
+                f"[resume-cal:{args.regime}] Loaded locked λ_final={lambda_final:.3e} from {cal_path}",
+                flush=True,
+            )
 
     train_path = args.data_dir / f"{args.regime}_train.jsonl"
     val_path = args.data_dir / f"{args.regime}_val.jsonl"
@@ -382,9 +410,6 @@ def main(argv: list[str] | None = None) -> int:
     model.enable_input_require_grads()
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    cal_record: dict[str, Any] = {"lambda_init": lam_init, "attempts": []}
-    lambda_final = lam_init
-
     for idx, seed in enumerate(args.seeds):
         run_dir = regime_dir / f"sparse_{args.regime}_s{seed}"
         m_dir = (mirror_regime / f"sparse_{args.regime}_s{seed}") if mirror_regime else None
@@ -403,13 +428,19 @@ def main(argv: list[str] | None = None) -> int:
             dense_delta_ce=dense_delta_ce,
             args=args,
         )
-        if idx == 0 and not args.no_calibrate_s42 and args.lambda_override is None:
+        if idx == 0 and not already_calibrated and not args.no_calibrate_s42 and args.lambda_override is None:
             decision = pec.decide_lambda_calibration(
                 lambda_final,
                 nz=int(sum_s["nz_final"]),
                 val_ce_recovery=float(sum_s["val_ce_recovery"] or 0.0),
             )
             cal_record["attempts"].append({"lambda": lambda_final, "nz": sum_s["nz_final"], "rec": sum_s["val_ce_recovery"], "decision": decision})
+            if decision["action"] == "diagnostic_stop":
+                cal_record["status"] = "diagnostic_stop"
+                pdc.write_json_atomic(cal_path, cal_record)
+                if mirror_cal_path:
+                    pec.mirror_file_bytes(cal_path, mirror_cal_path)
+                raise RuntimeError(f"Sparse {args.regime} s{seed} hit diagnostic_stop: {decision['reason']}")
             if decision["action"] != "accept":
                 # Archive first attempt and rerun s42 once with adjusted lambda
                 arch_dir = regime_dir / f"sparse_{args.regime}_s{seed}_attempt1"
@@ -438,9 +469,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 cal_record["attempts"].append({"lambda": lambda_final, "nz": sum_s2["nz_final"], "rec": sum_s2["val_ce_recovery"], "decision": {"action": "locked_after_recal"}})
             cal_record["lambda_final"] = lambda_final
-            pdc.write_json_atomic(regime_dir / "lambda_calibration.json", cal_record)
-            if mirror_regime:
-                pec.mirror_file_bytes(regime_dir / "lambda_calibration.json", mirror_regime / "lambda_calibration.json")
+            pdc.write_json_atomic(cal_path, cal_record)
+            if mirror_cal_path:
+                pec.mirror_file_bytes(cal_path, mirror_cal_path)
 
     if args.upload_hf:
         for seed in args.seeds:

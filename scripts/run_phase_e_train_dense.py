@@ -218,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
     id_sha = pec.compute_identity_sha256(cfg)
     if pec.restore_from_mirror_if_needed(out_dir, mirror_dir, expected_identity_sha256=id_sha):
         print(f"[SKIP] Dense {args.regime} already complete (id={id_sha[:12]}...)", flush=True)
+        if args.upload_hf:
+            pec.upload_folder_to_hf(out_dir, path_in_repo=f"{pec.HF_BACKUP_PREFIX}/{args.regime}/dense_{args.regime}")
         return 0
 
     pec.invalidate_unit_completion(out_dir)

@@ -244,17 +244,24 @@ def run_lens_and_subspace_audit(
     rlens_path = lens_dir / pec.LLAMA31_RLENS_FILE
     jlens = pec.load_neuronpedia_lens_pt(jlens_path)
     rlens = pec.load_neuronpedia_lens_pt(rlens_path)
-    j_orient = pec.verify_lens_orientation(jlens, check_layer=30)
-    r_orient = pec.verify_lens_orientation(rlens, check_layer=30)
-    print(f"[lenses] Orientation check: J-Lens={j_orient['cos_to_identity']}, R-Lens={r_orient['cos_to_identity']}", flush=True)
-    if not (j_orient["passed"] and r_orient["passed"]):
-        raise AssertionError(f"Lens orientation check failed: J={j_orient}, R={r_orient}")
 
     tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
     id_to_str = [tok.decode([i], skip_special_tokens=False) for i in range(len(tok))]
 
-    # Load only down_proj weights, final norm, and lm_head onto CPU (fast, zero GPU needed if desired)
+    # Load base model on CPU once for both orientation check (Layer 31 directional derivative; P2-1)
+    # and down_proj / norm / lm_head extraction
     model = AutoModelForCausalLM.from_pretrained(str(model_dir), torch_dtype=torch.bfloat16, local_files_only=True)
+    j_orient = pec.verify_lens_orientation_with_model(jlens, model, check_layer=30, min_cos=0.5)
+    r_orient = pec.verify_lens_orientation_with_model(rlens, model, check_layer=30, min_cos=0.5)
+    print(
+        f"[lenses] Orientation check (SPEC cos>0.5, normal>transposed): "
+        f"J-Lens=({j_orient['cos_normal']:.4f} vs T={j_orient['cos_transposed']:.4f}), "
+        f"R-Lens=({r_orient['cos_normal']:.4f} vs T={r_orient['cos_transposed']:.4f})",
+        flush=True,
+    )
+    if not (j_orient["passed"] and r_orient["passed"]):
+        raise AssertionError(f"Lens orientation check failed: J={j_orient}, R={r_orient}")
+
     down_by_layer = {
         idx: layer.mlp.down_proj.weight.detach().float().cpu()
         for idx, layer in enumerate(model.model.layers)
@@ -262,6 +269,11 @@ def run_lens_and_subspace_audit(
     norm_w = model.model.norm.weight.detach().float().cpu()
     w_u = model.lm_head.weight.detach().float().cpu()
     del model
+
+    # P2-4 fix: preconvert float64 numpy arrays ONCE before the 1,000-draw null (~2s instead of ~3 hrs!)
+    downs_f64 = {L: pdc._to_numpy_f64(w) for L, w in down_by_layer.items()}
+    jlens_f64 = {L: pdc._to_numpy_f64(j) for L, j in jlens.items()}
+    rlens_f64 = {L: pdc._to_numpy_f64(j) for L, j in rlens.items()}
 
     rdir = work_root / regime
     s42 = json.loads((rdir / f"sparse_{regime}_s42" / "survivors.json").read_text(encoding="utf-8"))
@@ -279,10 +291,10 @@ def run_lens_and_subspace_audit(
             ),
         }
 
-    # 2. Seed-to-seed O(s42, s43) & C(s43 <- s42) + 1,000-draw real-neuron null
-    s42_s43_raw = pec.compute_subspace_coverage_and_overlap(s42, s43, down_by_layer, j_by_layer=None)
-    s42_s43_j = pec.compute_subspace_coverage_and_overlap(s42, s43, down_by_layer, j_by_layer=jlens)
-    s42_s43_r = pec.compute_subspace_coverage_and_overlap(s42, s43, down_by_layer, j_by_layer=rlens)
+    # 2. Seed-to-seed O(s42, s43) & C(s43 <- s42) + 1,000-draw real-neuron null (preconverted f64 -> ~2s!)
+    s42_s43_raw = pec.compute_subspace_coverage_and_overlap(s42, s43, downs_f64, j_by_layer=None, preconverted=True)
+    s42_s43_j = pec.compute_subspace_coverage_and_overlap(s42, s43, downs_f64, j_by_layer=jlens_f64, preconverted=True)
+    s42_s43_r = pec.compute_subspace_coverage_and_overlap(s42, s43, downs_f64, j_by_layer=rlens_f64, preconverted=True)
 
     rng = np.random.default_rng(2026)
     n_inter = pec.LLAMA31_8B_INTERMEDIATE
@@ -297,8 +309,12 @@ def run_lens_and_subspace_audit(
             picks = rng.choice(n_inter, size=cnt, replace=False)
             for j in picks:
                 rand_set.append({"layer": L, "idx": int(j)})
-        null_o_raw.append(pec.compute_subspace_coverage_and_overlap(s42, rand_set, down_by_layer)["overlap_O_S_R"])
-        r_res = pec.compute_subspace_coverage_and_overlap(s42, rand_set, down_by_layer, j_by_layer=rlens)
+        null_o_raw.append(
+            pec.compute_subspace_coverage_and_overlap(s42, rand_set, downs_f64, preconverted=True)["overlap_O_S_R"]
+        )
+        r_res = pec.compute_subspace_coverage_and_overlap(
+            s42, rand_set, downs_f64, j_by_layer=rlens_f64, preconverted=True
+        )
         null_o_r.append(r_res["overlap_O_S_R"])
         null_c_r.append(r_res["energy_coverage_C_R_from_S"])
 
@@ -335,10 +351,10 @@ def run_lens_and_subspace_audit(
             "rlens_18probe": pdc.compute_rlens_18probe_stats(
                 r_surv, down_by_layer, norm_w, w_u, rlens, id_to_str, final_layer=pec.LLAMA31_8B_FINAL_LAYER
             ),
-            "vs_s42_raw": pec.compute_subspace_coverage_and_overlap(s42, r_surv, down_by_layer),
-            "vs_s42_jlens": pec.compute_subspace_coverage_and_overlap(s42, r_surv, down_by_layer, j_by_layer=jlens),
-            "vs_s42_rlens": pec.compute_subspace_coverage_and_overlap(s42, r_surv, down_by_layer, j_by_layer=rlens),
-            "vs_s43_rlens": pec.compute_subspace_coverage_and_overlap(s43, r_surv, down_by_layer, j_by_layer=rlens),
+            "vs_s42_raw": pec.compute_subspace_coverage_and_overlap(s42, r_surv, downs_f64, preconverted=True),
+            "vs_s42_jlens": pec.compute_subspace_coverage_and_overlap(s42, r_surv, downs_f64, j_by_layer=jlens_f64, preconverted=True),
+            "vs_s42_rlens": pec.compute_subspace_coverage_and_overlap(s42, r_surv, downs_f64, j_by_layer=rlens_f64, preconverted=True),
+            "vs_s43_rlens": pec.compute_subspace_coverage_and_overlap(s43, r_surv, downs_f64, j_by_layer=rlens_f64, preconverted=True),
             "rlens_write_svd": {
                 "singular_values": svd_r["singular_values"],
                 "explained_variance_ratio": svd_r["explained_variance_ratio"],
@@ -380,7 +396,7 @@ def run_lens_and_subspace_audit(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase E Analysis Suite: val473 CE decomp + CPU Exp A/B/C + J/R-Lens Audit")
-    ap.add_argument("--regime", choices=("gold", "k2"), required=True)
+    ap.add_argument("--regime", choices=("scout", "gold", "k2"), required=True)
     ap.add_argument("--only", default="ce_decomp,behavior,lenses", help="Comma-separated stages to run")
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
     ap.add_argument("--lens-dir", type=Path, default=Path("/root/lenses"))

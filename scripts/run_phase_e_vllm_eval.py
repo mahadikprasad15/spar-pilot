@@ -36,7 +36,31 @@ from pilot_eval import phase_e_common as pec  # noqa: E402
 from scripts import run_phase_e_headroom_probe as probe  # noqa: E402
 
 
-def _build_track_model_specs(regime: str, work_root: Path, *, gate_only: bool = False) -> list[dict[str, Any]]:
+def _build_track_model_specs(
+    regime: str,
+    work_root: Path,
+    *,
+    gate_only: bool = False,
+    scout_mode: bool = False,
+    expected_n_random: int = 8,
+) -> list[dict[str, Any]]:
+    if scout_mode:
+        return [
+            {"name": "base", "lora_dir": None, "rewire_state": None, "kind": "base"},
+            {
+                "name": "dense_gold",
+                "lora_dir": work_root / "gold" / "dense_gold" / "adapter",
+                "rewire_state": None,
+                "kind": "dense_lora",
+            },
+            {
+                "name": "dense_k2",
+                "lora_dir": work_root / "k2" / "dense_k2" / "adapter",
+                "rewire_state": None,
+                "kind": "dense_lora",
+            },
+        ]
+
     rdir = work_root / regime
     specs: list[dict[str, Any]] = [
         {"name": "base", "lora_dir": None, "rewire_state": None, "kind": "base"},
@@ -67,16 +91,40 @@ def _build_track_model_specs(regime: str, work_root: Path, *, gate_only: bool = 
             "rewire_state": d / "rewire_state.safetensors",
             "kind": "reset_l0",
         })
-    for m in range(8):
+    # P2-3 fix: require ALL expected_n_random draws (never silently skip missing draws!)
+    missing_rand: list[str] = []
+    for m in range(int(expected_n_random)):
         d = cdir / f"{regime}_layer_norm_matched_m{m}"
-        if d.exists():
+        if not (d / "lora_export" / "adapter_model.safetensors").exists():
+            missing_rand.append(str(d))
+        else:
             specs.append({
                 "name": f"{regime}_layer_norm_matched_m{m}",
                 "lora_dir": d / "lora_export",
                 "rewire_state": d / "rewire_state.safetensors",
                 "kind": "random_lnm",
             })
+    if missing_rand:
+        raise FileNotFoundError(
+            f"Missing {len(missing_rand)}/{expected_n_random} required random controls for {regime}: {missing_rand}"
+        )
     return specs
+
+
+def _items_to_vllm_prompt_inputs(items: list[dict[str, Any]], tokenizer: Any | None = None) -> list[dict[str, list[int]]]:
+    """Build single-BOS ``{'prompt_token_ids': ...}`` inputs for vLLM (P1-1)."""
+    out: list[dict[str, list[int]]] = []
+    for it in items:
+        if "prompt_ids" in it and it["prompt_ids"]:
+            ids = [int(x) for x in it["prompt_ids"]]
+            if len(ids) < 2 or ids[0] != pec.LLAMA3_BOS_ID or ids[1] == pec.LLAMA3_BOS_ID:
+                raise AssertionError(f"Item {it.get('id')}: invalid prompt_ids prefix {ids[:4]}")
+            out.append({"prompt_token_ids": ids})
+        else:
+            if tokenizer is None:
+                raise ValueError(f"Item {it.get('id')} lacks prompt_ids and no tokenizer was supplied")
+            out.append({"prompt_token_ids": pec.encode_llama3_prompt_ids(tokenizer, it["prompt"])})
+    return out
 
 
 def _eval_gsm8k_vllm(
@@ -85,17 +133,19 @@ def _eval_gsm8k_vllm(
     *,
     lora_request: Any,
     max_tokens: int,
+    tokenizer: Any | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], float]:
     from vllm import SamplingParams
 
-    prompts = [it["prompt"] for it in items]
+    prompt_inputs = _items_to_vllm_prompt_inputs(items, tokenizer=tokenizer)
     sp = SamplingParams(
         temperature=0.0,
         max_tokens=int(max_tokens),
         stop_token_ids=list(pec.LLAMA3_STOP_IDS),
     )
     t0 = time.time()
-    outputs = llm.generate(prompts, sp, lora_request=lora_request)
+    outputs = llm.generate(prompt_inputs, sp, lora_request=lora_request)
+    pec.assert_vllm_output_single_bos(outputs)
     wall = time.time() - t0
 
     records: list[dict[str, Any]] = []
@@ -114,11 +164,9 @@ def _eval_gsm8k_vllm(
         })
 
     agg = pdc.score_dual(records, strict_invariants=False, min_tokens_mean=10.0)
-    # Attach explicit v3_ok_tm_miss IDs and enforce Phase E Llama-3 bound (<= 5 out of 1,319)
+    # P1-4 fix: record miss IDs here; do NOT abort before caller saves responses & summary!
     miss_ids = [r["id"] for r in agg["per_item"] if r["v3_correct"] and not r["true_math_correct"]]
     agg["v3_ok_tm_miss_ids"] = miss_ids
-    if len(miss_ids) > 5:
-        raise AssertionError(f"v3_ok_tm_miss={len(miss_ids)} > 5 on GSM8K eval: {miss_ids[:10]}")
     return records, agg, wall
 
 
@@ -128,17 +176,19 @@ def _eval_math500_vllm(
     *,
     lora_request: Any,
     max_tokens: int,
+    tokenizer: Any | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], float]:
     from vllm import SamplingParams
 
-    prompts = [it["prompt"] for it in items]
+    prompt_inputs = _items_to_vllm_prompt_inputs(items, tokenizer=tokenizer)
     sp = SamplingParams(
         temperature=0.0,
         max_tokens=int(max_tokens),
         stop_token_ids=list(pec.LLAMA3_STOP_IDS),
     )
     t0 = time.time()
-    outputs = llm.generate(prompts, sp, lora_request=lora_request)
+    outputs = llm.generate(prompt_inputs, sp, lora_request=lora_request)
+    pec.assert_vllm_output_single_bos(outputs)
     wall = time.time() - t0
 
     records: list[dict[str, Any]] = []
@@ -287,7 +337,7 @@ def _run_pytorch_vs_vllm_parity_gate(
         model=str(model_dir),
         dtype="bfloat16",
         enable_lora=True,
-        max_lora_rank=1,
+        max_lora_rank=8,
         max_model_len=2560,
         gpu_memory_utilization=float(gpu_memory_utilization),
     )
@@ -295,7 +345,7 @@ def _run_pytorch_vs_vllm_parity_gate(
     all_ok = True
     for idx, tgt in enumerate(targets, start=1):
         lr = LoRARequest(tgt["name"], idx, str(tgt["lora_dir"]))
-        _, vagg, wall = _eval_gsm8k_vllm(llm, subset, lora_request=lr, max_tokens=max_tokens)
+        _, vagg, wall = _eval_gsm8k_vllm(llm, subset, lora_request=lr, max_tokens=max_tokens, tokenizer=tok)
         pt = pt_results[tgt["name"]]
         v_tm = {r["id"]: int(r["true_math_correct"]) for r in vagg["per_item"]}
         agree = sum(int(v_tm[k] == pt["per_item_tm"][k]) for k in v_tm) / max(len(v_tm), 1)
@@ -334,8 +384,8 @@ def _run_pytorch_vs_vllm_parity_gate(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Phase E vLLM BF16 LoRA Evaluator, Parity Gate & Track 2 Gate")
-    ap.add_argument("--mode", choices=("gold", "k2_gate", "k2_full", "parity_gate"), required=True)
+    ap = argparse.ArgumentParser(description="Phase E vLLM BF16 LoRA Evaluator, Parity Gate, Scout & Track 2 Gate")
+    ap.add_argument("--mode", choices=("scout", "gold", "k2_gate", "k2_full", "parity_gate"), required=True)
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
     ap.add_argument("--data-dir", type=Path, default=Path("/root/phase-e-work/data"))
     ap.add_argument("--work-root", type=Path, default=Path("/root/phase-e-work"))
@@ -344,9 +394,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--math500-max-tokens", type=int, default=1536)
     ap.add_argument("--skip-math500", action="store_true")
     ap.add_argument("--n-parity", type=int, default=150)
+    ap.add_argument("--expected-n-random", type=int, default=8)
+    ap.add_argument("--override-k2-gate", action="store_true")
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     ap.add_argument("--upload-hf", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.mode == "k2_full":
+        pec.assert_track2_gate_allows_full(args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
 
     gsm8k_path = args.data_dir / "gsm8k_test1319.jsonl"
     math500_path = args.data_dir / "math500_test.jsonl"
@@ -367,8 +422,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    regime = "gold" if args.mode == "gold" else "k2"
-    specs = _build_track_model_specs(regime, args.work_root, gate_only=(args.mode == "k2_gate"))
+    regime = "scout" if args.mode == "scout" else ("gold" if args.mode == "gold" else "k2")
+    specs = _build_track_model_specs(
+        regime,
+        args.work_root,
+        gate_only=(args.mode == "k2_gate"),
+        scout_mode=(args.mode == "scout"),
+        expected_n_random=args.expected_n_random,
+    )
 
     # Verify every expected LoRA directory exists before initializing vLLM
     for sp in specs:
@@ -384,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
     def _model_id(sp: dict[str, Any], bench: str, data_sha: str, max_tok: int) -> str:
         lora_sha = pec.dir_safetensors_sha256(sp["lora_dir"]) if sp["lora_dir"] is not None else "base_none"
         return pec.compute_identity_sha256({
-            "stage": f"phase_e_vllm_eval_{bench}_v1",
+            "stage": f"phase_e_vllm_eval_{bench}_v2_single_bos",
             "model_rev": pec.LLAMA31_8B_REV,
             "name": sp["name"],
             "lora_sha256": lora_sha,
@@ -411,17 +472,20 @@ def main(argv: list[str] | None = None) -> int:
 
     llm = None
     LoRARequest = None
+    tokenizer = None
     if pending_any:
+        from transformers import AutoTokenizer
         from vllm import LLM
         from vllm.lora.request import LoRARequest as _LoRARequest
 
+        tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir), local_files_only=True)
         LoRARequest = _LoRARequest
-        print(f"[vllm_eval:{args.mode}] Initializing persistent vLLM BF16 LoRA engine for {len(specs)} models ...", flush=True)
+        print(f"[vllm_eval:{args.mode}] Initializing persistent vLLM BF16 LoRA engine (max_lora_rank=8) for {len(specs)} models ...", flush=True)
         llm = LLM(
             model=str(args.model_dir),
             dtype="bfloat16",
             enable_lora=True,
-            max_lora_rank=1,
+            max_lora_rank=8,
             max_model_len=2560,
             gpu_memory_utilization=float(args.gpu_memory_utilization),
         )
@@ -439,12 +503,14 @@ def main(argv: list[str] | None = None) -> int:
         gid = _model_id(sp, "gsm8k", gsm8k_sha, args.gsm8k_max_tokens)
         if pec.is_unit_complete(mdir, expected_identity_sha256=gid, required_n=len(gsm8k_items)):
             s_prev = json.loads((mdir / "summary.json").read_text(encoding="utf-8"))
-            gsm8k_summaries[name] = s_prev
+            gsm8k_summaries[name] = {k: v for k, v in s_prev.items() if k != "per_item"}
             print(f"  [{idx}/{len(specs)}] SKIP gsm8k:{name:28s} | TM={100*s_prev['true_math_acc']:6.2f}% | len={s_prev['tokens_mean']:.1f}", flush=True)
         else:
             pec.invalidate_unit_completion(mdir)
             mdir.mkdir(parents=True, exist_ok=True)
-            recs, agg, wall = _eval_gsm8k_vllm(llm, gsm8k_items, lora_request=lora_req, max_tokens=args.gsm8k_max_tokens)
+            recs, agg, wall = _eval_gsm8k_vllm(
+                llm, gsm8k_items, lora_request=lora_req, max_tokens=args.gsm8k_max_tokens, tokenizer=tokenizer
+            )
             per_item_map = {r["id"]: r for r in agg["per_item"]}
             for r in recs:
                 pi = per_item_map[r["id"]]
@@ -452,8 +518,9 @@ def main(argv: list[str] | None = None) -> int:
                 r["true_math_correct"] = pi["true_math_correct"]
                 r["tm_rule"] = pi["tm_rule"]
             pdc.write_jsonl_atomic(mdir / "responses.jsonl", recs)
-            summary_out = {k: v for k, v in agg.items() if k != "per_item"}
-            summary_out.update({
+            # P1-2 fix: KEEP per_item inside per-model summary.json so analyze_test1319_behavior.py works!
+            summary_full = dict(agg)
+            summary_full.update({
                 "name": name,
                 "kind": sp["kind"],
                 "identity_sha256": gid,
@@ -471,15 +538,23 @@ def main(argv: list[str] | None = None) -> int:
                 "identity_sha256": gid,
             }
             pdc.write_json_atomic(mdir / "config.json", cfg_out)
-            pdc.write_json_atomic(mdir / "summary.json", summary_out)
-            pec.mark_unit_complete(mdir, identity_sha256=gid, payload={"n": len(recs), "true_math_acc": summary_out["true_math_acc"]})
-            gsm8k_summaries[name] = summary_out
+            pdc.write_json_atomic(mdir / "summary.json", summary_full)
+            # P1-4 fix: save & mirror responses + summary BEFORE checking v3_ok_tm_miss > 5 (never write complete.json on fail!)
             if mirror_eval:
                 pec.mirror_dir_bytes(mdir, mirror_eval / name)
+            miss_ids = summary_full.get("v3_ok_tm_miss_ids", [])
+            if len(miss_ids) > 5:
+                raise AssertionError(
+                    f"{name}: v3_ok_tm_miss={len(miss_ids)} > 5 on GSM8K eval (responses saved to {mdir}): {miss_ids[:10]}"
+                )
+            pec.mark_unit_complete(mdir, identity_sha256=gid, payload={"n": len(recs), "true_math_acc": summary_full["true_math_acc"]})
+            if mirror_eval:
+                pec.mirror_dir_bytes(mdir, mirror_eval / name)
+            gsm8k_summaries[name] = {k: v for k, v in summary_full.items() if k != "per_item"}
             print(
-                f"  [{idx}/{len(specs)}] gsm8k:{name:28s} | TM={100*summary_out['true_math_acc']:6.2f}% "
-                f"({summary_out['true_math_correct']}/{summary_out['n']}) | v3={100*summary_out['v3_acc']:6.2f}% "
-                f"| len={summary_out['tokens_mean']:5.1f} | cap={summary_out['capped']:2d} | {wall:.1f}s",
+                f"  [{idx}/{len(specs)}] gsm8k:{name:28s} | TM={100*summary_full['true_math_acc']:6.2f}% "
+                f"({summary_full['true_math_correct']}/{summary_full['n']}) | v3={100*summary_full['v3_acc']:6.2f}% "
+                f"| len={summary_full['tokens_mean']:5.1f} | cap={summary_full['capped']:2d} | {wall:.1f}s",
                 flush=True,
             )
 
@@ -494,8 +569,22 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 pec.invalidate_unit_completion(odir)
                 odir.mkdir(parents=True, exist_ok=True)
-                mrecs, msum, mwall = _eval_math500_vllm(llm, math500_items, lora_request=lora_req, max_tokens=args.math500_max_tokens)
+                mrecs, msum, mwall = _eval_math500_vllm(
+                    llm, math500_items, lora_request=lora_req, max_tokens=args.math500_max_tokens, tokenizer=tokenizer
+                )
                 msum.update({"name": name, "kind": sp["kind"], "identity_sha256": mid, "lora_sha256": lora_sha})
+                mcfg = {
+                    "name": name,
+                    "benchmark": "math500",
+                    "model_rev": pec.LLAMA31_8B_REV,
+                    "lora_dir": str(sp["lora_dir"]) if sp["lora_dir"] else None,
+                    "lora_sha256": lora_sha,
+                    "data_sha256": math500_sha,
+                    "max_tokens": args.math500_max_tokens,
+                    "prompt_template_sha256": pec.EXPECTED_PROMPT_TEMPLATE_SHA256,
+                    "identity_sha256": mid,
+                }
+                pdc.write_json_atomic(odir / "config.json", mcfg)
                 pdc.write_jsonl_atomic(odir / "responses.jsonl", mrecs)
                 pdc.write_json_atomic(odir / "summary.json", msum)
                 pec.mark_unit_complete(odir, identity_sha256=mid, payload={"n": len(mrecs), "acc": msum["acc"]})
@@ -524,8 +613,8 @@ def main(argv: list[str] | None = None) -> int:
         if math500_summaries:
             pec.upload_folder_to_hf(math_root, path_in_repo=f"{pec.HF_BACKUP_PREFIX}/{regime}/eval_math500")
 
-    # Track 2 Go/No-Go Gate (SPEC.md §4.5)
-    if args.mode == "k2_gate":
+    # Track 2 Go/No-Go Gate (SPEC.md §4.5) — runs in BOTH k2_gate and scout modes!
+    if args.mode in ("k2_gate", "scout"):
         base_rows = pdc.load_items_or_sequences(eval_root / "base" / "responses.jsonl")
         dense_rows = pdc.load_items_or_sequences(eval_root / "dense_k2" / "responses.jsonl")
         b_map = {r["id"]: int(bool(r["true_math_correct"])) for r in base_rows}
@@ -542,6 +631,31 @@ def main(argv: list[str] | None = None) -> int:
         pdc.write_json_atomic(gate_path, gate)
         if args.mirror_root:
             pec.mirror_file_bytes(gate_path, args.mirror_root / "k2" / "track2_gate.json")
+        if args.mode == "scout":
+            gold_rows = pdc.load_items_or_sequences(eval_root / "dense_gold" / "responses.jsonl")
+            g_map = {r["id"]: int(bool(r["true_math_correct"])) for r in gold_rows}
+            gold_gate = pec.evaluate_track2_gate([b_map[q] for q in qids], [g_map[q] for q in qids])
+            scout_out = {
+                "gsm8k_test1319": gsm8k_summaries,
+                "math500_ood": math500_summaries,
+                "dense_gold_vs_base": gold_gate,
+                "dense_k2_vs_base_gate": gate,
+            }
+            pdc.write_json_atomic(args.work_root / "scout" / "scout_summary.json", scout_out)
+            if args.mirror_root:
+                pec.mirror_file_bytes(args.work_root / "scout" / "scout_summary.json", args.mirror_root / "scout" / "scout_summary.json")
+            if args.upload_hf:
+                pec.upload_file_to_hf(args.work_root / "scout" / "scout_summary.json", path_in_repo=f"{pec.HF_BACKUP_PREFIX}/scout/scout_summary.json")
+                pec.upload_file_to_hf(gate_path, path_in_repo=f"{pec.HF_BACKUP_PREFIX}/k2/track2_gate.json")
+            print(
+                "\n================================================================\n"
+                f"[PHASE E SCOUT] Base={100*gate['base_acc']:.2f}% | "
+                f"Dense Gold={100*gold_gate['dense_acc']:.2f}% ({gold_gate['delta_tm_pp']:+.2f} pp) | "
+                f"Dense k=2={100*gate['dense_acc']:.2f}% ({gate['delta_tm_pp']:+.2f} pp, gate={gate['decision']})\n"
+                "================================================================",
+                flush=True,
+            )
+            return 0
         print(
             "\n================================================================\n"
             f"[TRACK 2 k=2 GATE] decision={gate['decision']} | "

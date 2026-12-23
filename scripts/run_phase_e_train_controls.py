@@ -151,8 +151,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--eval-batch-size", type=int, default=8)
     ap.add_argument("--hourly-cost-usd", type=float, default=2.80)
     ap.add_argument("--max-projected-hours", type=float, default=None)
+    ap.add_argument("--override-k2-gate", action="store_true")
     ap.add_argument("--upload-hf", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.regime == "k2":
+        pec.assert_track2_gate_allows_full(args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
 
     regime_dir = args.work_root / args.regime
     mirror_regime = args.mirror_root / args.regime if args.mirror_root else None

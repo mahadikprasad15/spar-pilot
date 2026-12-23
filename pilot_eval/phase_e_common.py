@@ -145,6 +145,53 @@ def render_llama3_prompt(
     return str(tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
 
 
+def encode_llama3_prompt_ids(
+    tokenizer: Any,
+    prompt_str: str,
+    *,
+    bos_id: int = LLAMA3_BOS_ID,
+) -> list[int]:
+    """Encode an already-rendered Llama-3 chat prompt with ``add_special_tokens=False`` and
+    assert single BOS (forbids vLLM double-BOS drift; P1-1).
+    """
+    ids = [int(x) for x in tokenizer.encode(prompt_str, add_special_tokens=False)]
+    if len(ids) < 2:
+        raise AssertionError(f"Prompt token sequence too short: {ids!r}")
+    if ids[0] != bos_id:
+        raise AssertionError(f"Expected BOS={bos_id} at index 0, got {ids[0]}")
+    if ids[1] == bos_id:
+        raise AssertionError(f"Double-BOS detected in encoded prompt: {ids[:4]}")
+    return ids
+
+
+def build_vllm_prompt_inputs(
+    tokenizer: Any,
+    prompt_strs: Sequence[str],
+    *,
+    bos_id: int = LLAMA3_BOS_ID,
+) -> list[dict[str, list[int]]]:
+    """Build vLLM ``TokensPrompt`` dicts (``{'prompt_token_ids': [...]}``) so vLLM never
+    re-adds a second BOS token onto chat-rendered prompts (P1-1).
+    """
+    return [{"prompt_token_ids": encode_llama3_prompt_ids(tokenizer, p, bos_id=bos_id)} for p in prompt_strs]
+
+
+def assert_vllm_output_single_bos(
+    outputs: Sequence[Any],
+    *,
+    bos_id: int = LLAMA3_BOS_ID,
+) -> None:
+    """Assert every returned vLLM RequestOutput received exactly one leading BOS token (P1-1)."""
+    for idx, out in enumerate(outputs):
+        pids = getattr(out, "prompt_token_ids", None)
+        if not pids or len(pids) < 2:
+            raise AssertionError(f"vLLM output {idx}: missing or short prompt_token_ids={pids!r}")
+        if int(pids[0]) != bos_id:
+            raise AssertionError(f"vLLM output {idx}: expected leading BOS={bos_id}, got {pids[:4]}")
+        if int(pids[1]) == bos_id:
+            raise AssertionError(f"vLLM output {idx}: DOUBLE BOS detected in vLLM input: {pids[:4]}")
+
+
 def prompt_template_sha256(tokenizer: Any, *, system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> str:
     sample = render_llama3_prompt(
         tokenizer, GSM8K_USER_TEMPLATE.format(question="What is 2 + 2?"), system_prompt=system_prompt
@@ -816,13 +863,22 @@ def decide_lambda_calibration(
     max_nz: int = 50,
     min_recovery: float = 0.75,
 ) -> dict[str, Any]:
-    """Pre-specified single-step s42 calibration rule (SPEC.md §4.3; zero test-1319 peeking)."""
-    if nz < min_nz or val_ce_recovery < min_recovery:
+    """Pre-specified single-step s42 calibration rule (SPEC.md §4.3; zero test-1319 peeking).
+
+    Unambiguous priority order (resolves P2-5):
+      1. ``nz > max_nz`` AND ``val_ce_recovery < min_recovery`` -> ``diagnostic_stop``
+         (too many active neurons AND poor recovery indicates an optimization/LR problem;
+         halving λ would push nz even higher).
+      2. ``nz > max_nz`` -> ``double`` (2.0 × λ).
+      3. ``nz < min_nz`` OR ``val_ce_recovery < min_recovery`` -> ``halve`` (0.5 × λ).
+      4. Otherwise (``min_nz <= nz <= max_nz`` and ``val_ce_recovery >= min_recovery``) -> ``accept``.
+    """
+    if nz > max_nz and val_ce_recovery < min_recovery:
         return {
-            "action": "halve",
-            "reason": f"nz={nz}<{min_nz} or val_ce_recovery={val_ce_recovery:.4f}<{min_recovery}",
+            "action": "diagnostic_stop",
+            "reason": f"contradictory regime: nz={nz}>{max_nz} AND val_ce_recovery={val_ce_recovery:.4f}<{min_recovery}",
             "prev_lambda": float(current_lambda),
-            "next_lambda": float(0.5 * current_lambda),
+            "next_lambda": None,
         }
     if nz > max_nz:
         return {
@@ -831,12 +887,50 @@ def decide_lambda_calibration(
             "prev_lambda": float(current_lambda),
             "next_lambda": float(2.0 * current_lambda),
         }
+    if nz < min_nz or val_ce_recovery < min_recovery:
+        return {
+            "action": "halve",
+            "reason": f"nz={nz}<{min_nz} or val_ce_recovery={val_ce_recovery:.4f}<{min_recovery}",
+            "prev_lambda": float(current_lambda),
+            "next_lambda": float(0.5 * current_lambda),
+        }
     return {
         "action": "accept",
         "reason": f"nz={nz} in [{min_nz},{max_nz}] and val_ce_recovery={val_ce_recovery:.4f}>={min_recovery}",
         "prev_lambda": float(current_lambda),
         "next_lambda": float(current_lambda),
     }
+
+
+def assert_track2_gate_allows_full(
+    work_root: str | Path,
+    mirror_root: str | Path | None = None,
+    *,
+    override_gate: bool = False,
+) -> dict[str, Any]:
+    """Enforce Track 2 k=2 Go/No-Go gate before running sparse/controls/full eval (P2-2)."""
+    candidates = [Path(work_root) / "k2" / "track2_gate.json"]
+    if mirror_root is not None:
+        candidates.append(Path(mirror_root) / "k2" / "track2_gate.json")
+    gate_path = next((p for p in candidates if p.is_file()), None)
+    if gate_path is None:
+        if override_gate:
+            return {"decision": "OVERRIDE_NO_FILE"}
+        raise RuntimeError(
+            f"Track 2 k2_full refused: missing track2_gate.json (checked {[str(c) for c in candidates]}). "
+            "Run k2_gate / scout first."
+        )
+    gate = json.loads(gate_path.read_text(encoding="utf-8"))
+    decision = str(gate.get("decision", ""))
+    if decision == "AUTO_GO":
+        return gate
+    if override_gate and decision == "BORDERLINE_PAUSE":
+        return gate
+    raise RuntimeError(
+        f"Track 2 k2_full refused by gate ({gate_path}): decision={decision!r} "
+        f"(Δ={gate.get('delta_tm_pp')} pp, p_mcnemar_gt={gate.get('p_mcnemar_greater')}). "
+        "Pass --override-k2-gate only to override BORDERLINE_PAUSE."
+    )
 
 
 def exact_mcnemar_greater(b_fixes: int, c_regs: int) -> float:
@@ -936,10 +1030,22 @@ def mark_unit_complete(
     identity_sha256: str,
     payload: Mapping[str, Any] | None = None,
 ) -> Path:
-    rec = {"complete": True, "identity_sha256": str(identity_sha256)}
+    """Seal completion with SHA-256 of EVERY file currently in ``unit_dir`` (P1-5)."""
+    u = Path(unit_dir)
+    u.mkdir(parents=True, exist_ok=True)
+    sealed_files: dict[str, str] = {}
+    for p in sorted(u.rglob("*")):
+        if p.is_file() and p.name != "complete.json" and not p.name.endswith(".tmp"):
+            rel = p.relative_to(u).as_posix()
+            sealed_files[rel] = file_sha256(p)
+    rec: dict[str, Any] = {
+        "complete": True,
+        "identity_sha256": str(identity_sha256),
+        "sealed_files_sha256": sealed_files,
+    }
     if payload:
         rec.update(dict(payload))
-    cpath = Path(unit_dir) / "complete.json"
+    cpath = u / "complete.json"
     pdc.write_json_atomic(cpath, rec)
     return cpath
 
@@ -950,7 +1056,8 @@ def is_unit_complete(
     expected_identity_sha256: str,
     required_n: int | None = None,
 ) -> bool:
-    cpath = Path(unit_dir) / "complete.json"
+    u = Path(unit_dir)
+    cpath = u / "complete.json"
     if not cpath.exists():
         return False
     try:
@@ -965,6 +1072,16 @@ def is_unit_complete(
         return False
     if required_n is not None and int(data.get("n", -1)) != int(required_n):
         return False
+    # Verify EVERY sealed file exists and matches its recorded SHA-256 (P1-5)
+    sealed = data.get("sealed_files_sha256")
+    if not isinstance(sealed, dict):
+        return False
+    for rel, expected_h in sealed.items():
+        fp = u / rel
+        if not fp.is_file():
+            return False
+        if file_sha256(fp) != expected_h:
+            return False
     return True
 
 
@@ -977,13 +1094,27 @@ def mirror_file_bytes(src: str | Path, dst: str | Path) -> Path:
 
 
 def mirror_dir_bytes(src_dir: str | Path, dst_dir: str | Path) -> int:
+    """Copy a directory safely to a FUSE volume: unlink destination ``complete.json`` FIRST,
+    copy all payload files, and copy ``complete.json`` strictly LAST (P1-5).
+    """
     s_root, d_root = Path(src_dir), Path(dst_dir)
+    d_complete = d_root / "complete.json"
+    if d_complete.exists():
+        d_complete.unlink()
+
+    all_files = sorted(p for p in s_root.rglob("*") if p.is_file() and not p.name.endswith(".tmp"))
+    non_markers = [p for p in all_files if p.name != "complete.json"]
+    markers = [p for p in all_files if p.name == "complete.json"]
+
     copied = 0
-    for p in sorted(s_root.rglob("*")):
-        if p.is_file():
-            rel = p.relative_to(s_root)
-            mirror_file_bytes(p, d_root / rel)
-            copied += 1
+    for p in non_markers:
+        rel = p.relative_to(s_root)
+        mirror_file_bytes(p, d_root / rel)
+        copied += 1
+    for p in markers:
+        rel = p.relative_to(s_root)
+        mirror_file_bytes(p, d_root / rel)
+        copied += 1
     return copied
 
 
@@ -1084,33 +1215,117 @@ def load_neuronpedia_lens_pt(path: str | Path) -> dict[int, Any]:
     return out
 
 
-def verify_lens_orientation(
+def verify_lens_orientation_against_true_j(
+    j_mat: Any,
+    true_j_mat: Any,
+    *,
+    min_cos: float = 0.5,
+    n_probes: int = 16,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Compare ``J @ v`` vs ``J.T @ v`` against a true Jacobian (or finite-difference linear map)
+    on random unit vectors ``v``; strictly detects transposed lenses and enforces SPEC §4.6 ``cos > 0.5`` (P2-1).
+    """
+    mat = pdc._to_numpy_f64(j_mat)
+    ref = pdc._to_numpy_f64(true_j_mat)
+    d = mat.shape[0]
+    if mat.shape != (d, d) or ref.shape != (d, d):
+        raise ValueError(f"Expected matching square matrices, got {mat.shape} vs {ref.shape}")
+    rng = np.random.default_rng(int(seed))
+    vs = rng.normal(size=(int(n_probes), d))
+    vs /= np.maximum(np.linalg.norm(vs, axis=1, keepdims=True), 1e-12)
+
+    def _mean_cos(a_mat: np.ndarray) -> float:
+        pred = vs @ a_mat.T  # [k, d] = (A @ v)^T
+        targ = vs @ ref.T
+        num = np.sum(pred * targ, axis=1)
+        den = np.maximum(np.linalg.norm(pred, axis=1) * np.linalg.norm(targ, axis=1), 1e-12)
+        return float(np.mean(num / den))
+
+    cos_normal = _mean_cos(mat)
+    cos_transposed = _mean_cos(mat.T)
+    # Require cos_normal > min_cos AND strictly better than transposed (by > 1e-4 if asymmetric)
+    asym = float(np.linalg.norm(ref - ref.T, ord="fro") / max(float(np.linalg.norm(ref, ord="fro")), 1e-12))
+    strictly_better = (cos_normal > cos_transposed + 1e-4) if asym > 1e-3 else (cos_normal >= cos_transposed - 1e-6)
+    return {
+        "shape": [d, d],
+        "cos_normal": round(cos_normal, 6),
+        "cos_transposed": round(cos_transposed, 6),
+        "min_cos_required": float(min_cos),
+        "ref_asymmetry": round(asym, 6),
+        "passed": bool(cos_normal > min_cos and strictly_better),
+    }
+
+
+def verify_lens_orientation_with_model(
     j_by_layer: Mapping[int, Any],
+    model: Any,
     *,
     check_layer: int = 30,
+    min_cos: float = 0.5,
+    n_probes: int = 8,
+    eps: float = 1e-2,
+    seed: int = 42,
 ) -> dict[str, Any]:
-    """Sanity check on near-final layer Jacobian ``J[30]`` (should be strongly diagonally aligned
-    with the residual identity stream ``I + Δ``; verifies ``diag_cos > 0.5`` and non-degenerate norm).
+    """Verify ``J[check_layer] @ v`` vs ``J[check_layer].T @ v`` directly against the true
+    finite-difference directional derivative of the remaining decoder block(s) on ``model`` (P2-1).
     """
+    import torch
+
     if check_layer not in j_by_layer:
-        raise KeyError(f"Layer {check_layer} missing from lens (available={sorted(j_by_layer.keys())[:5]}...)")
+        raise KeyError(f"Layer {check_layer} missing from lens")
     mat = pdc._to_numpy_f64(j_by_layer[check_layer])
     d = mat.shape[0]
-    if mat.shape != (d, d):
-        raise ValueError(f"Expected square lens matrix, got {mat.shape}")
-    # Cosine similarity between J and I_d in Frobenius inner product: trace(J) / (||J||_F * sqrt(d))
-    frob = float(np.linalg.norm(mat, ord="fro"))
-    tr = float(np.trace(mat))
-    cos_to_identity = tr / max(frob * math.sqrt(d), 1e-12)
-    # Also check asymmetry to document row-vs-col properties
-    asym = float(np.linalg.norm(mat - mat.T, ord="fro") / max(frob, 1e-12))
+    layers = _decoder_layers(model)
+    next_layer = layers[check_layer + 1]
+    device = next(next_layer.parameters()).device
+
+    rng = np.random.default_rng(int(seed))
+    h0_np = rng.normal(scale=0.5, size=(1, 4, d))
+    vs = rng.normal(size=(int(n_probes), d))
+    vs /= np.maximum(np.linalg.norm(vs, axis=1, keepdims=True), 1e-12)
+
+    # Build position embeddings if LlamaDecoderLayer requires them
+    pos_ids = torch.arange(4, device=device).unsqueeze(0)
+    rotary = getattr(getattr(model, "model", None), "rotary_emb", None)
+    pos_emb = rotary(torch.zeros((1, 4, d), device=device, dtype=torch.float32), pos_ids) if rotary is not None else None
+
+    def _run_layer(h_t: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            if pos_emb is not None:
+                out = next_layer(h_t, position_embeddings=pos_emb)
+            else:
+                out = next_layer(h_t)
+            return out[0] if isinstance(out, tuple) else out
+
+    # Ensure layer weights in float32 temporarily only via clone or cast on CPU
+    orig_dtype = next(next_layer.parameters()).dtype
+    h0 = torch.tensor(h0_np, device=device, dtype=orig_dtype)
+    cos_norm_list: list[float] = []
+    cos_t_list: list[float] = []
+    for k in range(int(n_probes)):
+        v = vs[k]
+        delta = torch.zeros_like(h0)
+        delta[0, -1, :] = torch.tensor(eps * v, device=device, dtype=orig_dtype)
+        y_plus = _run_layer(h0 + delta)[0, -1, :].float().cpu().numpy()
+        y_minus = _run_layer(h0 - delta)[0, -1, :].float().cpu().numpy()
+        d_true = (y_plus - y_minus) / (2.0 * eps)
+        p_norm = mat @ v
+        p_t = mat.T @ v
+        c_n = float(np.dot(p_norm, d_true) / max(np.linalg.norm(p_norm) * np.linalg.norm(d_true), 1e-12))
+        c_t = float(np.dot(p_t, d_true) / max(np.linalg.norm(p_t) * np.linalg.norm(d_true), 1e-12))
+        cos_norm_list.append(c_n)
+        cos_t_list.append(c_t)
+
+    cos_normal = float(np.mean(cos_norm_list))
+    cos_transposed = float(np.mean(cos_t_list))
     return {
         "check_layer": int(check_layer),
-        "shape": list(mat.shape),
-        "frobenius_norm": round(frob, 4),
-        "cos_to_identity": round(cos_to_identity, 6),
-        "relative_asymmetry": round(asym, 6),
-        "passed": bool(cos_to_identity > 0.25 and frob > 1.0),
+        "shape": [d, d],
+        "cos_normal": round(cos_normal, 6),
+        "cos_transposed": round(cos_transposed, 6),
+        "min_cos_required": float(min_cos),
+        "passed": bool(cos_normal > min_cos and cos_normal > cos_transposed),
     }
 
 
@@ -1121,9 +1336,14 @@ def _gather_transported_vectors(
     *,
     final_layer: int = LLAMA31_8B_FINAL_LAYER,
     transpose_j: bool = False,
+    preconverted: bool = False,
 ) -> np.ndarray:
-    downs_np = {int(L): pdc._to_numpy_f64(w) for L, w in down_proj_by_layer.items()}
-    j_np = {int(L): pdc._to_numpy_f64(j) for L, j in j_by_layer.items()} if j_by_layer is not None else None
+    downs_np = down_proj_by_layer if preconverted else {int(L): pdc._to_numpy_f64(w) for L, w in down_proj_by_layer.items()}
+    j_np = (
+        j_by_layer
+        if (preconverted or j_by_layer is None)
+        else {int(L): pdc._to_numpy_f64(j) for L, j in j_by_layer.items()}
+    )
     rows = []
     for s in items:
         L = int(s["layer"])
@@ -1147,15 +1367,17 @@ def compute_subspace_coverage_and_overlap(
     j_by_layer: Mapping[int, Any] | None = None,
     final_layer: int = LLAMA31_8B_FINAL_LAYER,
     transpose_j: bool = False,
+    preconverted: bool = False,
 ) -> dict[str, Any]:
     """Compute principal-angle overlap ``O(S, R)`` and exact write-energy coverage ``C(R <- S)``
     (fraction of R's total squared write-vector norm lying inside span(S)) in raw or transported space.
+    Set ``preconverted=True`` when passing pre-converted float64 numpy arrays inside tight loops (P2-4).
     """
     mat_s = _gather_transported_vectors(
-        set_s, down_proj_by_layer, j_by_layer, final_layer=final_layer, transpose_j=transpose_j
+        set_s, down_proj_by_layer, j_by_layer, final_layer=final_layer, transpose_j=transpose_j, preconverted=preconverted
     )
     mat_r = _gather_transported_vectors(
-        set_r, down_proj_by_layer, j_by_layer, final_layer=final_layer, transpose_j=transpose_j
+        set_r, down_proj_by_layer, j_by_layer, final_layer=final_layer, transpose_j=transpose_j, preconverted=preconverted
     )
     if mat_s.shape[0] == 0 or mat_r.shape[0] == 0:
         return {

@@ -37,6 +37,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from pilot_eval import phase_d_common as pdc  # noqa: E402
+from pilot_eval import phase_e_common as pec  # noqa: E402
 from scripts import analyze_test1319_behavior as ab  # noqa: E402
 
 LLAMA31_8B_REPO = "meta-llama/Llama-3.1-8B-Instruct"
@@ -462,9 +463,12 @@ def main() -> int:
     # --- Probe 1: GSM8K test-1319 Zero-Shot Greedy ---
     print(f"[3/5] Running GSM8K test-1319 zero-shot greedy (cap={args.cap}) ...")
     t0 = time.perf_counter()
-    test_prompts = [render_chat_prompt(tok, GSM8K_USER_TEMPLATE.format(question=q)) for q in test_qs]
+    test_prompt_strs = [render_chat_prompt(tok, GSM8K_USER_TEMPLATE.format(question=q)) for q in test_qs]
+    test_prompt_inputs = [{"prompt_token_ids": [int(x) for x in tok.encode(p, add_special_tokens=False)]} for p in test_prompt_strs]
     sp_greedy = SamplingParams(temperature=0.0, max_tokens=args.cap, stop_token_ids=stop_ids)
-    outs_test = llm.generate(test_prompts, sp_greedy)
+    outs_test = llm.generate(test_prompt_inputs, sp_greedy)
+    if args.model_id == LLAMA31_8B_REPO:
+        pec.assert_vllm_output_single_bos(outs_test)
     gsm_records: list[dict[str, Any]] = []
     for i, (out, gold) in enumerate(zip(outs_test, test_as)):
         cand = out.outputs[0]
@@ -499,7 +503,8 @@ def main() -> int:
     # --- Probe 2: GSM8K Train Rollout Yield (pass@k + GRPO mixed-reward fraction) ---
     print(f"[4/5] Running GSM8K train rollout probe (N={len(tr_idxs)}, G={args.rollout_g}, T={args.rollout_temp}) ...")
     t1 = time.perf_counter()
-    tr_prompts = [render_chat_prompt(tok, GSM8K_USER_TEMPLATE.format(question=train_qs[idx])) for idx in tr_idxs]
+    tr_prompt_strs = [render_chat_prompt(tok, GSM8K_USER_TEMPLATE.format(question=train_qs[idx])) for idx in tr_idxs]
+    tr_prompt_inputs = [{"prompt_token_ids": [int(x) for x in tok.encode(p, add_special_tokens=False)]} for p in tr_prompt_strs]
     sp_roll = SamplingParams(
         n=args.rollout_g,
         temperature=args.rollout_temp,
@@ -508,7 +513,9 @@ def main() -> int:
         stop_token_ids=stop_ids,
         seed=args.seed,
     )
-    outs_roll = llm.generate(tr_prompts, sp_roll)
+    outs_roll = llm.generate(tr_prompt_inputs, sp_roll)
+    if args.model_id == LLAMA31_8B_REPO:
+        pec.assert_vllm_output_single_bos(outs_roll)
     counts: list[int] = []
     c_lens: list[int] = []
     w_lens: list[int] = []
@@ -546,9 +553,12 @@ def main() -> int:
             filename=MATH500_FILE, cache_dir=args.cache_dir, token=hf_token,
         )
         m500_rows = [json.loads(line) for line in Path(m500_p).read_text(encoding="utf-8").splitlines() if line.strip()]
-        m500_prompts = [render_chat_prompt(tok, MATH500_USER_TEMPLATE.format(problem=r["problem"])) for r in m500_rows]
+        m500_prompt_strs = [render_chat_prompt(tok, MATH500_USER_TEMPLATE.format(problem=r["problem"])) for r in m500_rows]
+        m500_prompt_inputs = [{"prompt_token_ids": [int(x) for x in tok.encode(p, add_special_tokens=False)]} for p in m500_prompt_strs]
         sp_m500 = SamplingParams(temperature=0.0, max_tokens=args.math500_cap, stop_token_ids=stop_ids)
-        outs_m500 = llm.generate(m500_prompts, sp_m500)
+        outs_m500 = llm.generate(m500_prompt_inputs, sp_m500)
+        if args.model_id == LLAMA31_8B_REPO:
+            pec.assert_vllm_output_single_bos(outs_m500)
         by_lvl: dict[int, list[int]] = {}
         ok_tot = 0
         cap_tot = 0
