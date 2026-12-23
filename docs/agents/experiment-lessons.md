@@ -196,3 +196,15 @@ Review of `6ead45c` ([full review](../../.scratch/phase-d-controls-and-clean-gol
 - **Check "covered automatically" claims against the names in the output.** Experiment C loops over `k2` and `gold` only, so GRPO models are left out without a message, and the evaluation manifest has no GRPO Reset-L0 or random controls. The analyzer also drops any model whose question set is incomplete without saying so (code-inspected). Print the expected, analyzed and dropped models, and run an end-to-end fixture containing every regime.
 - **Normalise notation before comparing the arithmetic in two responses.** `EQ_EXPR_RE` finds nothing in `$5 * $3` or `5 \times 3`, and reads `1,200 + 300` as `200+300`, so operation overlap partly measures writing style. Normalise currency signs, thousands separators and LaTeX operators first.
 - **Report skipped tests along with passed ones.** Without torch, `test_phase_d_contracts.py` gives `10 passed, 6 skipped`, and the skips include the weight-restore and LoRA-overlay test. "10 passed" alone does not show those paths were tested.
+
+## Phase E pipeline review, 2026-12-23
+
+Found at `cf18a63` by CPU reproduction unless stated; not observed on a Pod, and not fixed at the time of writing. Evidence: `.scratch/phase-e-llama8b-full-gsm8k/review-cf18a63.md`.
+
+- **Check the token ids the inference engine receives, not only the ones training builds.** Phase E passes chat-rendered text, which already starts with BOS, to `llm.generate`; vLLM encodes it with special tokens on, so Llama-3.1 gets two BOS tokens while training uses one. Confirmed from vLLM source and a BOS-adding tokenizer, not on a real vLLM run. Pass `prompt_token_ids` and assert on the returned ids.
+- **REPEAT ("Test every real JSON input schema"): run each writer's real output through its real reader.** The Phase E evaluator drops `per_item` from `summary.json`, but the behaviour analyzer reads questions only from there, so Experiments A, B and C crash on every run.
+- **REPEAT (lines 12 and 59): resume from a saved calibration decision, not from the starting value.** After a lambda recalibration, a relaunch restarts at the first lambda, sees a different identity and overwrites the calibrated s42 checkpoint.
+- **REPEAT (lines 65 and 113): copy the completion marker last and check the files it vouches for.** An alphabetical copy puts `complete.json` before the weights, and an interrupted backup was restored as verified with two files.
+- **Save responses before any check that can abort.** The scorer-disagreement limit raises before `responses.jsonl` is written, so the evidence needed to investigate is lost.
+- **Test a guard with the fault it is meant to catch.** The lens orientation check uses the trace, which is identical for a matrix and its transpose, so a transposed lens passes.
+- **REPEAT (lines 59 and 65): make the gated stage read the gate and count its inputs.** `k2_full` ran after a `NO_GO`, and evaluation returned success with one of eight random controls present.
