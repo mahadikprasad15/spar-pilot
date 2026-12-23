@@ -208,3 +208,12 @@ Found at `cf18a63` by CPU reproduction unless stated; not observed on a Pod, and
 - **Save responses before any check that can abort.** The scorer-disagreement limit raises before `responses.jsonl` is written, so the evidence needed to investigate is lost.
 - **Test a guard with the fault it is meant to catch.** The lens orientation check uses the trace, which is identical for a matrix and its transpose, so a transposed lens passes.
 - **REPEAT (lines 59 and 65): make the gated stage read the gate and count its inputs.** `k2_full` ran after a `NO_GO`, and evaluation returned success with one of eight random controls present.
+
+## Hard-Filtered RFT review, 2026-12-23
+
+Found at `fbd663c` on CPU; not fixed at the time of writing. Evidence: `.scratch/phase-e-llama8b-full-gsm8k/review-fbd663c-hard-rft.md`.
+
+- **REPEAT ("Save responses before any check that can abort"): save every rollout, including the rejected ones.** The hard-RFT builder keeps one answer per kept prompt, writes nothing until the end, and documents a `--save-raw-rollouts` flag that does not exist. A filter cannot be audited without what it rejected.
+- **When correct counts define difficulty, check the scorer on correct answers phrased differently.** With eight correct answers, one ending "$18 from the 9 eggs" moved a prompt from 8/8 (dropped) to 7/8 (kept), and eight such endings gave 0/8. Reproduced on constructed text; the rate on real rollouts is unknown.
+- **Calculate a gate's false-GO rate before using it, and count every recipe tried on the same test set.** `+1.0 pp or p < 0.05` on 1,319 questions passes about 18% of the time with no real effect if 200 answers flip.
+- **REPEAT (lines 55 and 73): run finite differences in FP32 or higher, and test the function production calls.** The lens check crashes on a BF16 model; with types matched it rejects a correct lens (cosine 0.12), because BF16 rounds away most of the nudge. The passing test covers a different, unused function.
