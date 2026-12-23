@@ -86,5 +86,10 @@ The review whose "items 1-5" `6c1e7b6` addresses is not in the repo, so it could
 
 - `tests/test_phase_d_contracts.py`, `tests/test_rewire_module.py`, `tests/test_phase_b_causal_suite.py`: **61 passed** (CPU, torch, transformers < 5, peft).
 - Without torch, `test_phase_d_contracts.py` gives `10 passed, 6 skipped`, and the skipped tests include the restore and LoRA-overlay test. If the reported "10 passed" came with 6 skips, rerun it where torch is installed.
-- Full suite: still running at the time of this commit (68% done), with failures in other test files that have not been triaged.
+- Full suite: 1,998 passed, 80 failed, 5 errors, 26 skipped on the first run. After installing `matplotlib` and `IPython` in the test environment and rerunning the failures, 5 were left. None is in the test-1319 or Phase D tests, and none was introduced by the test-1319 commits (`22ec1ef`..`6ead45c`):
 
+| Test | Cause |
+| --- | --- |
+| `test_sampling_sft_handoff_release.py::test_notebook_release_pin_matches_local_execution_sources`, `test_sampling_sft_sources.py::test_notebook_runs_all_cpu_cells_against_saved_fixture_sources` | Fail the same way at `b4ae413`, before the test-1319 work: the pinned source check rejects `pilot_eval/sampling_sft_buffered_journal.py`. Repository issue, not fixed here. |
+| `test_rewire_offgrpo_launch.py::...test_full_chain_preflight_qualification_refs_train_eval_and_utime_safe_copy` | Also fails at `b4ae413`: `Found no NVIDIA driver`. It needs a GPU in this environment. |
+| `test_sampling_sft_engine.py::test_precision_setup_requires_frozen_sources_and_isolates_caches`, `test_sampling_sft_ieee_diagnostic.py::test_child_and_worker_evidence_bind_environment_and_sources` | Pass when run alone at both commits. They fail only when run in a shared process with other tests. |
