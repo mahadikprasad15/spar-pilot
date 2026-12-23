@@ -167,7 +167,7 @@ def run_dense_training_loop(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase E Stages 2A & 3A: Dense Rank-1 LoRA training")
-    ap.add_argument("--regime", choices=("gold", "k2"), required=True)
+    ap.add_argument("--regime", choices=("gold", "k2", "hard_rft"), required=True)
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
     ap.add_argument("--data-dir", type=Path, default=Path("/root/phase-e-work/data"))
     ap.add_argument("--out-dir", type=Path, default=None)

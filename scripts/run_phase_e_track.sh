@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$TRACK" ]]; then
-  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|gold|k2_gate|k2_full> [--upload-hf] [--skip-math500]" >&2
+  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|hard_rft_scout|gold|k2_gate|k2_full> [--upload-hf] [--skip-math500]" >&2
   exit 2
 fi
 
@@ -68,6 +68,19 @@ case "$TRACK" in
       python3 -u scripts/run_phase_e_vllm_eval.py --mode scout $SKIP_MATH500 $UPLOAD_HF || exit $?
     run_step "Scout 5/5: CPU Exp A & Exp B Subgroup Breakdown (Dense Gold & Dense k=2 vs Base)" \
       python3 -u scripts/run_phase_e_analyze.py --regime scout --only behavior $UPLOAD_HF || exit $?
+    ;;
+
+  hard_rft_scout)
+    run_step "Hard-RFT 1/4: G=8 Frontier Rollouts (drop 8/8 & 0/8, keep 1..7/8)" \
+      python3 -u scripts/run_phase_e_prepare_hard_rft.py $UPLOAD_HF || exit $?
+    run_step "Hard-RFT 2/4: Dense Hard-RFT LoRA (r=1, 3 ep on ~2,400 frontier items)" \
+      python3 -u scripts/run_phase_e_train_dense.py --regime hard_rft --data-dir /root/phase-e-work/hard_rft/data --epochs 3.0 $UPLOAD_HF || exit $?
+    run_step "Hard-RFT 3/4: Single-BOS vLLM Gate Eval (Base vs Dense Hard-RFT on test-1319 & MATH-500)" \
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode hard_rft_gate $SKIP_MATH500 $UPLOAD_HF
+    rc=$?
+    run_step "Hard-RFT 4/4: CPU Exp A & Exp B Subgroup Breakdown (Dense Hard-RFT vs Base)" \
+      python3 -u scripts/run_phase_e_analyze.py --regime hard_rft --only behavior $UPLOAD_HF || exit $?
+    exit "$rc"
     ;;
 
   gold)
@@ -114,7 +127,7 @@ case "$TRACK" in
     ;;
 
   *)
-    echo "Invalid --track '$TRACK' (expected prep|scout|gold|k2_gate|k2_full)" >&2
+    echo "Invalid --track '$TRACK' (expected prep|scout|hard_rft_scout|gold|k2_gate|k2_full)" >&2
     exit 2
     ;;
 esac

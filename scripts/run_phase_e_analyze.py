@@ -396,7 +396,7 @@ def run_lens_and_subspace_audit(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase E Analysis Suite: val473 CE decomp + CPU Exp A/B/C + J/R-Lens Audit")
-    ap.add_argument("--regime", choices=("scout", "gold", "k2"), required=True)
+    ap.add_argument("--regime", choices=("scout", "gold", "k2", "hard_rft"), required=True)
     ap.add_argument("--only", default="ce_decomp,behavior,lenses", help="Comma-separated stages to run")
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
     ap.add_argument("--lens-dir", type=Path, default=Path("/root/lenses"))

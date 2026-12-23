@@ -859,6 +859,39 @@ class TestPhaseEContracts(unittest.TestCase):
         self.assertIn("per_item", agg)
         self.assertIn("v3_ok_tm_miss_ids", agg)
 
+    def test_19_hard_rft_frontier_filter_and_gate_specs(self):
+        from scripts import run_phase_e_vllm_eval as ve
+
+        right = lambda tok: {"text": "Step 1: 2+2=4. Answer is 4.", "tokens": tok, "capped": False}
+        wrong = {"text": "Answer is 5.", "tokens": 10, "capped": False}
+        capped_right = {"text": "Answer is 4.", "tokens": 1024, "capped": True}
+
+        # 8/8 saturated easy -> MUST DROP
+        r_easy = pec.select_hard_rft_frontier([right(20)] * 8, gold="#### 4", min_correct=1, max_correct=7)
+        self.assertFalse(r_easy["keep"])
+        self.assertEqual(r_easy["reason"], "saturated_easy")
+        self.assertEqual(r_easy["n_correct"], 8)
+
+        # 0/8 all wrong -> MUST DROP
+        r_zero = pec.select_hard_rft_frontier([wrong] * 7 + [capped_right], gold="#### 4", min_correct=1, max_correct=7)
+        self.assertFalse(r_zero["keep"])
+        self.assertEqual(r_zero["reason"], "all_wrong")
+        self.assertEqual(r_zero["n_correct"], 0)
+
+        # 2/8 mixed frontier -> MUST KEEP FIRST CORRECT (even if longer than second correct!)
+        cands = [wrong, capped_right, right(80), wrong, right(15), wrong, wrong, wrong]
+        r_mix = pec.select_hard_rft_frontier(cands, gold="#### 4", min_correct=1, max_correct=7)
+        self.assertTrue(r_mix["keep"])
+        self.assertEqual(r_mix["n_correct"], 2)
+        self.assertEqual(r_mix["difficulty_bucket"], "hard_1_3")
+        self.assertEqual(r_mix["selected"]["selected_index"], 2)
+        self.assertEqual(r_mix["selected"]["tokens"], 80)
+
+        # Gate specs for hard_rft return exact [base, dense_hard_rft]
+        with tempfile.TemporaryDirectory() as td:
+            specs = ve._build_track_model_specs("hard_rft", Path(td), gate_only=True)
+            self.assertEqual([s["name"] for s in specs], ["base", "dense_hard_rft"])
+
 
 if __name__ == "__main__":
     unittest.main()

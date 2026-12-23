@@ -41,6 +41,7 @@ def _build_track_model_specs(
     work_root: Path,
     *,
     gate_only: bool = False,
+    sparse_only: bool = False,
     scout_mode: bool = False,
     expected_n_random: int = 8,
 ) -> list[dict[str, Any]]:
@@ -82,6 +83,8 @@ def _build_track_model_specs(
             "rewire_state": sdir / "rewire_state.safetensors",
             "kind": "sparse_l0",
         })
+    if sparse_only:
+        return specs
     cdir = rdir / "controls"
     for s in (42, 43):
         d = cdir / f"{regime}_reset_l0_s{s}"
@@ -385,7 +388,7 @@ def _run_pytorch_vs_vllm_parity_gate(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase E vLLM BF16 LoRA Evaluator, Parity Gate, Scout & Track 2 Gate")
-    ap.add_argument("--mode", choices=("scout", "gold", "k2_gate", "k2_full", "parity_gate"), required=True)
+    ap.add_argument("--mode", choices=("scout", "hard_rft_gate", "gold_sparse", "gold", "k2_gate", "k2_full", "parity_gate"), required=True)
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
     ap.add_argument("--data-dir", type=Path, default=Path("/root/phase-e-work/data"))
     ap.add_argument("--work-root", type=Path, default=Path("/root/phase-e-work"))
@@ -422,11 +425,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    regime = "scout" if args.mode == "scout" else ("gold" if args.mode == "gold" else "k2")
+    regime = (
+        "scout"
+        if args.mode == "scout"
+        else ("hard_rft" if args.mode == "hard_rft_gate" else ("gold" if args.mode in ("gold", "gold_sparse") else "k2"))
+    )
     specs = _build_track_model_specs(
         regime,
         args.work_root,
-        gate_only=(args.mode == "k2_gate"),
+        gate_only=(args.mode in ("k2_gate", "hard_rft_gate")),
+        sparse_only=(args.mode == "gold_sparse"),
         scout_mode=(args.mode == "scout"),
         expected_n_random=args.expected_n_random,
     )
@@ -613,24 +621,29 @@ def main(argv: list[str] | None = None) -> int:
         if math500_summaries:
             pec.upload_folder_to_hf(math_root, path_in_repo=f"{pec.HF_BACKUP_PREFIX}/{regime}/eval_math500")
 
-    # Track 2 Go/No-Go Gate (SPEC.md §4.5) — runs in BOTH k2_gate and scout modes!
-    if args.mode in ("k2_gate", "scout"):
+    # Track 2 / Hard-RFT Go/No-Go Gate (SPEC.md §4.5)
+    if args.mode in ("k2_gate", "hard_rft_gate", "scout"):
+        dense_key = "dense_hard_rft" if args.mode == "hard_rft_gate" else "dense_k2"
         base_rows = pdc.load_items_or_sequences(eval_root / "base" / "responses.jsonl")
-        dense_rows = pdc.load_items_or_sequences(eval_root / "dense_k2" / "responses.jsonl")
+        dense_rows = pdc.load_items_or_sequences(eval_root / dense_key / "responses.jsonl")
         b_map = {r["id"]: int(bool(r["true_math_correct"])) for r in base_rows}
         d_map = {r["id"]: int(bool(r["true_math_correct"])) for r in dense_rows}
         qids = sorted(b_map.keys())
         gate = pec.evaluate_track2_gate([b_map[q] for q in qids], [d_map[q] for q in qids])
-        if math500_summaries and "base" in math500_summaries and "dense_k2" in math500_summaries:
+        if math500_summaries and "base" in math500_summaries and dense_key in math500_summaries:
             gate["math500_base_acc"] = math500_summaries["base"]["acc"]
-            gate["math500_dense_k2_acc"] = math500_summaries["dense_k2"]["acc"]
+            gate[f"math500_{dense_key}_acc"] = math500_summaries[dense_key]["acc"]
             gate["math500_delta_pp"] = round(
-                100.0 * (math500_summaries["dense_k2"]["acc"] - math500_summaries["base"]["acc"]), 2
+                100.0 * (math500_summaries[dense_key]["acc"] - math500_summaries["base"]["acc"]), 2
             )
-        gate_path = args.work_root / "k2" / "track2_gate.json"
+        gate_subdir = "hard_rft" if args.mode == "hard_rft_gate" else "k2"
+        gate_fname = "hard_rft_gate.json" if args.mode == "hard_rft_gate" else "track2_gate.json"
+        gate_path = args.work_root / gate_subdir / gate_fname
         pdc.write_json_atomic(gate_path, gate)
         if args.mirror_root:
-            pec.mirror_file_bytes(gate_path, args.mirror_root / "k2" / "track2_gate.json")
+            pec.mirror_file_bytes(gate_path, args.mirror_root / gate_subdir / gate_fname)
+        if args.upload_hf and args.mode == "hard_rft_gate":
+            pec.upload_file_to_hf(gate_path, path_in_repo=f"{pec.HF_BACKUP_PREFIX}/{gate_subdir}/{gate_fname}")
         if args.mode == "scout":
             gold_rows = pdc.load_items_or_sequences(eval_root / "dense_gold" / "responses.jsonl")
             g_map = {r["id"]: int(bool(r["true_math_correct"])) for r in gold_rows}
@@ -656,10 +669,11 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
             return 0
+        banner_title = "HARD-RFT (G=8) GATE" if args.mode == "hard_rft_gate" else "TRACK 2 k=2 GATE"
         print(
             "\n================================================================\n"
-            f"[TRACK 2 k=2 GATE] decision={gate['decision']} | "
-            f"base={100*gate['base_acc']:.2f}% -> dense_k2={100*gate['dense_acc']:.2f}% "
+            f"[{banner_title}] decision={gate['decision']} | "
+            f"base={100*gate['base_acc']:.2f}% -> {dense_key}={100*gate['dense_acc']:.2f}% "
             f"(Δ={gate['delta_tm_pp']:+.2f} pp, F={gate['fixes']}, R={gate['regressions']}, "
             f"p_mcnemar_gt={gate['p_mcnemar_greater']:.4f})\n"
             "================================================================",

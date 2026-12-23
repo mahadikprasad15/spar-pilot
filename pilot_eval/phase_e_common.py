@@ -302,6 +302,88 @@ def select_k2_first_correct(
     return None
 
 
+def select_hard_rft_frontier(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    gold: str,
+    min_correct: int = 1,
+    max_correct: int = 7,
+) -> dict[str, Any]:
+    """Difficulty-aware frontier filter (DART-Math / DAPO style) on G rollouts:
+      - Scores ALL G candidates with gold-blind True-Math (capped -> wrong).
+      - Drops 0/G (unsolved) and G/G (already mastered easy prompts, n_correct > max_correct).
+      - Keeps ONLY 1..max_correct mixed-frontier prompts, selecting the FIRST correct uncapped
+        completion (zero length cherry-picking; equal weight 1 per frontier prompt).
+    """
+    g = len(candidates)
+    if g == 0:
+        raise ValueError("select_hard_rft_frontier requires at least one candidate")
+    gold_frac = pdc.parse_gold_fraction(gold)
+    correct_indices: list[int] = []
+    correct_lens: list[int] = []
+    wrong_lens: list[int] = []
+    first_correct_rule: str | None = None
+
+    for idx, cand in enumerate(candidates):
+        capped = bool(cand.get("capped", False))
+        text = str(cand.get("text", ""))
+        tok_len = int(cand.get("tokens", len(text.split())))
+        ok = False
+        rule = "capped" if capped else "empty"
+        if not capped and text.strip():
+            tm = pdc.extract_true_math_last_number(text, capped=False)
+            rule = str(tm["rule"])
+            ok = (tm["status"] == "valid" and tm["extracted"] == gold_frac)
+        if ok:
+            correct_indices.append(int(idx))
+            correct_lens.append(tok_len)
+            if first_correct_rule is None:
+                first_correct_rule = rule
+        else:
+            wrong_lens.append(tok_len)
+
+    n_ok = len(correct_indices)
+    if n_ok < int(min_correct):
+        return {
+            "keep": False,
+            "reason": "all_wrong" if n_ok == 0 else "below_min_correct",
+            "n_correct": n_ok,
+            "G": g,
+            "correct_lens": correct_lens,
+            "wrong_lens": wrong_lens,
+            "selected": None,
+        }
+    if n_ok > int(max_correct):
+        return {
+            "keep": False,
+            "reason": "saturated_easy",
+            "n_correct": n_ok,
+            "G": g,
+            "correct_lens": correct_lens,
+            "wrong_lens": wrong_lens,
+            "selected": None,
+        }
+
+    sel_idx = correct_indices[0]
+    sel_cand = candidates[sel_idx]
+    bucket = "hard_1_3" if n_ok <= 3 else ("med_4_5" if n_ok <= 5 else "near_6_7")
+    return {
+        "keep": True,
+        "reason": "frontier_kept",
+        "n_correct": n_ok,
+        "G": g,
+        "difficulty_bucket": bucket,
+        "correct_lens": correct_lens,
+        "wrong_lens": wrong_lens,
+        "selected": {
+            "selected_index": int(sel_idx),
+            "text": str(sel_cand.get("text", "")),
+            "tokens": int(sel_cand.get("tokens", len(str(sel_cand.get("text", "")).split()))),
+            "tm_rule": first_correct_rule,
+        },
+    }
+
+
 # ==============================================================================
 # 4. FastRewireMLP (BF16 Frozen Trunk + FP32 Trainables) & Exact LoRA Export
 # ==============================================================================
