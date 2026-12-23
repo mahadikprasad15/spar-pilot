@@ -687,3 +687,47 @@ def test_test1319_restore_rewire_and_lora_overlay(tmp_path):
             with pb.dense_lora_overlay(model, lora_dir):
                 logits_ov = model(input_ids=x, use_cache=False).logits
     assert (logits_merged - logits_ov).abs().max().item() < 1e-5
+
+
+def test_analyze_test1319_behavior_dag_and_exp_abc(tmp_path):
+    from scripts import analyze_test1319_behavior as ab
+
+    # 1. DAG depth & calculator annotation features
+    q_chain = "Alice has $20 and gets 25% more, then splits it equally."
+    a_chain = "20*25/100 = <<20*25/100=5>>5. 20+5 = <<20+5=25>>25. 25/5 = <<25/5=5>>5.\n#### 5"
+    f_chain = ab.extract_question_features(0, q_chain, a_chain)
+    assert f_chain["calculator_tags"] == 3
+    assert f_chain["dep_depth"] == 3  # 5 -> 25 -> 5
+    assert f_chain["question_dollar_sign"] and f_chain["question_percent_marker"] and f_chain["has_div"]
+    assert f_chain["tagged_binary_ops"] >= 4
+
+    q_flat = "Two apples and three oranges."
+    a_flat = "A = <<2+3=5>>5. B = <<4*6=24>>24.\n#### 29"
+    f_flat = ab.extract_question_features(1, q_flat, a_flat)
+    assert f_flat["calculator_tags"] == 2
+    assert f_flat["dep_depth"] == 1  # independent parallel expressions
+
+    # 2. Exp A + B + C end-to-end on synthetic 8-question fixture
+    qids = [f"q{i}" for i in range(8)]
+    feats = {
+        qids[i]: (ab.extract_question_features(i, q_flat, a_flat) if i < 4 else ab.extract_question_features(i, q_chain, a_chain))
+        for i in range(8)
+    }
+    def _rec(i: int, ans: int, tok: int) -> dict:
+        return {"id": qids[i], "tm": int(ans == 10), "extracted": str(ans), "tokens": tok, "ops_set": {"2+3=5"}}
+
+    base_recs = {qids[i]: _rec(i, 10 if i % 2 == 0 else 99, 100) for i in range(8)}
+    dense_recs = {qids[i]: _rec(i, 10 if i < 6 else 77, 120) for i in range(8)}
+    l0_recs = {qids[i]: _rec(i, 10 if i < 6 else 77, 118) for i in range(8)}
+    rnd_recs = {qids[i]: _rec(i, 10 if i < 6 else 88, 118) for i in range(8)}
+
+    exp_a = ab.compute_exp_a_transitions(qids, base_recs, dense_recs)
+    assert exp_a["both_correct"] + exp_a["regressions"] + exp_a["fixes"] + exp_a["both_wrong"] == 8
+    exp_b = ab.compute_exp_b_subgroups(qids, feats, base_recs, dense_recs)
+    assert "4c_sequential_dag_depth" in exp_b["slices"]
+    assert "joint_lpm_hc1" in exp_b
+    assert "interactions_bh_fdr" in exp_b
+    c_l0 = ab.compute_exp_c_fidelity(qids, base_recs, dense_recs, l0_recs)
+    c_rnd = ab.compute_exp_c_fidelity(qids, base_recs, dense_recs, rnd_recs)
+    assert c_l0["exact_wrong_answer_agree_on_dense_changed"] == 1.0
+    assert c_rnd["exact_wrong_answer_agree_on_dense_changed"] == 0.0

@@ -67,6 +67,19 @@ DENSE_GOLD_DEFAULT = (
     "/workspace/neuron-audit/restored-gold/runs/pilot-2/Qwen--Qwen2.5-1.5B-Instruct/"
     "gsm8k/train-512-seed-42/rank1-float32/pilot2-sft-fp32-l4-batch8-v1/checkpoints/checkpoint-64"
 )
+DENSE_OFFGRPO_DEFAULT = (
+    "/workspace/neuron-audit/restored-c/imports/offline-grpo-v1/runs/offline-grpo/"
+    "offline-grpo-v1-training/training/checkpoints/checkpoint-64"
+)
+DENSE_ONGRPO_DEFAULT = (
+    "/workspace/neuron-audit/restored-gold/runs/pilot-4/Qwen--Qwen2.5-1.5B-Instruct/"
+    "gsm8k/train-512-seed-42/rank1-float32/pilot4-grpo-fp32-v1-arm-v1/checkpoints/checkpoint-64"
+)
+DISTILL_R2_CKPT_DEFAULT = (
+    "/workspace/neuron-audit/c-attribution/"
+    "sparse-rewiring-production-offgrpo-phase-c-distill-r2-sparse-offgrpo-distill-r1-s42/"
+    "c-attribution/sparse-rewiring/arms/sparse-offgrpo-distill-r1-s42/checkpoints/checkpoint-320"
+)
 COHORT150_DEFAULT = "/workspace/neuron-audit/restored-gold/plans/pilot2-sft-fp32-l4-batch8-v1/evaluation.items.json"
 
 PROMPT_TEMPLATE = (
@@ -155,6 +168,9 @@ def _build_model_identity(
         ident["rewire_config_path"] = model_spec["cfg_path"]
         ident["rewire_state_sha256"] = _sha256_file(model_spec["st_path"])
         ident["rewire_config_sha256"] = _sha256_file(model_spec["cfg_path"])
+    elif model_spec["kind"] == "rewire_sealed":
+        ident["rewire_state_path"] = model_spec["st_path"]
+        ident["rewire_state_sha256"] = _sha256_file(model_spec["st_path"])
     return ident
 
 
@@ -378,6 +394,43 @@ def _restore_exact_rewire(model: Any, st_path: Path, cfg_path: Path, device: Any
     return copied
 
 
+def _restore_sealed_rewire(model: Any, st_path: Path, device: Any) -> int:
+    """Restore a sealed Phase A–C ``rewire_state.safetensors`` checkpoint (exact mask + reads)."""
+    import torch
+    from safetensors.torch import load_file
+    from pilot_eval import rewire_module as rm
+
+    sd = load_file(str(st_path))
+    active_by_layer = _active_by_layer_from_state_dict(sd)
+    if not active_by_layer:
+        raise ValueError(f"{st_path}: 0 active neurons found in rewire_log_alpha")
+
+    rm.set_gate(model, None)
+    mods = rm.modules(model)
+    for mod in mods:
+        mod.enabled = True
+    params = {k: v for k, v in model.named_parameters() if "rewire_" in k}
+    expected = 5 * len(mods)
+    if len(params) != expected:
+        raise RuntimeError(f"Expected {expected} rewire parameters on model, found {len(params)}")
+
+    copied = 0
+    missing_keys: list[str] = []
+    with torch.no_grad():
+        for k, param in params.items():
+            if k not in sd:
+                missing_keys.append(k)
+                continue
+            t = sd[k]
+            if tuple(t.shape) != tuple(param.shape):
+                raise ValueError(f"{st_path}: shape mismatch for {k}: {tuple(t.shape)} vs {tuple(param.shape)}")
+            param.copy_(t.to(device=device, dtype=param.dtype))
+            copied += 1
+    if missing_keys or copied != expected:
+        raise RuntimeError(f"{st_path}: copied {copied}/{expected} rewire tensors (missing={missing_keys[:5]})")
+    return copied
+
+
 def _load_stage3_c150_ref(stage3_root: Path, rel_dir: str) -> dict[str, Any] | None:
     p = stage3_root / rel_dir / "cohort150_greedy.json"
     if not p.is_file():
@@ -457,6 +510,24 @@ def _build_manifest(args: argparse.Namespace) -> list[dict[str, Any]]:
             models.append({
                 "name": f"gold_layer_norm_matched_m{m}", "kind": "rewire", "group": "gold_lnm", "regime": "gold",
                 "rel_dir": f"draws/gold_layer_norm_matched_m{m}",
+            })
+    if getattr(args, "include_grpo_refs", False):
+        if getattr(args, "dense_offgrpo", None):
+            d_off = _check_lora_dir(args.dense_offgrpo, "dense_offgrpo", "(omit --include-grpo-refs)")
+            models.append({"name": "dense_offgrpo", "kind": "lora", "group": "grpo_ref", "regime": "grpo", "path": str(d_off)})
+        ongrpo_p = getattr(args, "dense_ongrpo", None)
+        if ongrpo_p and (Path(ongrpo_p) / "adapter_model.safetensors").is_file():
+            models.append({"name": "dense_ongrpo", "kind": "lora", "group": "grpo_ref", "regime": "grpo", "path": str(ongrpo_p)})
+        elif ongrpo_p:
+            print(f"[WARN] dense_ongrpo adapter not found at {ongrpo_p}; skipping dense_ongrpo")
+        d2_ckpt = getattr(args, "distill_r2_ckpt", None)
+        if d2_ckpt:
+            p_st = Path(d2_ckpt) / "rewire_state.safetensors" if Path(d2_ckpt).is_dir() else Path(d2_ckpt)
+            if not p_st.is_file():
+                raise FileNotFoundError(f"distill_r2 rewire_state.safetensors not found at {p_st}")
+            models.append({
+                "name": "offgrpo_distill_r2_4n", "kind": "rewire_sealed", "group": "grpo_sparse",
+                "regime": "grpo", "st_path": str(p_st),
             })
     return models
 
@@ -619,6 +690,19 @@ def _summarize_group_stats(
                     [acc_getter("base")], v_map["base"],
                     is_single_pair=True,
                 )
+        # Single-pair GRPO reference comparisons (exact McNemar)
+        for a_name, b_name in (
+            ("dense_offgrpo", "base"),
+            ("dense_ongrpo", "base"),
+            ("offgrpo_distill_r2_4n", "base"),
+            ("offgrpo_distill_r2_4n", "dense_offgrpo"),
+        ):
+            if a_name in v_map and b_name in v_map:
+                comps[f"{a_name}_vs_{b_name}"] = _paired_comparison(
+                    [acc_getter(a_name)], v_map[a_name],
+                    [acc_getter(b_name)], v_map[b_name],
+                    is_single_pair=True,
+                )
         return comps
 
     if skipped_stale:
@@ -673,10 +757,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Full GSM8K test-1319 strict-FP32 eval for Phase D Stage 3 checkpoints")
     ap.add_argument("--model-dir", required=True, help="Local NVMe path to pinned Qwen2.5-1.5B-Instruct snapshot")
     ap.add_argument("--stage3-root", default="/workspace/neuron-audit/c-attribution/phase-d/stage3_random_k")
+    ap.add_argument("--config", default=None, help="Optional phase-d-paths.json overriding dense/GRPO/cohort150 paths")
     ap.add_argument("--dense-k2", default=DENSE_K2_DEFAULT)
     ap.add_argument("--skip-dense-k2", action="store_true", help="Explicitly omit dense_k2 from evaluation")
     ap.add_argument("--dense-gold", default=DENSE_GOLD_DEFAULT)
     ap.add_argument("--skip-dense-gold", action="store_true", help="Explicitly omit dense_gold when --include-gold is set")
+    ap.add_argument("--dense-offgrpo", default=DENSE_OFFGRPO_DEFAULT)
+    ap.add_argument("--dense-ongrpo", default=DENSE_ONGRPO_DEFAULT)
+    ap.add_argument("--distill-r2-ckpt", default=DISTILL_R2_CKPT_DEFAULT)
     ap.add_argument("--cohort150-items", default=COHORT150_DEFAULT)
     ap.add_argument("--allow-missing-cohort150", action="store_true", help="Explicitly allow missing cohort150 parity file")
     ap.add_argument("--out-dir", default="/workspace/neuron-audit/c-attribution/phase-d/test1319")
@@ -688,9 +776,26 @@ def main() -> int:
     ap.add_argument("--max-c150-flips", type=int, default=15, help="Fail if Stage 3 cohort150 parity flips exceed this (-1 disables)")
     ap.add_argument("--include-layer-matched", action="store_true")
     ap.add_argument("--include-gold", action="store_true")
+    ap.add_argument("--include-grpo-refs", action="store_true", help="Also evaluate dense_offgrpo, dense_ongrpo, and offgrpo_distill_r2_4n")
     ap.add_argument("--skip-hf-upload", action="store_true")
     ap.add_argument("--allow-transformers-v5", action="store_true")
     args = ap.parse_args()
+
+    if args.config:
+        cfg_ov = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        da = cfg_ov.get("dense_adapters") or {}
+        if args.dense_k2 == DENSE_K2_DEFAULT and da.get("dense_k2") and Path(da["dense_k2"]).exists():
+            args.dense_k2 = da["dense_k2"]
+        if args.dense_gold == DENSE_GOLD_DEFAULT and da.get("dense_gold") and Path(da["dense_gold"]).exists():
+            args.dense_gold = da["dense_gold"]
+        if args.dense_offgrpo == DENSE_OFFGRPO_DEFAULT and da.get("dense_offgrpo") and Path(da["dense_offgrpo"]).exists():
+            args.dense_offgrpo = da["dense_offgrpo"]
+        if args.dense_ongrpo == DENSE_ONGRPO_DEFAULT and da.get("dense_ongrpo") and Path(da["dense_ongrpo"]).exists():
+            args.dense_ongrpo = da["dense_ongrpo"]
+        if args.distill_r2_ckpt == DISTILL_R2_CKPT_DEFAULT and cfg_ov.get("distill_r2_ckpt") and Path(cfg_ov["distill_r2_ckpt"]).exists():
+            args.distill_r2_ckpt = cfg_ov["distill_r2_ckpt"]
+        if args.cohort150_items == COHORT150_DEFAULT and cfg_ov.get("cohort150_items") and Path(cfg_ov["cohort150_items"]).exists():
+            args.cohort150_items = cfg_ov["cohort150_items"]
 
     hf_token = _resolve_hf_token()
     out_dir = Path(args.out_dir)
@@ -840,6 +945,13 @@ def main() -> int:
                         model, test_items, tok, batch_size=args.batch_size, cap=args.cap,
                         strict_invariants=False, responses_jsonl_path=resp_p,
                     )
+        elif m["kind"] == "rewire_sealed":
+            copied = _restore_sealed_rewire(model, Path(m["st_path"]), device)
+            res = pdc.eval_greedy_dual_fp32(
+                model, test_items, tok, batch_size=args.batch_size, cap=args.cap,
+                strict_invariants=False, responses_jsonl_path=resp_p,
+            )
+            res["rewire_param_tensors_copied"] = copied
         else:
             copied = _restore_exact_rewire(model, Path(m["st_path"]), Path(m["cfg_path"]), device)
             res = pdc.eval_greedy_dual_fp32(
