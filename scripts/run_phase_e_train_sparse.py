@@ -31,6 +31,60 @@ from pilot_eval import phase_d_common as pdc  # noqa: E402
 from pilot_eval import phase_e_common as pec  # noqa: E402
 
 
+def _eval_stochastic_ce(
+    model,
+    val_items: Sequence[dict[str, Any]],
+    *,
+    batch_size: int = 8,
+    pad_token_id: int = pec.LLAMA3_END_OF_TEXT_ID,
+    mc_passes: int = 2,
+    base_seed: int = 9000,
+) -> float:
+    """Estimate validation CE under stochastic Hard-Concrete masks matching training microbatches."""
+    import torch
+
+    device = next(model.parameters()).device
+    was_training = model.training
+    model.eval()
+    ces: list[float] = []
+    n_passes = max(1, int(mc_passes))
+    with torch.inference_mode():
+        for p_idx in range(n_passes):
+            eval_cache = pec.MicrobatchSharedMaskCache(seed=int(base_seed) + p_idx, device=device)
+            pec.set_fast_rewire_gate(model, eval_cache.gate)
+            tot_nll = 0.0
+            tot_tok = 0
+            for start in range(0, len(val_items), max(1, int(batch_size))):
+                eval_cache.clear()
+                mb = val_items[start : start + max(1, int(batch_size))]
+                batch = pec.collate_right_padded(mb, pad_token_id=pad_token_id, pad_to_multiple_of=8)
+                ids = batch["input_ids"].to(device)
+                lbl = batch["labels"].to(device)
+                mask = batch["attention_mask"].to(device)
+                nll_sum, n_tok = pec.compute_batch_nll_sum(model, ids, lbl, attention_mask=mask)
+                tot_nll += float(nll_sum.item())
+                tot_tok += int(n_tok)
+            if tot_tok <= 0:
+                raise AssertionError("Validation split has 0 supervised tokens")
+            ces.append(tot_nll / float(tot_tok))
+    if was_training:
+        model.train()
+    return float(sum(ces) / len(ces))
+
+
+def _norm_drift_tier(norm_drift: float | None) -> str | None:
+    if norm_drift is None:
+        return None
+    ad = float(norm_drift)
+    if ad < 0.02:
+        return "excellent"
+    if ad < 0.05:
+        return "acceptable"
+    if ad < 0.10:
+        return "investigate"
+    return "high_background_drift"
+
+
 def run_sparse_l0_loop(
     model,
     *,
@@ -44,6 +98,10 @@ def run_sparse_l0_loop(
     grad_accum: int = 4,
     read_lr: float = 3.0e-3,
     mask_lr: float = 0.10,
+    min_lr_ratio: float = 0.0,
+    target_k: float | None = None,
+    dual_lr: float = 1.0e-5,
+    mc_eval_passes: int = 2,
     data_seed: int = 42,
     mask_noise_seed: int = 1042,
     pad_token_id: int = pec.LLAMA3_END_OF_TEXT_ID,
@@ -52,6 +110,7 @@ def run_sparse_l0_loop(
     dense_delta_ce: float | None = None,
 ) -> dict[str, Any]:
     """Core Sparse L0 discovery + freeze + polish loop (CPU-testable on tiny models)."""
+    import math
     import torch
 
     device = next(model.parameters()).device
@@ -75,7 +134,7 @@ def run_sparse_l0_loop(
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt,
         lr_lambda=lambda step_idx: pec.lr_multiplier(
-            min(step_idx + 1, total_steps), warmup=warmup_steps, total=total_steps, min_ratio=0.0
+            min(step_idx + 1, total_steps), warmup=warmup_steps, total=total_steps, min_ratio=float(min_lr_ratio)
         ),
     )
 
@@ -83,6 +142,9 @@ def run_sparse_l0_loop(
     pec.set_fast_rewire_gate(model, cache.gate)
 
     mods = pec.fast_rewire_modules(model)
+    total_neurons = float(sum(m.intermediate_size for m in mods))
+    current_lambda = float(l0_lambda)
+    k_anneal_end = max(int(warmup_steps) + 1, int(0.75 * int(freeze_after_step)))
     step_logs: list[dict[str, Any]] = []
     hardening_info: dict[str, Any] = {}
     frozen = False
@@ -97,6 +159,7 @@ def run_sparse_l0_loop(
         if total_step_tokens <= 0:
             raise AssertionError(f"Step {step} has 0 supervised tokens")
 
+        is_log_step = (step % 32 == 0 or step == 1 or step == freeze_after_step or step == total_steps)
         step_nll = 0.0
         for mb_i in range(0, b_eff, microbatch):
             if not frozen:
@@ -110,17 +173,73 @@ def run_sparse_l0_loop(
             (nll_sum / float(total_step_tokens)).backward()
             step_nll += float(nll_sum.item())
 
-        if not frozen and l0_lambda > 0.0:
+        # Snapshot task-only gate gradients before adding L0 term (zero extra backward passes!)
+        task_la_grads: list[Any] | None = None
+        if is_log_step and not frozen:
+            task_la_grads = [
+                m.rewire_log_alpha.grad.detach().float().clone()
+                if m.rewire_log_alpha.grad is not None
+                else torch.zeros_like(m.rewire_log_alpha, dtype=torch.float32)
+                for m in mods
+            ]
+
+        k_target_step: float | None = None
+        if not frozen and (current_lambda > 0.0 or target_k is not None):
             exp_act_tensor = sum(pec.hc_expected_active(m.rewire_log_alpha) for m in mods)
-            (float(l0_lambda) * exp_act_tensor).backward()
+            if current_lambda > 0.0:
+                (float(current_lambda) * exp_act_tensor).backward()
             exp_act_val = float(exp_act_tensor.detach().item())
         else:
             with torch.no_grad():
                 exp_act_val = float(sum(pec.hc_expected_active(m.rewire_log_alpha).item() for m in mods))
 
+        grad_task_mask_norm = None
+        grad_l0_mask_norm = None
+        rho_gate_grad = None
+        rho_cand = None
+        rho_bg = None
+        if is_log_step and not frozen and task_la_grads is not None:
+            t_sq = 0.0
+            l_sq = 0.0
+            tc_sq = 0.0
+            lc_sq = 0.0
+            tb_sq = 0.0
+            lb_sq = 0.0
+            with torch.no_grad():
+                for m, tg in zip(mods, task_la_grads):
+                    tot_g = m.rewire_log_alpha.grad.detach().float() if m.rewire_log_alpha.grad is not None else tg
+                    lg = tot_g - tg
+                    cand = pec._hc_deterministic_gate(m.rewire_log_alpha.detach().float()) > 0.0
+                    bg = ~cand
+                    t_sq += float((tg * tg).sum().item())
+                    l_sq += float((lg * lg).sum().item())
+                    if cand.any():
+                        tc_sq += float((tg[cand] * tg[cand]).sum().item())
+                        lc_sq += float((lg[cand] * lg[cand]).sum().item())
+                    if bg.any():
+                        tb_sq += float((tg[bg] * tg[bg]).sum().item())
+                        lb_sq += float((lg[bg] * lg[bg]).sum().item())
+            grad_task_mask_norm = math.sqrt(t_sq)
+            grad_l0_mask_norm = math.sqrt(l_sq)
+            rho_gate_grad = grad_task_mask_norm / (grad_l0_mask_norm + 1e-12)
+            rho_cand = math.sqrt(tc_sq) / (math.sqrt(lc_sq) + 1e-12) if (tc_sq > 0.0 or lc_sq > 0.0) else None
+            rho_bg = math.sqrt(tb_sq) / (math.sqrt(lb_sq) + 1e-12) if (tb_sq > 0.0 or lb_sq > 0.0) else None
+
         # Clip read params only (masks unclipped, matching Phases A-D)
         grad_norm_reads = float(torch.nn.utils.clip_grad_norm_(read_params, max_norm=1.0).item())
         opt.step()
+
+        # Optional Constrained Hard-Concrete dual ascent on lambda_t
+        if not frozen and target_k is not None and step >= int(warmup_steps):
+            tk = max(1.0, float(target_k))
+            if step >= k_anneal_end:
+                k_target_step = tk
+            else:
+                frac = float(step - int(warmup_steps)) / float(max(k_anneal_end - int(warmup_steps), 1))
+                k_target_step = math.exp(math.log(max(total_neurons, tk)) * (1.0 - frac) + math.log(tk) * frac)
+            violation = (exp_act_val - k_target_step) / max(k_target_step, 1.0)
+            current_lambda = max(0.0, min(1.0, current_lambda + float(dual_lr) * violation))
+
         if step < total_steps:
             sched.step()
         step_ce = step_nll / float(total_step_tokens)
@@ -129,63 +248,118 @@ def run_sparse_l0_loop(
             sps10 = (time.time() - t0) / float(step)
             print(f"  [sparse] measured timing (first {step} steps): {sps10:.3f} s/step", flush=True)
 
-        if step % 32 == 0 or step == 1 or step == freeze_after_step or step == total_steps:
+        if is_log_step:
             with torch.no_grad():
-                all_la = torch.cat([m.rewire_log_alpha.detach().float().cpu() for m in mods])
-                nz = int((pec._hc_deterministic_gate(all_la) > 0.0).sum().item())
+                la_parts = [m.rewire_log_alpha.detach().float().cpu() for m in mods]
+                all_la = torch.cat(la_parts)
+                z_all = pec._hc_deterministic_gate(all_la)
+                cand_all = z_all > 0.0
+                nz = int(cand_all.sum().item())
                 med_la = float(all_la.median().item())
-            rec = {
+                q_vals = torch.quantile(all_la, torch.tensor([0.90, 0.99, 0.999], dtype=torch.float32)).tolist()
+                p_act_all = torch.sigmoid(all_la - pec.HC_BETA * math.log(-pec.HC_GAMMA / pec.HC_ZETA))
+                bg_exp_active = float(p_act_all[~cand_all].sum().item()) if (~cand_all).any() else 0.0
+                surv_per_layer = {}
+                for m, lp in zip(mods, la_parts):
+                    c_l = int((pec._hc_deterministic_gate(lp) > 0.0).sum().item())
+                    if c_l > 0:
+                        surv_per_layer[str(m.layer)] = c_l
+            rec: dict[str, Any] = {
                 "step": step,
                 "train_ce": round(step_ce, 6),
                 "nz_det": nz,
                 "exp_active": round(exp_act_val, 2),
+                "background_exp_active": round(bg_exp_active, 2),
                 "med_log_alpha": round(med_la, 3),
+                "p90_la": round(float(q_vals[0]), 3),
+                "p99_la": round(float(q_vals[1]), 3),
+                "p999_la": round(float(q_vals[2]), 3),
+                "current_lambda": round(float(current_lambda), 9),
                 "grad_norm_reads": round(grad_norm_reads, 4),
+                "grad_task_mask_norm": round(grad_task_mask_norm, 6) if grad_task_mask_norm is not None else None,
+                "grad_l0_mask_norm": round(grad_l0_mask_norm, 6) if grad_l0_mask_norm is not None else None,
+                "rho_gate_grad": round(rho_gate_grad, 4) if rho_gate_grad is not None else None,
+                "rho_cand": round(rho_cand, 4) if rho_cand is not None else None,
+                "rho_bg": round(rho_bg, 4) if rho_bg is not None else None,
+                "k_target_step": round(k_target_step, 2) if k_target_step is not None else None,
+                "survivors_per_layer": surv_per_layer,
                 "frozen": bool(frozen),
             }
             step_logs.append(rec)
+            rho_str = f"{rho_gate_grad:.2f}" if rho_gate_grad is not None else "n/a"
             print(
                 f"  [sparse] step {step:4d}/{total_steps} | nz={nz:6d} exp={exp_act_val:9.1f} "
-                f"med_la={med_la:6.2f} ce={step_ce:.4f}",
+                f"bg={bg_exp_active:7.1f} med={med_la:6.2f} lam={current_lambda:.2e} rho={rho_str} ce={step_ce:.4f}",
                 flush=True,
             )
 
-        # Freeze at step == freeze_after_step (install deterministic gate BEFORE val_ce_before!)
+        # Freeze at step == freeze_after_step: 4-point trajectory (stoch -> soft -> hard -> consolidated)
         if not frozen and step == freeze_after_step:
             cache.clear()
+            val_ce_stoch = _eval_stochastic_ce(
+                model,
+                val_items,
+                batch_size=eval_batch_size,
+                pad_token_id=pad_token_id,
+                mc_passes=mc_eval_passes,
+                base_seed=9000 + int(data_seed),
+            )
             pec.set_fast_rewire_gate(model, None)
             ev_before = pec.eval_completion_ce(model, val_items, batch_size=eval_batch_size, pad_token_id=pad_token_id)
             freeze_res = pec.freeze_fast_rewire_masks(model)
             ev_after = pec.eval_completion_ce(model, val_items, batch_size=eval_batch_size, pad_token_id=pad_token_id)
-            drift = float(ev_after["ce"] - ev_before["ce"])
+            val_ce_soft = float(ev_before["ce"])
+            val_ce_hard = float(ev_after["ce"])
+            drift = val_ce_hard - val_ce_soft
+            norm_drift_raw = (
+                float((val_ce_hard - val_ce_stoch) / float(dense_delta_ce))
+                if (dense_delta_ce is not None and dense_delta_ce > 0.0)
+                else None
+            )
             hardening_info = {
                 "freeze_step": int(step),
                 "nz_frozen": int(freeze_res["nz_total"]),
-                "val_ce_before": round(float(ev_before["ce"]), 6),
-                "val_ce_after": round(float(ev_after["ce"]), 6),
+                "val_ce_stochastic": round(val_ce_stoch, 6),
+                "val_ce_soft": round(val_ce_soft, 6),
+                "val_ce_hard": round(val_ce_hard, 6),
+                "val_ce_before": round(val_ce_soft, 6),
+                "val_ce_after": round(val_ce_hard, 6),
                 "hardening_drift": round(drift, 6),
+                "norm_drift_raw": round(norm_drift_raw, 6) if norm_drift_raw is not None else None,
                 "drift_ok": bool(drift < 0.003),
             }
+            nd_str = f"{100.0*norm_drift_raw:+.2f}%" if norm_drift_raw is not None else "n/a"
             print(
                 f"  [freeze@step {step}] nz={freeze_res['nz_total']} | "
-                f"val_ce {ev_before['ce']:.6f} -> {ev_after['ce']:.6f} (drift={drift:+.6f})",
+                f"stoch={val_ce_stoch:.6f} -> soft={val_ce_soft:.6f} -> hard={val_ce_hard:.6f} "
+                f"(drift={drift:+.6f}, norm_raw={nd_str})",
                 flush=True,
             )
             frozen = True
             model.train()
 
-    # Final validation CE with hardened binary masks
+    # Final validation CE with hardened binary masks (point 4: consolidated)
     pec.set_fast_rewire_gate(model, None)
     ev_final = pec.eval_completion_ce(model, val_items, batch_size=eval_batch_size, pad_token_id=pad_token_id)
     val_ce_final = float(ev_final["ce"])
     val_ce_rec = None
     if base_val_ce is not None and dense_delta_ce is not None and dense_delta_ce > 0:
         val_ce_rec = (float(base_val_ce) - val_ce_final) / float(dense_delta_ce)
+    if hardening_info:
+        hardening_info["val_ce_final_consolidated"] = round(val_ce_final, 6)
+        if dense_delta_ce is not None and dense_delta_ce > 0.0:
+            norm_drift_post = float((val_ce_final - float(hardening_info["val_ce_stochastic"])) / float(dense_delta_ce))
+            hardening_info["norm_drift_post"] = round(norm_drift_post, 6)
+            hardening_info["norm_drift_tier"] = _norm_drift_tier(norm_drift_post)
+        else:
+            hardening_info["norm_drift_post"] = None
+            hardening_info["norm_drift_tier"] = None
 
     wall = time.time() - t0
     survivors = pec.extract_fast_rewire_survivors(model)
     return {
         "l0_lambda": float(l0_lambda),
+        "final_lambda": float(current_lambda),
         "total_steps": int(total_steps),
         "freeze_after_step": int(freeze_after_step),
         "nz_final": len(survivors),
@@ -233,6 +407,12 @@ def _run_one_seed(
         "read_lr": float(args.read_lr),
         "mask_lr": float(args.mask_lr),
     }
+    # Preserve completed Gold identity_sha256 hashes when optional Wave 0 flags stay at defaults
+    if float(args.min_lr_ratio) != 0.0:
+        cfg["min_lr_ratio"] = float(args.min_lr_ratio)
+    if args.target_k is not None:
+        cfg["target_k"] = float(args.target_k)
+        cfg["dual_lr"] = float(args.dual_lr)
     id_sha = pec.compute_identity_sha256(cfg)
     if pec.restore_from_mirror_if_needed(out_dir, mirror_dir, expected_identity_sha256=id_sha):
         print(f"[SKIP] Sparse {regime} s{seed} already complete (id={id_sha[:12]}...)", flush=True)
@@ -272,6 +452,10 @@ def _run_one_seed(
         grad_accum=args.grad_accum,
         read_lr=args.read_lr,
         mask_lr=args.mask_lr,
+        min_lr_ratio=args.min_lr_ratio,
+        target_k=args.target_k,
+        dual_lr=args.dual_lr,
+        mc_eval_passes=args.mc_eval_passes,
         data_seed=seed,
         mask_noise_seed=1000 + seed,
         eval_batch_size=args.eval_batch_size,
@@ -293,6 +477,7 @@ def _run_one_seed(
         "seed": int(seed),
         "env": pdc.runtime_env_info("bf16_trunk_fp32_rewire_sdpa"),
         "l0_lambda": float(l0_lambda),
+        "final_lambda": float(res["final_lambda"]),
         "nz_final": int(res["nz_final"]),
         "val_ce_base": round(base_val_ce, 6),
         "delta_ce_dense": round(dense_delta_ce, 6),
@@ -345,6 +530,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--read-lr", type=float, default=3.0e-3)
     ap.add_argument("--mask-lr", type=float, default=0.10)
+    ap.add_argument("--min-lr-ratio", type=float, default=0.0, help="Cosine LR floor ratio for post-freeze consolidation (use 0.10 for small-gap regimes)")
+    ap.add_argument("--target-k", type=float, default=None, help="Enable Constrained Hard-Concrete dual lambda update targeting K expected active neurons")
+    ap.add_argument("--dual-lr", type=float, default=1.0e-5, help="Dual ascent step size for --target-k normalized violation")
+    ap.add_argument("--mc-eval-passes", type=int, default=2, help="Number of MC sampled-mask eval passes for val_ce_stochastic at freeze")
     ap.add_argument("--eval-batch-size", type=int, default=8)
     ap.add_argument("--allow-hardening-drift", action="store_true")
     ap.add_argument("--override-k2-gate", action="store_true")
@@ -388,8 +577,9 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
-    train_path = args.data_dir / f"{args.regime}_train.jsonl"
-    val_path = args.data_dir / f"{args.regime}_val.jsonl"
+    resolved_data_dir = pec.resolve_regime_data_dir(args.regime, args.data_dir, args.work_root)
+    train_path = resolved_data_dir / f"{args.regime}_train.jsonl"
+    val_path = resolved_data_dir / f"{args.regime}_val.jsonl"
     train_items = pdc.load_items_or_sequences(train_path)
     val_items = pdc.load_items_or_sequences(val_path)
     train_sha = pec.file_sha256(train_path)

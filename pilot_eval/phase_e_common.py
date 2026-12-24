@@ -1600,3 +1600,459 @@ def compute_write_space_svd(
         "explained_variance_ratio": [round(float(x), 6) for x in evr[:k]],
         "participation_ratio": round(pr, 4),
     }
+
+
+# ==============================================================================
+# 9. Wave 0 Diagnostics: Data Dir Resolution, Extended Token Profile & Forward KL
+# ==============================================================================
+
+EXTENDED_TOKEN_CATEGORIES: tuple[str, ...] = (
+    "eos_eot",
+    "delimiters",
+    "post_answer_trailing_numbers",
+    "final_answer_number",
+    "intermediate_digits",
+    "arithmetic_ops",
+    "conclusion_markers",
+    "intro_prose",
+    "intermediate_prose",
+)
+
+_CONCLUSION_WORDS: frozenset[str] = frozenset({
+    "therefore", "thus", "so", "hence", "final", "answer", "total", "overall", "result", "equals", "altogether",
+})
+
+_NUM_CLEAN_RE = re.compile(r"^-?\d[\d,]*(?:\.\d+)?$")
+_ANY_NUM_SPAN_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+
+
+def resolve_regime_data_dir(regime: str, data_dir: str | Path, work_root: str | Path) -> Path:
+    """Resolve the directory holding ``{regime}_train.jsonl`` / ``{regime}_val.jsonl``.
+
+    Falls back to ``{work_root}/hard_rft/data`` for ``hard_rft`` when the default ``data_dir``
+    does not contain those files; otherwise returns ``Path(data_dir)`` unchanged so missing
+    files still fail loudly with ``FileNotFoundError``.
+    """
+    d_path = Path(data_dir)
+    if (d_path / f"{regime}_train.jsonl").exists() or (d_path / f"{regime}_val.jsonl").exists():
+        return d_path
+    if regime == "hard_rft":
+        alt = Path(work_root) / "hard_rft" / "data"
+        if alt.is_dir():
+            return alt
+    return d_path
+
+
+def _parse_num_float(s: str | None) -> float | None:
+    if s is None:
+        return None
+    raw = str(s)
+    if "####" in raw:
+        raw = raw.split("####")[-1]
+    raw = raw.strip().replace(",", "").replace("$", "").replace("%", "")
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    except ValueError:
+        return None
+
+
+def classify_extended_response_tokens(
+    token_ids: Sequence[int],
+    token_strs: Sequence[str],
+    *,
+    gold_str: str | None = None,
+    special_ids: set[int] | frozenset[int] = LLAMA3_SPECIAL_IDS,
+) -> list[str]:
+    """Classify each response token into exactly 1 of 9 disjoint roles in ``EXTENDED_TOKEN_CATEGORIES``.
+
+    Distinguishes ``final_answer_number`` from ``post_answer_trailing_numbers`` inside the
+    final paragraph (capturing P1-2 closing-sentence word-order effects) alongside
+    ``eos_eot``, ``delimiters``, ``arithmetic_ops``, ``intermediate_digits``,
+    ``conclusion_markers``, ``intro_prose``, and ``intermediate_prose``.
+    """
+    n = len(token_ids)
+    if n != len(token_strs):
+        raise ValueError(f"token_ids ({n}) and token_strs ({len(token_strs)}) length mismatch")
+    if n == 0:
+        return []
+
+    # 1. Identify non-special end and final paragraph boundary (last blank-line break "\n\n")
+    non_special_end = n
+    while non_special_end > 0 and int(token_ids[non_special_end - 1]) in special_ids:
+        non_special_end -= 1
+
+    # Reconstruct character offsets over token_strs[:non_special_end] to find the final paragraph cleanly
+    full_chars: list[str] = []
+    tok_char_starts: list[int] = []
+    tok_char_ends: list[int] = []
+    cursor = 0
+    for i in range(n):
+        s = "" if int(token_ids[i]) in special_ids else (token_strs[i] or "")
+        tok_char_starts.append(cursor)
+        full_chars.append(s)
+        cursor += len(s)
+        tok_char_ends.append(cursor)
+    full_text = "".join(full_chars)
+    trimmed_end = len(full_text.rstrip())
+
+    # Find last blank-line split before trimmed_end; fall back to last single newline if none
+    final_para_char_start = 0
+    if trimmed_end > 0:
+        body = full_text[:trimmed_end]
+        matches = list(re.finditer(r"\n[ \t]*\n+", body))
+        if matches:
+            final_para_char_start = matches[-1].end()
+        else:
+            nl = body.rfind("\n")
+            if nl >= 0:
+                final_para_char_start = nl + 1
+
+    # 2. Locate numeric spans in the final paragraph and identify the gold answer span
+    final_para_text = full_text[final_para_char_start:trimmed_end]
+    num_spans: list[tuple[int, int, float | None]] = []
+    for m in _ANY_NUM_SPAN_RE.finditer(final_para_text):
+        val = _parse_num_float(m.group(0))
+        num_spans.append((final_para_char_start + m.start(), final_para_char_start + m.end(), val))
+
+    gold_val = _parse_num_float(gold_str)
+    ans_span_idx: int | None = None
+    if num_spans:
+        if gold_val is not None:
+            # Prefer last occurrence in final paragraph matching gold_val
+            for si in range(len(num_spans) - 1, -1, -1):
+                sv = num_spans[si][2]
+                if sv is not None and abs(sv - gold_val) <= 1e-6 * max(1.0, abs(gold_val)):
+                    ans_span_idx = si
+                    break
+        if ans_span_idx is None:
+            ans_span_idx = len(num_spans) - 1
+
+    ans_char_start = num_spans[ans_span_idx][0] if ans_span_idx is not None else None
+    ans_char_end = num_spans[ans_span_idx][1] if ans_span_idx is not None else None
+
+    # 3. Intro boundary: first 15% of tokens OR through first sentence terminator
+    intro_limit = max(1, int(math.ceil(0.15 * n)))
+    first_sent_end = n
+    for i in range(n):
+        if int(token_ids[i]) in special_ids:
+            continue
+        st = (token_strs[i] or "").strip()
+        if st.endswith((".", "!", "?")) or "\n" in (token_strs[i] or ""):
+            first_sent_end = i + 1
+            break
+    intro_end = max(intro_limit, min(first_sent_end, int(math.ceil(0.35 * n))))
+
+    # 4. Classify each token in strict priority order
+    cats: list[str] = []
+    for i, (tid, raw_s) in enumerate(zip(token_ids, token_strs)):
+        if int(tid) in special_ids:
+            cats.append("eos_eot")
+            continue
+        s = raw_s or ""
+        stripped = s.strip()
+        cs = tok_char_starts[i]
+        ce = tok_char_ends[i]
+        in_final_para = (ce > final_para_char_start) and (cs < trimmed_end)
+
+        # Delimiters: whitespace/newline-only or structural markup
+        if (
+            stripped == ""
+            and ("\n" in s or "\r" in s)
+        ) or (
+            any(ch in s for ch in ("\\", "*", "#", "[", "]", "{", "}", "<", ">"))
+            or "boxed" in s
+            or stripped in ("---", "___")
+        ):
+            cats.append("delimiters")
+            continue
+
+        # Check if this token overlaps a digit run
+        has_digit = any(ch.isdigit() for ch in stripped)
+        is_num_tok = has_digit and all(ch in "0123456789.,-+−$%" for ch in stripped)
+
+        if is_num_tok:
+            if in_final_para and ans_char_start is not None and ans_char_end is not None:
+                if cs >= ans_char_end:
+                    cats.append("post_answer_trailing_numbers")
+                    continue
+                if cs < ans_char_end and ce > ans_char_start:
+                    cats.append("final_answer_number")
+                    continue
+            cats.append("intermediate_digits")
+            continue
+
+        # Arithmetic operators (excluding lone sentence punctuation)
+        if stripped and all(ch in "+-*/=×÷$%()−" for ch in stripped):
+            cats.append("arithmetic_ops")
+            continue
+
+        # Conclusion markers: lexical conclusion words or prose inside final paragraph before final answer
+        low_clean = stripped.lower().strip(".,:;!?\"'")
+        if (
+            low_clean in _CONCLUSION_WORDS
+            or (in_final_para and (ans_char_start is None or cs < ans_char_start) and bool(stripped))
+        ):
+            cats.append("conclusion_markers")
+            continue
+
+        # Intro vs intermediate prose
+        if i < intro_end:
+            cats.append("intro_prose")
+        else:
+            cats.append("intermediate_prose")
+
+    return cats
+
+
+def _summarize_bin(
+    d_vals: np.ndarray,
+    total_n: float,
+    s_vals: np.ndarray | None = None,
+) -> dict[str, Any]:
+    nt = int(d_vals.size)
+    if nt == 0:
+        out: dict[str, Any] = {
+            "n_tokens": 0,
+            "frac_tokens": 0.0,
+            "mean_d": 0.0,
+            "contrib_A": 0.0,
+            "pos_contrib": 0.0,
+            "neg_contrib": 0.0,
+        }
+        if s_vals is not None:
+            out.update({"sparse_mean_d": 0.0, "sparse_contrib_A": 0.0, "recovery": None})
+        return out
+    d_sum = float(np.sum(d_vals))
+    d_pos = float(np.sum(np.maximum(d_vals, 0.0)))
+    d_neg = float(np.sum(np.maximum(-d_vals, 0.0)))
+    out = {
+        "n_tokens": nt,
+        "frac_tokens": round(nt / total_n, 6),
+        "mean_d": float(d_sum / nt),
+        "contrib_A": float(d_sum / total_n),
+        "pos_contrib": float(d_pos / total_n),
+        "neg_contrib": float(d_neg / total_n),
+    }
+    if s_vals is not None:
+        s_sum = float(np.sum(s_vals))
+        out["sparse_mean_d"] = float(s_sum / nt)
+        out["sparse_contrib_A"] = float(s_sum / total_n)
+        out["recovery"] = float(s_sum / d_sum) if abs(d_sum) > 1e-12 else None
+    return out
+
+
+def compute_extended_token_profile(problems: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute exact additive 9-role + 10-decile + tail-window profile, +/- cancellation split,
+    and scale-free token participation ratio ``PR_token`` (``f_tok = PR_token / N``).
+
+    Each item in ``problems`` requires ``g_dense`` (list[float]) and ``ext_cats`` (list[str]);
+    may optionally include ``g_sparse`` (list[float]).
+    """
+    if not problems:
+        raise ValueError("compute_extended_token_profile requires at least one problem")
+
+    has_sparse = all(p.get("g_sparse") is not None for p in problems)
+    all_d_chunks: list[np.ndarray] = []
+    all_s_chunks: list[np.ndarray] = []
+    cat_d_lists: dict[str, list[float]] = {c: [] for c in EXTENDED_TOKEN_CATEGORIES}
+    cat_s_lists: dict[str, list[float]] = {c: [] for c in EXTENDED_TOKEN_CATEGORIES}
+    dec_d_lists: list[list[float]] = [[] for _ in range(10)]
+    dec_s_lists: list[list[float]] = [[] for _ in range(10)]
+    tail16_d: list[float] = []
+    tail16_s: list[float] = []
+    tail32_d: list[float] = []
+    tail32_s: list[float] = []
+    prob_pos_sums: list[float] = []
+
+    for p in problems:
+        gd = np.asarray(p["g_dense"], dtype=np.float64)
+        cats = p["ext_cats"]
+        if gd.shape[0] != len(cats):
+            raise ValueError(f"g_dense ({gd.shape[0]}) and ext_cats ({len(cats)}) length mismatch")
+        gs = np.asarray(p["g_sparse"], dtype=np.float64) if has_sparse else None
+        if gs is not None and gs.shape[0] != gd.shape[0]:
+            raise ValueError(f"g_sparse ({gs.shape[0]}) and g_dense ({gd.shape[0]}) length mismatch")
+
+        all_d_chunks.append(gd)
+        if gs is not None:
+            all_s_chunks.append(gs)
+        prob_pos_sums.append(float(np.sum(np.maximum(gd, 0.0))))
+
+        t_len = gd.shape[0]
+        for t in range(t_len):
+            c = str(cats[t])
+            if c not in cat_d_lists:
+                raise ValueError(f"Unknown extended token category {c!r}")
+            cat_d_lists[c].append(float(gd[t]))
+            dec_idx = min(9, int((t * 10) // max(t_len, 1)))
+            dec_d_lists[dec_idx].append(float(gd[t]))
+            if gs is not None:
+                cat_s_lists[c].append(float(gs[t]))
+                dec_s_lists[dec_idx].append(float(gs[t]))
+
+        if t_len > 0:
+            tail16_d.extend(gd[max(0, t_len - 16):].tolist())
+            tail32_d.extend(gd[max(0, t_len - 32):].tolist())
+            if gs is not None:
+                tail16_s.extend(gs[max(0, t_len - 16):].tolist())
+                tail32_s.extend(gs[max(0, t_len - 32):].tolist())
+
+    all_d = np.concatenate(all_d_chunks) if all_d_chunks else np.zeros((0,), dtype=np.float64)
+    all_s = np.concatenate(all_s_chunks) if (has_sparse and all_s_chunks) else None
+    n_tok = int(all_d.size)
+    if n_tok <= 0:
+        raise ValueError("Total supervised tokens must be > 0")
+    total_n = float(n_tok)
+
+    d_pos_arr = np.maximum(all_d, 0.0)
+    d_neg_arr = np.maximum(-all_d, 0.0)
+    delta_net = float(np.sum(all_d) / total_n)
+    delta_pos = float(np.sum(d_pos_arr) / total_n)
+    delta_neg = float(np.sum(d_neg_arr) / total_n)
+    cancel_block: dict[str, Any] = {
+        "delta_net": delta_net,
+        "delta_pos": delta_pos,
+        "delta_neg": delta_neg,
+        "gross_movement": float(delta_pos + delta_neg),
+        "cancel_ratio": float(delta_neg / delta_pos) if delta_pos > 1e-12 else None,
+        "frac_pos_tokens": float(np.mean(all_d > 0.0)),
+        "frac_neg_tokens": float(np.mean(all_d < 0.0)),
+    }
+    if all_s is not None:
+        s_pos_arr = np.maximum(all_s, 0.0)
+        s_neg_arr = np.maximum(-all_s, 0.0)
+        s_net = float(np.sum(all_s) / total_n)
+        s_pos = float(np.sum(s_pos_arr) / total_n)
+        s_neg = float(np.sum(s_neg_arr) / total_n)
+        cancel_block.update({
+            "sparse_delta_net": s_net,
+            "sparse_delta_pos": s_pos,
+            "sparse_delta_neg": s_neg,
+            "sparse_cancel_ratio": float(s_neg / s_pos) if s_pos > 1e-12 else None,
+            "overall_recovery": float(s_net / delta_net) if abs(delta_net) > 1e-12 else None,
+        })
+
+    # Concentration / PR_token on positive dense token gains (scale-invariant)
+    sum_pos = float(np.sum(d_pos_arr))
+    sum_pos_sq = float(np.sum(d_pos_arr ** 2))
+    pr_token = float((sum_pos ** 2) / sum_pos_sq) if sum_pos_sq > 1e-24 else 0.0
+    f_tok = float(pr_token / total_n)
+    sorted_pos = np.sort(d_pos_arr)[::-1]
+    cum_pos = np.cumsum(sorted_pos)
+
+    def _top_share(frac: float) -> float:
+        if sum_pos <= 1e-24:
+            return 0.0
+        k = max(1, int(math.ceil(frac * n_tok)))
+        return float(cum_pos[min(k, n_tok) - 1] / sum_pos)
+
+    sorted_prob_pos = np.sort(np.asarray(prob_pos_sums, dtype=np.float64))[::-1]
+    tot_prob_pos = float(np.sum(sorted_prob_pos))
+    if tot_prob_pos > 1e-24:
+        cum_prob = np.cumsum(sorted_prob_pos) / tot_prob_pos
+        n_prob_50 = int(np.searchsorted(cum_prob, 0.50) + 1)
+    else:
+        n_prob_50 = 0
+
+    concentration: dict[str, Any] = {
+        "pr_token": pr_token,
+        "f_tok": f_tok,
+        "top_1pct_share": _top_share(0.01),
+        "top_5pct_share": _top_share(0.05),
+        "top_10pct_share": _top_share(0.10),
+        "n_problems_for_50pct_pos": n_prob_50,
+    }
+
+    position_bins: dict[str, Any] = {}
+    dec_sum = 0.0
+    for bi in range(10):
+        dv = np.asarray(dec_d_lists[bi], dtype=np.float64)
+        sv = np.asarray(dec_s_lists[bi], dtype=np.float64) if has_sparse else None
+        blk = _summarize_bin(dv, total_n, sv)
+        position_bins[f"decile_{bi}"] = blk
+        dec_sum += blk["contrib_A"]
+    position_bins["final_16_tokens"] = _summarize_bin(
+        np.asarray(tail16_d, dtype=np.float64),
+        total_n,
+        np.asarray(tail16_s, dtype=np.float64) if has_sparse else None,
+    )
+    position_bins["final_32_tokens"] = _summarize_bin(
+        np.asarray(tail32_d, dtype=np.float64),
+        total_n,
+        np.asarray(tail32_s, dtype=np.float64) if has_sparse else None,
+    )
+
+    ext_categories: dict[str, Any] = {}
+    cat_sum = 0.0
+    for c in EXTENDED_TOKEN_CATEGORIES:
+        dv = np.asarray(cat_d_lists[c], dtype=np.float64)
+        sv = np.asarray(cat_s_lists[c], dtype=np.float64) if has_sparse else None
+        blk = _summarize_bin(dv, total_n, sv)
+        ext_categories[c] = blk
+        cat_sum += blk["contrib_A"]
+
+    return {
+        "n_problems": len(problems),
+        "n_tokens": n_tok,
+        "pos_neg_cancellation": cancel_block,
+        "concentration": concentration,
+        "position_bins": position_bins,
+        "extended_categories": ext_categories,
+        "decile_additivity_error": float(abs(dec_sum - delta_net)),
+        "category_additivity_error": float(abs(cat_sum - delta_net)),
+    }
+
+
+def compute_prefix_kl_recovery(
+    kl_d_vs_base_per_prob: Sequence[float],
+    kl_d_vs_sparse_per_prob: Sequence[float],
+    tok_counts_per_prob: Sequence[int],
+    *,
+    n_bootstrap: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Token-weighted Dense-to-Sparse Forward-KL recovery with paired problem-level bootstrap CIs."""
+    d0 = np.asarray(kl_d_vs_base_per_prob, dtype=np.float64)
+    ds = np.asarray(kl_d_vs_sparse_per_prob, dtype=np.float64)
+    tc = np.asarray(tok_counts_per_prob, dtype=np.float64)
+    if not (d0.shape == ds.shape == tc.shape) or d0.size == 0:
+        raise ValueError("kl_d_vs_base, kl_d_vs_sparse, and tok_counts must have identical non-empty 1D shapes")
+    tot_tok = float(np.sum(tc))
+    if tot_tok <= 0.0:
+        raise ValueError("Total token count must be > 0")
+
+    den_sum = float(np.sum(d0))
+    num_sum = float(np.sum(ds))
+    den_mean = den_sum / tot_tok
+    num_mean = num_sum / tot_tok
+    rec = (1.0 - (num_sum / den_sum)) if den_sum > 1e-12 else None
+
+    ci_den = ci_num = ci_rec = None
+    n_prob = int(d0.size)
+    if n_prob >= 2 and int(n_bootstrap) > 0:
+        rng = np.random.default_rng(int(seed))
+        idx = rng.integers(0, n_prob, size=(int(n_bootstrap), n_prob))
+        b_tok = np.maximum(tc[idx].sum(axis=1), 1.0)
+        b_d0 = d0[idx].sum(axis=1)
+        b_ds = ds[idx].sum(axis=1)
+        b_den = b_d0 / b_tok
+        b_num = b_ds / b_tok
+        ci_den = [float(np.percentile(b_den, 2.5)), float(np.percentile(b_den, 97.5))]
+        ci_num = [float(np.percentile(b_num, 2.5)), float(np.percentile(b_num, 97.5))]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            b_rec = np.where(b_d0 > 1e-12, 1.0 - (b_ds / b_d0), np.nan)
+        finite = b_rec[np.isfinite(b_rec)]
+        if finite.size > 0:
+            ci_rec = [float(np.percentile(finite, 2.5)), float(np.percentile(finite, 97.5))]
+
+    return {
+        "n_problems": n_prob,
+        "n_tokens": int(round(tot_tok)),
+        "kl_dense_vs_base": float(den_mean),
+        "kl_dense_vs_sparse": float(num_mean),
+        "kl_recovery": float(rec) if rec is not None else None,
+        "kl_dense_vs_base_ci95": ci_den,
+        "kl_dense_vs_sparse_ci95": ci_num,
+        "kl_recovery_ci95": ci_rec,
+    }

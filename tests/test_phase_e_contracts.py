@@ -957,6 +957,285 @@ class TestPhaseEContracts(unittest.TestCase):
         bad_t = pec.verify_lens_orientation_with_model({0: j_true.T}, m_bf16, check_layer=0, min_cos=0.5)
         self.assertFalse(bad_t["passed"], f"Expected transposed J.T to fail: {bad_t}")
 
+    def test_21_extended_token_profile_cancellation_pr_and_additivity(self):
+        # Verify 9-role taxonomy separates final_answer_number, post_answer_trailing_numbers, and eos_eot
+        tstrs = [
+            "First", " compute", " 2", " +", " 2", " =", " 4", ".", "\n\n",
+            "Therefore,", " Cynthia", " will", " spend", " $", "16", " on", " ice",
+            " cream", " after", " ", "60", " days", ".", "<|eot_id|>",
+        ]
+        tids = list(range(10, 10 + len(tstrs) - 1)) + [pec.LLAMA3_EOT_ID]
+        cats = pec.classify_extended_response_tokens(tids, tstrs, gold_str="#### 16")
+        self.assertEqual(len(cats), len(tstrs))
+        self.assertTrue(set(cats).issubset(set(pec.EXTENDED_TOKEN_CATEGORIES)))
+        self.assertEqual(cats[tstrs.index("16")], "final_answer_number")
+        self.assertEqual(cats[tstrs.index("60")], "post_answer_trailing_numbers")
+        self.assertEqual(cats[-1], "eos_eot")
+        self.assertEqual(cats[tstrs.index("\n\n")], "delimiters")
+        self.assertEqual(cats[tstrs.index(" +")], "arithmetic_ops")
+
+        # Verify exact additivity, cancellation ratio, and exact scale invariance of PR_token / f_tok
+        g1 = [0.10, -0.05, 0.0, 0.0, 0.20, 0.0, 0.0, 0.0, 0.0, 0.30, 0.0, 0.0,
+              0.0, 0.0, 0.80, 0.0, 0.0, 0.0, -0.15, 0.0, -0.10, 0.0, 0.0, 0.40]
+        prof1 = pec.compute_extended_token_profile([{"g_dense": g1, "ext_cats": cats}])
+        self.assertLess(prof1["decile_additivity_error"], 1e-9)
+        self.assertLess(prof1["category_additivity_error"], 1e-9)
+
+        pos_sum = sum(max(x, 0.0) for x in g1)
+        neg_sum = sum(max(-x, 0.0) for x in g1)
+        self.assertAlmostEqual(prof1["pos_neg_cancellation"]["cancel_ratio"], neg_sum / pos_sum, places=9)
+        self.assertAlmostEqual(prof1["pos_neg_cancellation"]["delta_net"], (pos_sum - neg_sum) / len(g1), places=9)
+
+        # Multiply every g_dense by 50.0 -> PR_token and f_tok MUST stay strictly invariant
+        g50 = [50.0 * x for x in g1]
+        prof50 = pec.compute_extended_token_profile([{"g_dense": g50, "ext_cats": cats}])
+        self.assertAlmostEqual(prof1["concentration"]["pr_token"], prof50["concentration"]["pr_token"], places=9)
+        self.assertAlmostEqual(prof1["concentration"]["f_tok"], prof50["concentration"]["f_tok"], places=9)
+
+    def test_22_dense_forward_kl_math_and_peft_multi_adapter_swap(self):
+        import contextlib
+        import torch
+        from scripts import run_phase_e_analyze as an
+
+        # 1. Pure math check for compute_prefix_kl_recovery
+        res_math = pec.compute_prefix_kl_recovery([2.0, 4.0, 6.0], [0.5, 1.0, 1.5], [10, 20, 30], n_bootstrap=200, seed=7)
+        self.assertAlmostEqual(res_math["kl_dense_vs_base"], 12.0 / 60.0, places=9)
+        self.assertAlmostEqual(res_math["kl_dense_vs_sparse"], 3.0 / 60.0, places=9)
+        self.assertAlmostEqual(res_math["kl_recovery"], 0.75, places=9)
+        self.assertIsNotNone(res_math["kl_recovery_ci95"])
+
+        # 2. Multi-adapter swap test (exact PeftModel API contract: set_adapter / disable_adapter)
+        # Uses real PEFT when installed; otherwise exercises the exact swap contract with a
+        # faithful adapter-unfreezing mock (matching PEFT 0.18 disable_adapter unfreeze lesson!).
+        items = [
+            {"input_ids": [1, 4, 5, 6, 7, 8], "labels": [-100, -100, 5, 6, 7, 8]},
+            {"input_ids": [1, 9, 10, 11, 12], "labels": [-100, -100, 10, 11, 12]},
+        ]
+        try:
+            from peft import LoraConfig, PeftModel, get_peft_model
+            has_peft = True
+        except ModuleNotFoundError:
+            has_peft = False
+
+        if has_peft:
+            base = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+            with tempfile.TemporaryDirectory() as td:
+                dense_dir = Path(td) / "dense"
+                sp_zero_dir = Path(td) / "sp_zero"
+                sp_eq_dir = Path(td) / "sp_eq"
+                lora_cfg = LoraConfig(
+                    r=1,
+                    lora_alpha=1,
+                    lora_dropout=0.0,
+                    bias="none",
+                    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+                )
+                pm = get_peft_model(base, lora_cfg, adapter_name="dense")
+                torch.manual_seed(23)
+                with torch.no_grad():
+                    for n, p in pm.named_parameters():
+                        if ".lora_B." in n and ("gate_proj" in n or "up_proj" in n):
+                            p.normal_(0.0, 0.35)
+                pm.save_pretrained(str(dense_dir), selected_adapters=["dense"])
+
+                rewire_zero = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+                pec.install_fast_rewire(rewire_zero, rank=1, seed=42, mask_init=20.0)
+                pec.export_rewire_to_peft_lora(rewire_zero, sp_zero_dir)
+
+                rewire_eq = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+                mods_eq = pec.install_fast_rewire(rewire_eq, rank=1, seed=42, mask_init=20.0)
+                pm_sd = pm.state_dict()
+                with torch.no_grad():
+                    for mod in mods_eq:
+                        for part in ("gate", "up"):
+                            a_k = f"base_model.model.model.layers.{mod.layer}.mlp.{part}_proj.lora_A.dense.weight"
+                            b_k = f"base_model.model.model.layers.{mod.layer}.mlp.{part}_proj.lora_B.dense.weight"
+                            getattr(mod, f"rewire_A_{part}").copy_(pm_sd[a_k])
+                            getattr(mod, f"rewire_B_{part}").copy_(pm_sd[b_k])
+                pec.export_rewire_to_peft_lora(rewire_eq, sp_eq_dir)
+
+                base2 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+                dense_load_dir = (dense_dir / "dense") if (dense_dir / "dense").is_dir() else dense_dir
+                pm2 = PeftModel.from_pretrained(base2, str(dense_load_dir), adapter_name="dense", is_trainable=False)
+                pm2.load_adapter(str(sp_zero_dir), adapter_name="sparse_zero", is_trainable=False)
+                pm2.load_adapter(str(sp_eq_dir), adapter_name="sparse_eq", is_trainable=False)
+
+                raw = an._compute_item_kl_single_adapter_swap(
+                    pm2, items, ["dense", "sparse_zero", "sparse_eq"], device=torch.device("cpu")
+                )
+        else:
+            # Mirror PEFT's exact multi-adapter API + PEFT 0.18 unfreeze quirk on exit
+            class _MultiAdapterWrapper(torch.nn.Module):
+                def __init__(self, models_by_name):
+                    super().__init__()
+                    self.models = torch.nn.ModuleDict(models_by_name)
+                    self.active = "dense"
+                    self.disabled = False
+
+                def set_adapter(self, name):
+                    self.active = name
+                    self.disabled = False
+                    for p in self.models[name].parameters():
+                        p.requires_grad_(True)
+
+                @contextlib.contextmanager
+                def disable_adapter(self):
+                    prev = self.disabled
+                    self.disabled = True
+                    try:
+                        yield
+                    finally:
+                        self.disabled = prev
+                        for p in self.models[self.active].parameters():
+                            p.requires_grad_(True)
+
+                def forward(self, input_ids, use_cache=False):
+                    key = "base" if self.disabled else self.active
+                    return self.models[key](input_ids=input_ids, use_cache=use_cache)
+
+            m_base = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+            base_sd = m_base.state_dict()
+            m_dense = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+            m_dense.load_state_dict(base_sd)
+            mods_d = pec.install_fast_rewire(m_dense, rank=1, seed=42, mask_init=20.0)
+            torch.manual_seed(23)
+            with torch.no_grad():
+                for mod in mods_d:
+                    mod.rewire_B_gate.normal_(0.0, 0.35)
+                    mod.rewire_B_up.normal_(0.0, 0.35)
+
+            m_zero = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+            m_zero.load_state_dict(base_sd)
+            pec.install_fast_rewire(m_zero, rank=1, seed=42, mask_init=20.0)
+
+            m_eq = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+            m_eq.load_state_dict(base_sd)
+            mods_e = pec.install_fast_rewire(m_eq, rank=1, seed=42, mask_init=20.0)
+            with torch.no_grad():
+                for md, me in zip(mods_d, mods_e):
+                    me.rewire_A_gate.copy_(md.rewire_A_gate)
+                    me.rewire_B_gate.copy_(md.rewire_B_gate)
+                    me.rewire_A_up.copy_(md.rewire_A_up)
+                    me.rewire_B_up.copy_(md.rewire_B_up)
+
+            pm2 = _MultiAdapterWrapper({"base": m_base, "dense": m_dense, "sparse_zero": m_zero, "sparse_eq": m_eq})
+            raw = an._compute_item_kl_single_adapter_swap(
+                pm2, items, ["dense", "sparse_zero", "sparse_eq"], device=torch.device("cpu")
+            )
+
+        # Every param must stay frozen after disable_adapter() / set_adapter()!
+        self.assertFalse(any(p.requires_grad for p in pm2.parameters()))
+
+        kl_base = sum(raw["kl_d_vs_base"])
+        self.assertGreater(kl_base, 1e-4)
+        self.assertLess(sum(raw["kl_d_vs_sparse"]["dense"]), 1e-6)
+        self.assertLess(sum(raw["kl_d_vs_sparse"]["sparse_eq"]), 1e-5)
+        r_eq = pec.compute_prefix_kl_recovery(
+            raw["kl_d_vs_base"], raw["kl_d_vs_sparse"]["sparse_eq"], raw["tok_counts"], n_bootstrap=0
+        )
+        r_zero = pec.compute_prefix_kl_recovery(
+            raw["kl_d_vs_base"], raw["kl_d_vs_sparse"]["sparse_zero"], raw["tok_counts"], n_bootstrap=0
+        )
+        self.assertAlmostEqual(r_eq["kl_recovery"], 1.0, places=4)
+        self.assertAlmostEqual(r_zero["kl_recovery"], 0.0, places=4)
+
+    def test_23_small_gap_sparse_instrumentation_and_constrained_hc(self):
+        import torch
+        from scripts import run_phase_e_train_sparse as ts
+
+        items = [
+            {"input_ids": [1, 4, 5, 6, 7, 8], "labels": [-100, -100, 5, 6, 7, 8]},
+            {"input_ids": [1, 9, 10, 11, 12], "labels": [-100, -100, 10, 11, 12]},
+            {"input_ids": [1, 13, 14, 15, 16, 17, 18], "labels": [-100, -100, -100, 15, 16, 17, 18]},
+            {"input_ids": [1, 2, 3, 4, 5], "labels": [-100, 2, 3, 4, 5]},
+        ]
+        # 1. Small-gap telemetry + 4-point freeze trajectory + min_lr_ratio=0.10
+        model = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.bfloat16)
+        pec.install_fast_rewire(model, rank=1, seed=42, mask_init=1.0)
+        res = ts.run_sparse_l0_loop(
+            model,
+            train_items=items,
+            val_items=items[:2],
+            l0_lambda=1e-3,
+            total_steps=4,
+            freeze_after_step=2,
+            warmup_steps=1,
+            microbatch=2,
+            grad_accum=2,
+            read_lr=3e-3,
+            mask_lr=0.10,
+            min_lr_ratio=0.10,
+            mc_eval_passes=2,
+            pad_token_id=0,
+            eval_batch_size=2,
+            base_val_ce=4.2,
+            dense_delta_ce=0.2,
+        )
+        h = res["hardening"]
+        for k in (
+            "val_ce_stochastic",
+            "val_ce_soft",
+            "val_ce_hard",
+            "val_ce_final_consolidated",
+            "norm_drift_raw",
+            "norm_drift_post",
+            "norm_drift_tier",
+        ):
+            self.assertIn(k, h)
+        self.assertIn(h["norm_drift_tier"], ("excellent", "acceptable", "investigate", "high_background_drift"))
+        s0 = res["step_logs"][0]
+        for k in ("background_exp_active", "p90_la", "p99_la", "p999_la", "current_lambda", "rho_gate_grad", "survivors_per_layer"):
+            self.assertIn(k, s0)
+        self.assertIsNotNone(s0["rho_gate_grad"])
+
+        # 2. Constrained Hard-Concrete dual ascent increases lambda when exp_active > k_sched
+        model2 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.bfloat16)
+        pec.install_fast_rewire(model2, rank=1, seed=42, mask_init=1.0)
+        res_c = ts.run_sparse_l0_loop(
+            model2,
+            train_items=items,
+            val_items=items[:2],
+            l0_lambda=1e-4,
+            total_steps=6,
+            freeze_after_step=5,
+            warmup_steps=1,
+            microbatch=2,
+            grad_accum=2,
+            read_lr=3e-3,
+            mask_lr=0.10,
+            target_k=4.0,
+            dual_lr=1.0e-2,
+            pad_token_id=0,
+            eval_batch_size=2,
+        )
+        self.assertGreater(res_c["final_lambda"], 1e-4)
+        self.assertGreaterEqual(res_c["final_lambda"], 0.0)
+
+    def test_24_wave2_vllm_sparse_modes_and_hard_rft_data_dir_resolution(self):
+        from scripts import run_phase_e_vllm_eval as ve
+
+        with tempfile.TemporaryDirectory() as td:
+            wroot = Path(td)
+            k2_specs = ve._build_track_model_specs("k2", wroot, sparse_only=True)
+            self.assertEqual([s["name"] for s in k2_specs], ["base", "dense_k2", "k2_sparse_s42", "k2_sparse_s43"])
+            hr_specs = ve._build_track_model_specs("hard_rft", wroot, sparse_only=True)
+            self.assertEqual(
+                [s["name"] for s in hr_specs],
+                ["base", "dense_hard_rft", "hard_rft_sparse_s42", "hard_rft_sparse_s43"],
+            )
+
+            default_data = wroot / "data"
+            default_data.mkdir()
+            alt_hr = wroot / "hard_rft" / "data"
+            alt_hr.mkdir(parents=True)
+            # Without hard_rft files in default_data -> resolves to work_root/hard_rft/data
+            self.assertEqual(pec.resolve_regime_data_dir("hard_rft", default_data, wroot), alt_hr)
+            # For k2 -> stays in default_data
+            self.assertEqual(pec.resolve_regime_data_dir("k2", default_data, wroot), default_data)
+            # If hard_rft_val.jsonl IS present in default_data -> prefers explicit data_dir
+            (default_data / "hard_rft_val.jsonl").write_text("")
+            self.assertEqual(pec.resolve_regime_data_dir("hard_rft", default_data, wroot), default_data)
+
 
 if __name__ == "__main__":
     unittest.main()

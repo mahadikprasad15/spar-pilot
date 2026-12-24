@@ -173,3 +173,80 @@ With `B_eff = 16` (`~4,000` tokens/step) × `1,024` steps ≈ `2.6e17` FLOPs/run
 | **FULL PHASE E TOTAL (if Track 2 = GO)** | **26 trained models + Base** | **~6.9 hrs (`~$19.50`)** | **~13.0 hrs (`~$23.75`)** |
 
 *All estimates are verified automatically on the target GPU via `timing_projection.json` right after Dense Gold and Reset-L₀ `s42`.*
+
+---
+
+## 7. Four-Regime Sparse Extension & Unified 4-Factor Measurement Design (Updated 2026-12-24)
+
+Following the verified single-BOS Scout, Gold Sparse (`s42` `7n`, `s43` `5n`), and Hard-Filtered RFT (`G=8`, P1-2 phrasing audit) runs on `Llama-3.1-8B-Instruct`, Phase E expands from a 2-track comparison into a **4-regime study of how post-training supervision structure shapes sparse neuronal recruitment** (`Gold SFT` · `Sampling-SFT k=2` · `Hard-Filtered RFT` · `OPSD`).
+
+**Immediate execution focus:** **Train the remaining sparse seeds first** (`Hard-RFT` `s42/s43`, `k=2` `s42/s43`, then `OPSD`), keeping matched random controls, `B1` token-stream activations, and `B2` surgical causal ablations cleanly queued for the later analysis phase.
+
+### 7.1 Current Status Matrix Across All 4 Regimes (`Llama-3.1-8B-Instruct`)
+
+| Stage / Deliverable | 1. Gold SFT (`7,000` train) | 2. Sampling `k=2` (`~6,216` train) | 3. Hard-RFT (`G=8`, `2,182` train) | 4. OPSD (Privileged-Context) |
+|---|:---:|:---:|:---:|:---:|
+| **Data Prep & Verification** | **DONE** (`val473`) | **DONE** (`k=2` rollouts) | **DONE** (`56k` `.jsonl.gz` + P1-2 audit) | **PLANNED** (clean `\boxed{}`) |
+| **Dense `r=1` Teacher** | **DONE** (`ΔCE=0.8338`, TM `73.6%`, M500 `32.8%`) | **DONE** (`ΔCE=0.0157`, TM `78.7%`, M500 `46.8%`) | **DONE** (`ΔCE=0.0196`, TM `79.8%` raw / `+0.15pp` ex-phrasing, M500 `45.2%`) | **PLANNED** (after `k=2` & `Hard-RFT` sparse) |
+| **Sparse $L_0$ Seeds (`s42`, `s43`)** | **DONE** (`s42` `7n` `89.0%` CE, `s43` `5n` `89.2%` CE, Parity Gate PASS) | **NEXT (Priority 1)** | **NEXT (Priority 1)** | **PLANNED** (after Dense OPSD) |
+| **vLLM `test-1319` + `MATH-500` + Exp A/B** | **DONE** (Base, Dense, `s42`, `s43`) | **DONE** (Dense) / **NEXT** (Sparse) | **DONE** (Dense) / **NEXT** (Sparse) | **PLANNED** |
+| **CE Decomp + $\mathrm{PR}_{\text{token}}$ + Dense KL ($R_{\text{KL}}$)** | **QUEUED (P2)** | **QUEUED (P2)** | **QUEUED (P2)** | **PLANNED (P2)** |
+| **Neuronpedia `J/R-Lens` + Read-Vector (`a_g, a_u`) Audit** | **QUEUED (P2)** | **QUEUED (P2)** | **QUEUED (P2)** | **PLANNED (P2)** |
+| **Matched Controls (`2 Reset-L₀ + 8 Random LNM`) + Random Decomp** | **LATER (P3)** | **LATER / CONDITIONAL (P3)** | **LATER / CONDITIONAL (P3)** | **LATER (P3)** |
+| **`B1` Token-Stream Activations & `B2` Causal Ablations** | **LATER (P3)** | **LATER (P3)** | **LATER (P3)** | **LATER (P3)** |
+
+---
+
+### 7.2 Stage P1 — Sparse Seed Training Focus (Small-Gap Hard-Concrete Guardrails)
+
+Because `k=2` (`ΔCE = 0.0157`) and `Hard-RFT` (`ΔCE = 0.0196`) have `42×–53×` smaller global `ΔCE` than Gold (`0.8338`), `scripts/run_phase_e_train_sparse.py` will add lightweight diagnostic instrumentation before running `Hard-RFT s42` and `k=2 s42` (no algorithm replacement unless diagnostics fail):
+
+1. **Full Pre-/Post-Freeze CE Trajectory (fixes stochastic-background blind spot):**
+   - Measure `val_ce_stochastic` (Monte Carlo sampled gates right before `step = 960`) → `val_ce_soft` (deterministic continuous gate) → `val_ce_hard` (binary `+20/−20` hardened mask) → `val_ce_final` (after 64 consolidation steps `961..1024`).
+   - Compute **normalized freeze drift**:
+     $$D_{\text{freeze}}^{\text{raw}} = \frac{\mathrm{CE}_{\text{hard}} - \mathrm{CE}_{\text{stoch}}}{\Delta\mathrm{CE}_{\text{dense}}}, \qquad D_{\text{freeze}}^{\text{post}} = \frac{\mathrm{CE}_{\text{final}} - \mathrm{CE}_{\text{stoch}}}{\Delta\mathrm{CE}_{\text{dense}}}$$
+     Operational tolerances: `< 2%` excellent, `2–5%` acceptable, `5–10%` investigate, `≥ 10%` `high_background_drift` (extend consolidation or switch to Constrained Hard-Concrete). Small-gap Wave 2 runs (`k2`, `hard_rft`) use a consolidation LR floor (`--min-lr-ratio 0.10`) while Gold keeps `0.0` for `identity_sha256` parity.
+2. **Background & Gate-Gradient Instrumentation:**
+   - Log `background_exp_active = sum_{i not in S_hard} P(m_i > 0)`, tail quantiles (`p90_la`, `p99_la`, `p999_la`), and competing gate-gradient norm ratio $\rho = \|\nabla_\alpha L_{\text{task}}\|_2 / (\|\lambda \nabla_\alpha R_{L_0}\|_2 + \epsilon)$ on candidate vs. background gates.
+3. **Contingency Knob (Only If Needed):**
+   - Run `s42` first with auto-scaled $\lambda_{\text{init}}$. If `s42` shows high normalized drift (`D_freeze > 10%`) or `nz = 0` even after consolidation, enable optional **Constrained Hard-Concrete** (`--target-k`, dual update $\lambda_{t+1} = \max(0, \lambda_t + \eta_\lambda(\text{exp\_active} - K_{\text{target}}))$).
+
+---
+
+### 7.3 Stage P2 — Unified 4-Factor Mechanistic Measurement Suite (Zero New Training)
+
+Grounded directly in the SwiGLU Rank-1 chain-rule decomposition for neuron $(l, i)$’s recruitment pull:
+$$-\frac{\partial \ell_t}{\partial b_{g,i}} = \underbrace{\Big\langle e_{y_t} - p_0,\; J_{l \to \text{logits}}(t)\,w_i \Big\rangle}_{\text{Factor 1: Token target } \times \text{ Write direction}} \;\times\; \underbrace{\operatorname{SiLU}'(r_i)\,(u_i \cdot h_t)}_{\text{Factor 2: Pretrained excitability}} \;\times\; \underbrace{\big(a_{l,g} \cdot h_t\big)}_{\text{Factor 3: Learned read sensor}}$$
+
+Every surviving neuron across all 4 sparse models is profiled uniformly along four measurements:
+
+1. **Factor 1a — Extended Per-Token CE Decomposition & $\mathrm{PR}_{\text{token}}$:**
+   - **Position bins:** 10 normalized deciles (`0–10% ... 90–100%`) plus `final 16 tokens` and `final 32 tokens`.
+   - **Token categories:** `intro_prose`, `intermediate_prose`, `arithmetic_ops`, `intermediate_digits`, `delimiters`, `conclusion_markers`, `final_answer_number`, `post_answer_trailing_numbers`, and `<|eot_id|>` — reporting both within-bucket intensity $\mu_c$ and additive share $A_c = p_c \mu_c$.
+   - **Cancellation & concentration:** Separate $\Delta\mathrm{CE}^+$ and $\Delta\mathrm{CE}^-$ (cancellation ratio $\gamma_{\text{cancel}} = \Delta\mathrm{CE}^- / \Delta\mathrm{CE}^+$), top-1%/5%/10% positive token share, and normalized token participation ratio $f_{\text{tok}} = \mathrm{PR}_{\text{token}} / N$.
+2. **Common Functional Ruler — Dense-to-Sparse Forward-KL Recovery ($R_{\text{KL}}$):**
+   - Evaluate $R_{\text{KL}} = 1 - \mathbb{E}[D_{\text{KL}}(\pi_D \| \pi_S)] / \mathbb{E}[D_{\text{KL}}(\pi_D \| \pi_0)]$ (reporting raw numerator, raw denominator, and question-level bootstrap CIs) on shared held-out prefix banks (`GSM8K val`, `GSM8K base rollouts`, and `MATH-500`).
+   - Standardizes all 4 regimes onto one metric and directly explains `Gold s42 (7n)` vs. `s43 (5n)` divergence on `MATH-500` (`31.8%` vs. `43.6%`).
+3. **Factor 1b — Lens Readouts & Late-Hub vs. Mid-Router Classification (`J-Lens`, `R-Lens`, `Logit-Lens`):**
+   - Official Neuronpedia `J-Lens` & `R-Lens` top promoted/suppressed tokens, 18-probe alignment, 1,000-draw real-neuron null, `O(S, R)`, `C(R ← S)`, and top-5 write-space SVD.
+   - **Direct-vs-Transported ratio:** $\cos(W_U w_i,\; W_U J_{l \to \text{logits}} w_i)$ + survivor layer depth $l$ to distinguish **late literal-word hubs** (`L26–L31`, e.g., Gold delimiters / Hard-RFT closing suppression) from **mid-layer attention-routing circuits** (`L8–L20`).
+4. **Factor 3 — Learned Read-Vector Sensor Analysis ($a_{l,g}, a_{l,u}$ — New):**
+   - Project validation residual streams onto unit read vectors: $\phi_{l,g}(t) = \hat{a}_{l,g}^\top h_{l,t}$ (and $\phi_{l,u}(t)$).
+   - Report top-10 highest-$\phi(t)$ triggering token contexts, position-bin selectivity profile of $\phi(t)$, sensor sharpness (top-1% peak / kurtosis), and effective row-update norms $\|b_{g,i} a_{l,g}\|_2 + \|b_{u,i} a_{l,u}\|_2$.
+
+---
+
+### 7.4 Stage P3 — Deferred Controls, Activations & Causal Ablations (Run After P1–P2)
+
+Kept strictly out of the immediate P1 critical path until all sparse seeds are trained and profiled:
+
+1. **Matched Random Controls (`2 Reset-L₀ + 8 Random LNM`) & Random-Draw Factor Decomposition:**
+   - Run full `2 + 8` controls on `Gold` and `OPSD` (and conditionally on `k=2` / `Hard-RFT`).
+   - For each random draw (`m0..m7`), correlate `CE rec`, $R_{\text{KL}}$, and Exp C fidelity against **(a) Factor 1 write luck (`O(S,R)`)**, **(b) Factor 2 base excitability**, and **(c) Factor 3 read effort (`∑ ||b a||`)** to determine whether strong random draws succeeded via write-vector overlap or read-vector compensation.
+2. **Factor 2 — `B1` Token-Stream Activation Shifts:**
+   - Pretrained Base excitability selectivity (`high-CE tokens / background prose`) and rewired shift $\Delta z_i(t) = z'_i(t) - z_i(t)$ binned by response position and token category.
+3. **Surgical Causal Ablations (`B2`):**
+   - **Gold (`s42` 7n vs `s43` 5n):** Leave-one-out / subset ablations testing whether zeroing 1–2 neurons in `s42` rescues `MATH-500` (`31.8% → 44%+`) and GSM8K `depth 5+`.
+   - **Hard-RFT:** Paired-conclusion answer-placement causal test (`"Cynthia will spend $16 after 60 days"` vs. `"After 60 days, Cynthia will spend $16"`) measuring log-prob shift $\Delta M_\theta$ and testing whether zeroing 1–3 surviving neurons selectively reverses verifier exploitation while preserving true mathematical correctness.
+   - **OPSD:** Leave-one-out ablations on `MATH-500` / GSM8K reasoning gains.
+

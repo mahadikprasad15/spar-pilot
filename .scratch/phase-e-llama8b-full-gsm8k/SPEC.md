@@ -188,6 +188,28 @@ Evaluates `base` and `dense_k2` on full `test-1319` (`+ MATH-500`) in vLLM BF16 
   - **Orientation Sanity Check (mandatory before decoding):** Verify on Layer 30 random vectors whether `J[30] @ v` or `J[30].T @ v` has higher cosine similarity with exact 1-layer Jacobian / identity diagonal, and assert `cos > 0.5`!
   - Compute for every sparse seed, Reset-L₀, and Random LNM draw: (a) 18 formatting probes `max|z|` in Logit / J-Lens / R-Lens space, (b) `1,000`-draw real-neuron null, (c) full principal-angle spectrum (`cos_spectrum`), `O(S, R)` overlap, and `C(R ← S)` write-energy coverage in raw + J-Lens + R-Lens spaces, and (d) top-$k$ SVD of winning vs losing `Random LNM` write subspaces (`J/R-Lens` top-token readouts).
 
+- **Hard-RFT:** Paired-conclusion answer-placement test (after Wave 2).
+
+### 4.8 Four-Regime Small-Gap Sparse Instrumentation & Unified Functional Diagnostics (Wave 0–2)
+Extends the existing Hard-Concrete `FastRewireMLP` pipeline without altering Gold's historical `identity_sha256` when optional flags remain at their defaults:
+- **Small-Gap Sparse Telemetry (`scripts/run_phase_e_train_sparse.py`):**
+  - Logs `background_exp_active` ($\sum_{i: z_{\text{det},i}=0} P(m_i>0)$), `p90_la`, `p99_la`, `p999_la`, `survivors_per_layer`, `current_lambda`, and competing gate-gradient norm ratios (`grad_task_mask_norm`, `grad_l0_mask_norm`, `rho_gate_grad`, `rho_cand`, `rho_bg`) on every logging step with zero extra backward passes.
+  - **4-Point Freeze Trajectory at `step == freeze_after_step`:** measures `val_ce_stochastic` (Monte Carlo sampled masks via `--mc-eval-passes`, default `2`) → `val_ce_soft` (deterministic continuous gate) → `val_ce_hard` (binary `+20/-20`) → `val_ce_final_consolidated` (after consolidation polish steps). Reports normalized drift $D_{\text{freeze}}^{\text{raw}} = (L_{\text{hard}}-L_{\text{stoch}})/\Delta L_D$, $D_{\text{freeze}}^{\text{post}} = (L_{\text{final}}-L_{\text{stoch}})/\Delta L_D$, and `norm_drift_tier` (`<2%` `excellent`, `<5%` `acceptable`, `<10%` `investigate`, `>=10%` `high_background_drift`).
+  - **Optional Consolidation LR Floor (`--min-lr-ratio`, default `0.0`):** Wave 2 small-gap runs (`k2`, `hard_rft`) pass `--min-lr-ratio 0.10` so post-freeze consolidation retains capacity to absorb background removal without changing historical Gold defaults.
+  - **Optional Constrained Hard-Concrete (`--target-k`, `--dual-lr`):** Dual-ascent Lagrange update $\lambda_{t+1} = \mathrm{clip}(\lambda_t + \eta_\lambda (\text{exp\_active} - K_{\text{sched}}) / \max(K_{\text{sched}}, 1), 0, 1)$ with log-linear $K_{\text{sched}}$ annealing from full width at `warmup_steps` to `target_k` by `75%` of `freeze_after_step`.
+  - Optional keys (`min_lr_ratio`, `target_k`, `dual_lr`) are written into `cfg` only when non-default (`min_lr_ratio != 0.0` or `target_k is not None`), preserving completed Gold `identity_sha256` hashes.
+- **Extended Per-Token CE Decomposition (`ce_decomp` in `scripts/run_phase_e_analyze.py`):**
+  - Always computes and saves `dense_profile` (Dense vs. Base alone, zero sparse checkpoints required) in `ce_decomp_val473.json`, plus attaches `"extended"` per sparse/control model.
+  - **9 disjoint token roles (`EXTENDED_TOKEN_CATEGORIES`):** `eos_eot`, `delimiters`, `post_answer_trailing_numbers`, `final_answer_number`, `intermediate_digits`, `arithmetic_ops`, `conclusion_markers`, `intro_prose`, `intermediate_prose`.
+  - **Position bins:** 10 disjoint normalized deciles (`decile_0..decile_9`) plus overlapping tail windows `final_16_tokens` and `final_32_tokens`.
+  - **Cancellation & concentration:** $\Delta\mathrm{CE}^+$, $\Delta\mathrm{CE}^-$, `gross_movement`, `cancel_ratio` ($\Delta\mathrm{CE}^- / \Delta\mathrm{CE}^+$), scale-free $\mathrm{PR}_{\text{token}} = (\sum d_t^+)^2 / \sum (d_t^+)^2$, `f_tok = pr_token / n_tokens`, `top_1pct_share`, `top_5pct_share`, `top_10pct_share`, and `n_problems_for_50pct_pos`.
+- **Common Functional Ruler — Dense-to-Sparse Forward KL (`dense_kl` in `scripts/run_phase_e_analyze.py`):**
+  - Computes token-weighted exact FP32 forward KL $R_{\text{KL}} = 1 - \mathbb{E}[D_{\text{KL}}(\pi_D\|\pi_S)] / \mathbb{E}[D_{\text{KL}}(\pi_D\|\pi_0)]$ with raw numerator, raw denominator, and paired problem-level bootstrap 95% CIs across up to 3 prefix banks (`regime_val`, `gsm8k_base_rollout`, `math500_base_rollout`; deterministic cap `--kl-max-items`, default `200`). Saves `analysis/dense_forward_kl.json`.
+  - Auto-downloads missing Neuronpedia `J/R-Lens` files into `--lens-dir` inside `run_lens_and_subspace_audit`.
+- **Sparse-Only vLLM Eval & Wave 1–2 Tracks:**
+  - `run_phase_e_vllm_eval.py` adds `--mode k2_sparse` and `--mode hard_rft_sparse` (evaluating `base`, `dense`, `sparse_s42`, `sparse_s43` without requiring all 10 controls).
+  - `run_phase_e_track.sh` adds `wave1_diag`, `wave2_hard_rft_sparse`, `wave2_k2_sparse`, and `wave2_sparse` (all `NO_STOP=1`, `/root/` caches).
+
 ---
 
 ## 5. Content-Addressed Resume, Durability & Pod Rules
@@ -216,3 +238,8 @@ Before launching ANY GPU Pod, `pytest tests/test_phase_e_contracts.py` MUST pass
 7. **`test_track2_go_nogo_gate_decisions`:** Verifies `AUTO_GO` (`+1.2 pp` or `+0.6 pp` with `p < 0.05`), `BORDERLINE_PAUSE` (`+0.4 pp`, `p = 0.25`), and `NO_GO` (`-0.2 pp` and `0.0 pp`).
 8. **`test_identity_sha256_resume_and_abort_safety`:** Reproduces Phase D `P1-1` scenario: changing `max_tokens` or adapter hash invalidates resume, unlinks old `complete.json`, and an aborted re-run is never skipped on subsequent restart.
 9. **`test_llama3_ce_decomp_taxonomy_and_l31_lens_boundary`:** Verifies `<|eot_id|>` (`128009`) lands in `newlines_eos` / `formatting_delim` with exact additivity (`< 1e-6`), and Neuronpedia `J[0..30]` + Layer `31` identity transport works cleanly with `O(S,R)` / `C(R←S)` identities.
+10–20. Existing Phase E & Hard-RFT loop, export, parity, P1/P2 review regression, and BF16 lens-orientation contract tests.
+21. **`test_21_extended_token_profile_cancellation_pr_and_additivity`:** Verifies 9-role extended taxonomy (including `post_answer_trailing_numbers` vs `final_answer_number` vs `eos_eot`), exact additivity (`< 1e-9`) across all 9 categories and 10 deciles, exact `cancel_ratio`, and exact scale invariance of `pr_token`/`f_tok`.
+22. **`test_22_dense_forward_kl_math_and_peft_multi_adapter_swap`:** Verifies `compute_prefix_kl_recovery` exact ratio & bootstrap CIs, plus real `peft.PeftModel` multi-adapter swap across a 7-module `dense` LoRA and 2-module `sparse_s42` LoRA (`KL(D||D)==0`, `R_KL==1` when equal, `0` when zero `B`, all params stay frozen after `disable_adapter()`/`set_adapter()`).
+23. **`test_23_small_gap_sparse_instrumentation_and_constrained_hc`:** Verifies 4-point freeze trajectory (`val_ce_stochastic` → `val_ce_soft` → `val_ce_hard` → `val_ce_final_consolidated`), normalized drift & tier, background/quantile/gradient-ratio telemetry, `min_lr_ratio=0.10`, and Constrained Hard-Concrete dual `current_lambda` increase when `exp_active > k_sched`.
+24. **`test_24_wave2_vllm_sparse_modes_and_hard_rft_data_dir_resolution`:** Verifies `k2_sparse` and `hard_rft_sparse` model spec lists and `resolve_regime_data_dir("hard_rft", ...)` fallback.
