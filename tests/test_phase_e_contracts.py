@@ -958,7 +958,7 @@ class TestPhaseEContracts(unittest.TestCase):
         self.assertFalse(bad_t["passed"], f"Expected transposed J.T to fail: {bad_t}")
 
     def test_21_extended_token_profile_cancellation_pr_and_additivity(self):
-        # Verify 9-role taxonomy separates final_answer_number, post_answer_trailing_numbers, and eos_eot
+        # Verify 10-role taxonomy separates final_answer_number, post_answer_prose, post_answer_trailing_numbers, and eos_eot
         tstrs = [
             "First", " compute", " 2", " +", " 2", " =", " 4", ".", "\n\n",
             "Therefore,", " Cynthia", " will", " spend", " $", "16", " on", " ice",
@@ -967,9 +967,14 @@ class TestPhaseEContracts(unittest.TestCase):
         tids = list(range(10, 10 + len(tstrs) - 1)) + [pec.LLAMA3_EOT_ID]
         cats = pec.classify_extended_response_tokens(tids, tstrs, gold_str="#### 16")
         self.assertEqual(len(cats), len(tstrs))
+        self.assertEqual(len(pec.EXTENDED_TOKEN_CATEGORIES), 10)
         self.assertTrue(set(cats).issubset(set(pec.EXTENDED_TOKEN_CATEGORIES)))
         self.assertEqual(cats[tstrs.index("16")], "final_answer_number")
         self.assertEqual(cats[tstrs.index("60")], "post_answer_trailing_numbers")
+        # Words immediately after "$16" where the model chooses to stop or continue MUST land in post_answer_prose!
+        for tok_s in (" on", " ice", " cream", " after", " days"):
+            self.assertEqual(cats[tstrs.index(tok_s)], "post_answer_prose", f"Expected post_answer_prose for {tok_s!r}")
+        self.assertEqual(cats[-2], "post_answer_prose")  # trailing period "."
         self.assertEqual(cats[-1], "eos_eot")
         self.assertEqual(cats[tstrs.index("\n\n")], "delimiters")
         self.assertEqual(cats[tstrs.index(" +")], "arithmetic_ops")
@@ -1180,9 +1185,13 @@ class TestPhaseEContracts(unittest.TestCase):
             "norm_drift_raw",
             "norm_drift_post",
             "norm_drift_tier",
+            "health_ok",
         ):
             self.assertIn(k, h)
-        self.assertIn(h["norm_drift_tier"], ("excellent", "acceptable", "investigate", "high_background_drift"))
+        self.assertIn(
+            h["norm_drift_tier"],
+            ("excellent", "acceptable", "investigate", "high_background_drift", "collapsed_zero_neurons", "poor_recovery"),
+        )
         s0 = res["step_logs"][0]
         for k in ("background_exp_active", "p90_la", "p99_la", "p999_la", "current_lambda", "rho_gate_grad", "survivors_per_layer"):
             self.assertIn(k, s0)
@@ -1235,6 +1244,118 @@ class TestPhaseEContracts(unittest.TestCase):
             # If hard_rft_val.jsonl IS present in default_data -> prefers explicit data_dir
             (default_data / "hard_rft_val.jsonl").write_text("")
             self.assertEqual(pec.resolve_regime_data_dir("hard_rft", default_data, wroot), default_data)
+
+    def test_25_dead_model_tier_and_retry_health_enforcement(self):
+        from scripts import run_phase_e_train_sparse as ts
+
+        # Dead model (nz=0) with 0.0 drift MUST be collapsed_zero_neurons (NEVER excellent!)
+        self.assertEqual(ts._norm_drift_tier(0.0, nz_final=0, val_ce_recovery=0.0), "collapsed_zero_neurons")
+        # Unrecovered model with 0.0 drift MUST be poor_recovery (NEVER excellent!)
+        self.assertEqual(ts._norm_drift_tier(0.0, nz_final=5, val_ce_recovery=0.20), "poor_recovery")
+        # Healthy low-drift model IS excellent
+        self.assertEqual(ts._norm_drift_tier(0.01, nz_final=7, val_ce_recovery=0.89), "excellent")
+        # High background drift IS flagged
+        self.assertEqual(ts._norm_drift_tier(0.15, nz_final=7, val_ce_recovery=0.80), "high_background_drift")
+
+        # _check_seed_health rejects nz=0, poor recovery, and high_background_drift
+        ok_dead, r_dead = ts._check_seed_health({"nz_final": 0, "val_ce_recovery": 0.0, "hardening": {"norm_drift_tier": "collapsed_zero_neurons", "norm_drift_post": 0.0}})
+        self.assertFalse(ok_dead)
+        self.assertTrue(any("nz_final=0" in x for x in r_dead))
+
+        ok_bg, r_bg = ts._check_seed_health({"nz_final": 8, "val_ce_recovery": 0.80, "hardening": {"norm_drift_tier": "high_background_drift", "norm_drift_post": 0.14}})
+        self.assertFalse(ok_bg)
+        self.assertTrue(any("high_background_drift" in x for x in r_bg))
+
+        ok_good, r_good = ts._check_seed_health({"nz_final": 7, "val_ce_recovery": 0.89, "hardening": {"norm_drift_tier": "excellent", "norm_drift_post": 0.005}})
+        self.assertTrue(ok_good)
+        self.assertEqual(r_good, [])
+
+    def test_26_consolidation_only_lr_matches_gold_during_discovery(self):
+        from scripts import run_phase_e_train_sparse as ts
+
+        # Every discovery step 1..960 MUST match Gold's min_ratio=0.0 schedule identically!
+        for step in (1, 16, 32, 256, 512, 800, 960):
+            gold_lr = pec.lr_multiplier(step, warmup=32, total=1024, min_ratio=0.0)
+            wave2_lr = ts._compute_lr_multiplier_for_step(
+                step, warmup_steps=32, total_steps=1024, freeze_after_step=960, min_lr_ratio=0.0, consolidation_lr_ratio=0.10
+            )
+            self.assertAlmostEqual(gold_lr, wave2_lr, places=12, msg=f"Discovery LR diverged at step {step}")
+        # Post-freeze consolidation steps 961..1024 hold >= 0.10 floor
+        for step in (961, 992, 1024):
+            wave2_lr = ts._compute_lr_multiplier_for_step(
+                step, warmup_steps=32, total_steps=1024, freeze_after_step=960, min_lr_ratio=0.0, consolidation_lr_ratio=0.10
+            )
+            self.assertAlmostEqual(wave2_lr, 0.10, places=12, msg=f"Consolidation floor missing at step {step}")
+
+    def test_27_target_k_run_tag_isolation_does_not_overwrite_baseline(self):
+        from scripts import run_phase_e_train_sparse as ts
+
+        self.assertEqual(ts._resolve_sparse_run_tag("", None), "")
+        self.assertEqual(ts._resolve_sparse_run_tag("", 8.0), "targetk8")
+        self.assertEqual(ts._resolve_sparse_run_tag("custom_exp", 8.0), "custom_exp")
+        # Baseline and target-k produce distinct dir prefixes and calibration filenames
+        base_tag = ts._resolve_sparse_run_tag("", None)
+        tk_tag = ts._resolve_sparse_run_tag("", 8.0)
+        self.assertNotEqual(base_tag, tk_tag)
+        self.assertEqual(f"sparse_hard_rft_{tk_tag}_s42", "sparse_hard_rft_targetk8_s42")
+        self.assertEqual(f"lambda_calibration_{tk_tag}.json", "lambda_calibration_targetk8.json")
+
+    def test_28_fresh_pod_mirror_restore_and_dense_kl_fail_loud(self):
+        from scripts import run_phase_e_analyze as an
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_work = root / "local_work"
+            mirror_work = root / "mirror_work"
+            local_data = local_work / "data"
+
+            # Populate ONLY mirror_work (simulating fresh Pod with empty /root!)
+            m_data = mirror_work / "data"
+            m_data.mkdir(parents=True)
+            (m_data / "gold_val.jsonl").write_text('{"id":"gsm8k:val:0"}\n')
+            m_dense = mirror_work / "gold" / "dense_gold"
+            (m_dense / "adapter").mkdir(parents=True)
+            (m_dense / "adapter" / "adapter_model.safetensors").write_bytes(b"dense-bytes")
+            (m_dense / "summary.json").write_text('{"val_ce_base":1.25,"delta_ce_dense":0.83}')
+            pec.mark_unit_complete(m_dense, identity_sha256="dense-id")
+
+            # Restore via _restore_regime_artifacts_from_mirror -> local_work populated cleanly
+            an._restore_regime_artifacts_from_mirror(
+                regime="gold",
+                data_dir=local_data,
+                work_root=local_work,
+                mirror_root=mirror_work,
+                need_dense=True,
+                need_val=True,
+                need_sparse=True,
+            )
+            self.assertTrue((local_data / "gold_val.jsonl").is_file())
+            self.assertTrue((local_work / "gold" / "dense_gold" / "adapter" / "adapter_model.safetensors").is_file())
+
+            # Partial/corrupted mirror (missing sealed file) MUST be rejected!
+            m_bad = mirror_work / "gold" / "sparse_gold_s42"
+            m_bad.mkdir(parents=True)
+            (m_bad / "survivors.json").write_text("[]")
+            (m_bad / "rewire_state.safetensors").write_bytes(b"weights")
+            pec.mark_unit_complete(m_bad, identity_sha256="s42-id")
+            (m_bad / "rewire_state.safetensors").unlink()  # corrupt mirror
+            self.assertFalse(
+                pec.ensure_unit_present_from_mirror(
+                    local_work / "gold" / "sparse_gold_s42",
+                    m_bad,
+                    required_rel_files=("survivors.json",),
+                )
+            )
+
+            # run_dense_forward_kl with Dense present but ZERO sparse adapters MUST raise FileNotFoundError!
+            with self.assertRaises(FileNotFoundError):
+                an.run_dense_forward_kl(
+                    regime="gold",
+                    model_dir=root / "unused_model",
+                    data_dir=local_data,
+                    work_root=local_work,
+                    mirror_root=mirror_work,
+                )
 
 
 if __name__ == "__main__":

@@ -72,7 +72,22 @@ def _eval_stochastic_ce(
     return float(sum(ces) / len(ces))
 
 
-def _norm_drift_tier(norm_drift: float | None) -> str | None:
+def _norm_drift_tier(
+    norm_drift: float | None,
+    *,
+    nz_final: int | None = None,
+    val_ce_recovery: float | None = None,
+    min_recovery: float = 0.50,
+) -> str | None:
+    """Classify post-freeze health & normalized drift.
+
+    A dead model (``nz_final <= 0``) or an unrecovered model (``val_ce_recovery < min_recovery``)
+    is NEVER graded ``excellent`` even when freeze drift is 0.0.
+    """
+    if nz_final is not None and int(nz_final) <= 0:
+        return "collapsed_zero_neurons"
+    if val_ce_recovery is not None and float(val_ce_recovery) < float(min_recovery):
+        return "poor_recovery"
     if norm_drift is None:
         return None
     ad = float(norm_drift)
@@ -83,6 +98,67 @@ def _norm_drift_tier(norm_drift: float | None) -> str | None:
     if ad < 0.10:
         return "investigate"
     return "high_background_drift"
+
+
+def _compute_lr_multiplier_for_step(
+    cur_step: int,
+    *,
+    warmup_steps: int,
+    total_steps: int,
+    freeze_after_step: int,
+    min_lr_ratio: float = 0.0,
+    consolidation_lr_ratio: float = 0.0,
+) -> float:
+    """Cosine LR schedule matching Gold identically during discovery (``cur_step <= freeze_after_step``)
+    while optionally holding a consolidation floor ONLY during post-freeze polish (``cur_step > freeze_after_step``).
+    """
+    base_mult = pec.lr_multiplier(
+        min(int(cur_step), int(total_steps)),
+        warmup=int(warmup_steps),
+        total=int(total_steps),
+        min_ratio=float(min_lr_ratio),
+    )
+    if int(cur_step) > int(freeze_after_step) and float(consolidation_lr_ratio) > 0.0:
+        return max(base_mult, float(consolidation_lr_ratio))
+    return base_mult
+
+
+def _check_seed_health(
+    summary: dict[str, Any],
+    *,
+    max_norm_drift: float = 0.10,
+    min_recovery: float = 0.50,
+) -> tuple[bool, list[str]]:
+    """Enforce sparse seed health before accepting a seed or advancing from s42 to s43."""
+    reasons: list[str] = []
+    nz = int(summary.get("nz_final", 0))
+    rec = summary.get("val_ce_recovery")
+    h = summary.get("hardening") or {}
+    tier = h.get("norm_drift_tier")
+    nd_post = h.get("norm_drift_post")
+    abs_drift = h.get("hardening_drift")
+
+    if nz <= 0:
+        reasons.append("nz_final=0 (collapsed_zero_neurons)")
+    if rec is not None and float(rec) < float(min_recovery):
+        reasons.append(f"val_ce_recovery={float(rec):.4f}<{min_recovery}")
+    if tier in ("collapsed_zero_neurons", "poor_recovery", "high_background_drift"):
+        reasons.append(f"norm_drift_tier={tier}")
+    if nd_post is not None and float(nd_post) >= float(max_norm_drift):
+        reasons.append(f"norm_drift_post={float(nd_post):.4f}>={max_norm_drift}")
+    if nd_post is None and abs_drift is not None and float(abs_drift) >= 0.003:
+        reasons.append(f"hardening_drift={float(abs_drift):.6f}>=0.003")
+    return (len(reasons) == 0), reasons
+
+
+def _resolve_sparse_run_tag(run_tag: str, target_k: float | None) -> str:
+    """Prevent ``--target-k`` reruns from overwriting baseline Hard-Concrete outputs."""
+    clean = str(run_tag or "").strip()
+    if clean:
+        return clean
+    if target_k is not None:
+        return f"targetk{int(round(float(target_k)))}"
+    return ""
 
 
 def run_sparse_l0_loop(
@@ -99,9 +175,12 @@ def run_sparse_l0_loop(
     read_lr: float = 3.0e-3,
     mask_lr: float = 0.10,
     min_lr_ratio: float = 0.0,
+    consolidation_lr_ratio: float = 0.0,
     target_k: float | None = None,
     dual_lr: float = 1.0e-5,
     mc_eval_passes: int = 2,
+    min_health_recovery: float = 0.50,
+    max_norm_drift: float = 0.10,
     data_seed: int = 42,
     mask_noise_seed: int = 1042,
     pad_token_id: int = pec.LLAMA3_END_OF_TEXT_ID,
@@ -133,8 +212,13 @@ def run_sparse_l0_loop(
     )
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt,
-        lr_lambda=lambda step_idx: pec.lr_multiplier(
-            min(step_idx + 1, total_steps), warmup=warmup_steps, total=total_steps, min_ratio=float(min_lr_ratio)
+        lr_lambda=lambda step_idx: _compute_lr_multiplier_for_step(
+            step_idx + 1,
+            warmup_steps=warmup_steps,
+            total_steps=total_steps,
+            freeze_after_step=freeze_after_step,
+            min_lr_ratio=float(min_lr_ratio),
+            consolidation_lr_ratio=float(consolidation_lr_ratio),
         ),
     )
 
@@ -345,24 +429,44 @@ def run_sparse_l0_loop(
     val_ce_rec = None
     if base_val_ce is not None and dense_delta_ce is not None and dense_delta_ce > 0:
         val_ce_rec = (float(base_val_ce) - val_ce_final) / float(dense_delta_ce)
+
+    wall = time.time() - t0
+    survivors = pec.extract_fast_rewire_survivors(model)
+    nz_final = len(survivors)
+
     if hardening_info:
         hardening_info["val_ce_final_consolidated"] = round(val_ce_final, 6)
         if dense_delta_ce is not None and dense_delta_ce > 0.0:
             norm_drift_post = float((val_ce_final - float(hardening_info["val_ce_stochastic"])) / float(dense_delta_ce))
             hardening_info["norm_drift_post"] = round(norm_drift_post, 6)
-            hardening_info["norm_drift_tier"] = _norm_drift_tier(norm_drift_post)
+            hardening_info["norm_drift_tier"] = _norm_drift_tier(
+                norm_drift_post,
+                nz_final=nz_final,
+                val_ce_recovery=val_ce_rec,
+                min_recovery=float(min_health_recovery),
+            )
         else:
             hardening_info["norm_drift_post"] = None
-            hardening_info["norm_drift_tier"] = None
+            hardening_info["norm_drift_tier"] = _norm_drift_tier(
+                None,
+                nz_final=nz_final,
+                val_ce_recovery=val_ce_rec,
+                min_recovery=float(min_health_recovery),
+            )
+        health_ok, health_failures = _check_seed_health(
+            {"nz_final": nz_final, "val_ce_recovery": val_ce_rec, "hardening": hardening_info},
+            max_norm_drift=float(max_norm_drift),
+            min_recovery=float(min_health_recovery),
+        )
+        hardening_info["health_ok"] = bool(health_ok)
+        hardening_info["health_failures"] = health_failures
 
-    wall = time.time() - t0
-    survivors = pec.extract_fast_rewire_survivors(model)
     return {
         "l0_lambda": float(l0_lambda),
         "final_lambda": float(current_lambda),
         "total_steps": int(total_steps),
         "freeze_after_step": int(freeze_after_step),
-        "nz_final": len(survivors),
+        "nz_final": nz_final,
         "val_ce_final": round(val_ce_final, 6),
         "val_ce_recovery": round(val_ce_rec, 6) if val_ce_rec is not None else None,
         "hardening": hardening_info,
@@ -388,6 +492,8 @@ def _run_one_seed(
     base_val_ce: float,
     dense_delta_ce: float,
     args: argparse.Namespace,
+    run_tag: str = "",
+    enforce_health: bool = True,
 ) -> dict[str, Any]:
     cfg = {
         "stage": "phase_e_sparse_l0_v1",
@@ -410,9 +516,13 @@ def _run_one_seed(
     # Preserve completed Gold identity_sha256 hashes when optional Wave 0 flags stay at defaults
     if float(args.min_lr_ratio) != 0.0:
         cfg["min_lr_ratio"] = float(args.min_lr_ratio)
+    if float(args.consolidation_lr_ratio) != 0.0:
+        cfg["consolidation_lr_ratio"] = float(args.consolidation_lr_ratio)
     if args.target_k is not None:
         cfg["target_k"] = float(args.target_k)
         cfg["dual_lr"] = float(args.dual_lr)
+    if run_tag:
+        cfg["run_tag"] = str(run_tag)
     id_sha = pec.compute_identity_sha256(cfg)
     if pec.restore_from_mirror_if_needed(out_dir, mirror_dir, expected_identity_sha256=id_sha):
         print(f"[SKIP] Sparse {regime} s{seed} already complete (id={id_sha[:12]}...)", flush=True)
@@ -453,9 +563,12 @@ def _run_one_seed(
         read_lr=args.read_lr,
         mask_lr=args.mask_lr,
         min_lr_ratio=args.min_lr_ratio,
+        consolidation_lr_ratio=args.consolidation_lr_ratio,
         target_k=args.target_k,
         dual_lr=args.dual_lr,
         mc_eval_passes=args.mc_eval_passes,
+        min_health_recovery=args.min_health_recovery,
+        max_norm_drift=args.max_norm_drift,
         data_seed=seed,
         mask_noise_seed=1000 + seed,
         eval_batch_size=args.eval_batch_size,
@@ -490,24 +603,35 @@ def _run_one_seed(
         "sec_per_step": res["sec_per_step"],
     }
     pdc.write_json_atomic(out_dir / "summary.json", summary)
-
-    if not res["hardening"].get("drift_ok", True) and not args.allow_hardening_drift:
-        raise AssertionError(f"Hardening drift exceeded 0.003: {res['hardening']}")
-
-    pec.mark_unit_complete(
-        out_dir,
-        identity_sha256=id_sha,
-        payload={
-            "nz_final": summary["nz_final"],
-            "val_ce_recovery": summary["val_ce_recovery"],
-            "lora_export_sha256": summary["lora_export_sha256"],
-        },
-    )
+    # Mirror raw evidence BEFORE checking health so any failed seed can still be inspected
     if mirror_dir is not None:
         pec.mirror_dir_bytes(out_dir, mirror_dir)
+
+    health_ok, health_reasons = _check_seed_health(
+        summary, max_norm_drift=args.max_norm_drift, min_recovery=args.min_health_recovery
+    )
+    if enforce_health and not health_ok and not args.allow_hardening_drift:
+        raise RuntimeError(
+            f"Sparse {regime}/s{seed} failed health gate (complete.json NOT written; "
+            f"artifacts saved to {out_dir}): {'; '.join(health_reasons)} | hardening={res['hardening']}"
+        )
+
+    if health_ok or args.allow_hardening_drift:
+        pec.mark_unit_complete(
+            out_dir,
+            identity_sha256=id_sha,
+            payload={
+                "nz_final": summary["nz_final"],
+                "val_ce_recovery": summary["val_ce_recovery"],
+                "lora_export_sha256": summary["lora_export_sha256"],
+            },
+        )
+        if mirror_dir is not None:
+            pec.mirror_dir_bytes(out_dir, mirror_dir)
     print(
         f"[DONE sparse:{regime}/s{seed}] λ={l0_lambda:.3e} | nz={summary['nz_final']} | "
-        f"val_ce_rec={100.0*(summary['val_ce_recovery'] or 0):.2f}% | wall={summary['wall_sec']:.1f}s",
+        f"val_ce_rec={100.0*(summary['val_ce_recovery'] or 0):.2f}% | "
+        f"tier={res['hardening'].get('norm_drift_tier')} | wall={summary['wall_sec']:.1f}s",
         flush=True,
     )
     return summary
@@ -530,10 +654,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--read-lr", type=float, default=3.0e-3)
     ap.add_argument("--mask-lr", type=float, default=0.10)
-    ap.add_argument("--min-lr-ratio", type=float, default=0.0, help="Cosine LR floor ratio for post-freeze consolidation (use 0.10 for small-gap regimes)")
+    ap.add_argument("--min-lr-ratio", type=float, default=0.0, help="Global cosine LR floor ratio (default 0.0 to match Gold)")
+    ap.add_argument("--consolidation-lr-ratio", type=float, default=0.0, help="Post-freeze-only LR floor ratio (steps > freeze_after_step; discovery matches Gold)")
     ap.add_argument("--target-k", type=float, default=None, help="Enable Constrained Hard-Concrete dual lambda update targeting K expected active neurons")
     ap.add_argument("--dual-lr", type=float, default=1.0e-5, help="Dual ascent step size for --target-k normalized violation")
+    ap.add_argument("--run-tag", type=str, default="", help="Optional output suffix (auto-set to targetk<K> when --target-k is used so baseline runs are never overwritten)")
     ap.add_argument("--mc-eval-passes", type=int, default=2, help="Number of MC sampled-mask eval passes for val_ce_stochastic at freeze")
+    ap.add_argument("--max-norm-drift", type=float, default=0.10, help="Max allowed post-consolidation normalized freeze drift (fraction of dense_delta_ce)")
+    ap.add_argument("--min-health-recovery", type=float, default=0.50, help="Min allowed val CE recovery for a seed to pass the health gate")
     ap.add_argument("--eval-batch-size", type=int, default=8)
     ap.add_argument("--allow-hardening-drift", action="store_true")
     ap.add_argument("--override-k2-gate", action="store_true")
@@ -543,8 +671,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.regime in ("k2", "hard_rft"):
         pec.assert_regime_gate_allows_full(args.regime, args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
 
+    run_tag = _resolve_sparse_run_tag(args.run_tag, args.target_k)
+    dir_prefix = f"sparse_{args.regime}_{run_tag}" if run_tag else f"sparse_{args.regime}"
+    cal_fname = f"lambda_calibration_{run_tag}.json" if run_tag else "lambda_calibration.json"
+
     regime_dir = args.work_root / args.regime
     mirror_regime = args.mirror_root / args.regime if args.mirror_root else None
+
+    # Fix #5: Fresh-pod auto-restore of Dense summary and regime train/val JSONLs from mirror
+    pec.ensure_unit_present_from_mirror(
+        regime_dir / f"dense_{args.regime}",
+        (mirror_regime / f"dense_{args.regime}") if mirror_regime else None,
+        required_rel_files=("summary.json",),
+    )
     dense_summary_path = regime_dir / f"dense_{args.regime}" / "summary.json"
     if not dense_summary_path.exists():
         raise FileNotFoundError(f"Dense summary required before sparse discovery: {dense_summary_path}")
@@ -554,12 +693,12 @@ def main(argv: list[str] | None = None) -> int:
     lam_init = float(args.lambda_override) if args.lambda_override is not None else pec.headroom_scaled_lambda(dense_delta_ce)
 
     # P1-3 fix: resume from saved lambda_calibration.json if it matches lam_init so relaunch never overwrites calibrated s42!
-    cal_path = regime_dir / "lambda_calibration.json"
-    mirror_cal_path = (mirror_regime / "lambda_calibration.json") if mirror_regime else None
+    cal_path = regime_dir / cal_fname
+    mirror_cal_path = (mirror_regime / cal_fname) if mirror_regime else None
     if not cal_path.exists() and mirror_cal_path is not None and mirror_cal_path.exists():
         pec.mirror_file_bytes(mirror_cal_path, cal_path)
 
-    cal_record: dict[str, Any] = {"lambda_init": lam_init, "attempts": []}
+    cal_record: dict[str, Any] = {"lambda_init": lam_init, "run_tag": run_tag, "attempts": []}
     lambda_final = lam_init
     already_calibrated = False
     if cal_path.exists() and args.lambda_override is None and not args.no_calibrate_s42:
@@ -567,6 +706,7 @@ def main(argv: list[str] | None = None) -> int:
         if (
             isinstance(saved_cal, dict)
             and "lambda_final" in saved_cal
+            and saved_cal.get("status") not in ("diagnostic_stop", "failed_after_recal", "high_background_drift_stop")
             and abs(float(saved_cal.get("lambda_init", -1.0)) - lam_init) <= 1e-12
         ):
             cal_record = saved_cal
@@ -578,6 +718,14 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     resolved_data_dir = pec.resolve_regime_data_dir(args.regime, args.data_dir, args.work_root)
+    # Restore train/val data from mirror on a fresh pod if absent locally
+    if args.mirror_root is not None:
+        mirror_data_dir = (args.mirror_root / "hard_rft" / "data") if args.regime == "hard_rft" else (args.mirror_root / "data")
+        if args.regime == "hard_rft" and resolved_data_dir == args.data_dir and not (resolved_data_dir / "hard_rft_train.jsonl").exists():
+            resolved_data_dir = args.work_root / "hard_rft" / "data"
+        pec.ensure_file_present_from_mirror(resolved_data_dir / f"{args.regime}_train.jsonl", mirror_data_dir / f"{args.regime}_train.jsonl")
+        pec.ensure_file_present_from_mirror(resolved_data_dir / f"{args.regime}_val.jsonl", mirror_data_dir / f"{args.regime}_val.jsonl")
+
     train_path = resolved_data_dir / f"{args.regime}_train.jsonl"
     val_path = resolved_data_dir / f"{args.regime}_val.jsonl"
     train_items = pdc.load_items_or_sequences(train_path)
@@ -588,7 +736,7 @@ def main(argv: list[str] | None = None) -> int:
     import torch
     from transformers import AutoModelForCausalLM
 
-    print(f"[sparse:{args.regime}] Loading Llama-3.1-8B BF16 + SDPA (λ_init={lam_init:.3e}) ...", flush=True)
+    print(f"[sparse:{args.regime}] Loading Llama-3.1-8B BF16 + SDPA (λ_init={lam_init:.3e}, tag={run_tag or 'default'}) ...", flush=True)
     model = AutoModelForCausalLM.from_pretrained(
         str(args.model_dir),
         torch_dtype=torch.bfloat16,
@@ -601,8 +749,15 @@ def main(argv: list[str] | None = None) -> int:
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     for idx, seed in enumerate(args.seeds):
-        run_dir = regime_dir / f"sparse_{args.regime}_s{seed}"
-        m_dir = (mirror_regime / f"sparse_{args.regime}_s{seed}") if mirror_regime else None
+        run_dir = regime_dir / f"{dir_prefix}_s{seed}"
+        m_dir = (mirror_regime / f"{dir_prefix}_s{seed}") if mirror_regime else None
+        can_calibrate = (
+            idx == 0
+            and not already_calibrated
+            and not args.no_calibrate_s42
+            and args.lambda_override is None
+            and args.target_k is None
+        )
         sum_s = _run_one_seed(
             model=model,
             seed=seed,
@@ -617,14 +772,28 @@ def main(argv: list[str] | None = None) -> int:
             base_val_ce=base_val_ce,
             dense_delta_ce=dense_delta_ce,
             args=args,
+            run_tag=run_tag,
+            enforce_health=(not can_calibrate),
         )
-        if idx == 0 and not already_calibrated and not args.no_calibrate_s42 and args.lambda_override is None:
+        if can_calibrate:
+            h1 = sum_s.get("hardening") or {}
+            # High background drift cannot be fixed by halving lambda (Adam cancels lambda on background) -> stop immediately
+            if h1.get("norm_drift_tier") == "high_background_drift" and not args.allow_hardening_drift:
+                cal_record["attempts"].append({"lambda": lambda_final, "nz": sum_s["nz_final"], "rec": sum_s["val_ce_recovery"], "tier": h1.get("norm_drift_tier")})
+                cal_record["status"] = "high_background_drift_stop"
+                pdc.write_json_atomic(cal_path, cal_record)
+                if mirror_cal_path:
+                    pec.mirror_file_bytes(cal_path, mirror_cal_path)
+                raise RuntimeError(
+                    f"Sparse {args.regime} s{seed} hit high_background_drift (norm_drift_post={h1.get('norm_drift_post')}); "
+                    "stopping before s43 (inspect or rerun with --target-k / higher mask_lr)."
+                )
             decision = pec.decide_lambda_calibration(
                 lambda_final,
                 nz=int(sum_s["nz_final"]),
                 val_ce_recovery=float(sum_s["val_ce_recovery"] or 0.0),
             )
-            cal_record["attempts"].append({"lambda": lambda_final, "nz": sum_s["nz_final"], "rec": sum_s["val_ce_recovery"], "decision": decision})
+            cal_record["attempts"].append({"lambda": lambda_final, "nz": sum_s["nz_final"], "rec": sum_s["val_ce_recovery"], "tier": h1.get("norm_drift_tier"), "decision": decision})
             if decision["action"] == "diagnostic_stop":
                 cal_record["status"] = "diagnostic_stop"
                 pdc.write_json_atomic(cal_path, cal_record)
@@ -633,31 +802,51 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(f"Sparse {args.regime} s{seed} hit diagnostic_stop: {decision['reason']}")
             if decision["action"] != "accept":
                 # Archive first attempt and rerun s42 once with adjusted lambda
-                arch_dir = regime_dir / f"sparse_{args.regime}_s{seed}_attempt1"
+                arch_dir = regime_dir / f"{dir_prefix}_s{seed}_attempt1"
                 pec.mirror_dir_bytes(run_dir, arch_dir)
                 if mirror_regime:
-                    pec.mirror_dir_bytes(arch_dir, mirror_regime / f"sparse_{args.regime}_s{seed}_attempt1")
+                    pec.mirror_dir_bytes(arch_dir, mirror_regime / f"{dir_prefix}_s{seed}_attempt1")
                 lambda_final = float(decision["next_lambda"])
                 print(
                     f"[calibrate:{args.regime}] s{seed} {decision['action']} ({decision['reason']}) -> rerunning at λ={lambda_final:.3e}",
                     flush=True,
                 )
-                sum_s2 = _run_one_seed(
-                    model=model,
-                    seed=seed,
-                    regime=args.regime,
-                    l0_lambda=lambda_final,
-                    out_dir=run_dir,
-                    mirror_dir=m_dir,
-                    train_items=train_items,
-                    val_items=val_items,
-                    train_sha=train_sha,
-                    val_sha=val_sha,
-                    base_val_ce=base_val_ce,
-                    dense_delta_ce=dense_delta_ce,
-                    args=args,
-                )
-                cal_record["attempts"].append({"lambda": lambda_final, "nz": sum_s2["nz_final"], "rec": sum_s2["val_ce_recovery"], "decision": {"action": "locked_after_recal"}})
+                try:
+                    sum_s2 = _run_one_seed(
+                        model=model,
+                        seed=seed,
+                        regime=args.regime,
+                        l0_lambda=lambda_final,
+                        out_dir=run_dir,
+                        mirror_dir=m_dir,
+                        train_items=train_items,
+                        val_items=val_items,
+                        train_sha=train_sha,
+                        val_sha=val_sha,
+                        base_val_ce=base_val_ce,
+                        dense_delta_ce=dense_delta_ce,
+                        args=args,
+                        run_tag=run_tag,
+                        enforce_health=True,
+                    )
+                except RuntimeError as exc:
+                    cal_record["attempts"].append({"lambda": lambda_final, "status": "failed_health_gate", "error": str(exc)})
+                    cal_record["status"] = "failed_after_recal"
+                    pdc.write_json_atomic(cal_path, cal_record)
+                    if mirror_cal_path:
+                        pec.mirror_file_bytes(cal_path, mirror_cal_path)
+                    raise
+                cal_record["attempts"].append({"lambda": lambda_final, "nz": sum_s2["nz_final"], "rec": sum_s2["val_ce_recovery"], "tier": (sum_s2.get("hardening") or {}).get("norm_drift_tier"), "decision": {"action": "locked_after_recal"}})
+            else:
+                # Accepted on first attempt: still enforce health gate before locking lambda_final
+                ok1, reasons1 = _check_seed_health(sum_s, max_norm_drift=args.max_norm_drift, min_recovery=args.min_health_recovery)
+                if not ok1 and not args.allow_hardening_drift:
+                    cal_record["status"] = "failed_health_gate"
+                    pdc.write_json_atomic(cal_path, cal_record)
+                    if mirror_cal_path:
+                        pec.mirror_file_bytes(cal_path, mirror_cal_path)
+                    raise RuntimeError(f"Sparse {args.regime} s{seed} failed health gate: {'; '.join(reasons1)}")
+            cal_record["status"] = "locked"
             cal_record["lambda_final"] = lambda_final
             pdc.write_json_atomic(cal_path, cal_record)
             if mirror_cal_path:
@@ -665,12 +854,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.upload_hf:
         for seed in args.seeds:
-            run_dir = regime_dir / f"sparse_{args.regime}_s{seed}"
-            pec.upload_folder_to_hf(run_dir, path_in_repo=f"{pec.HF_BACKUP_PREFIX}/{args.regime}/sparse_{args.regime}_s{seed}")
-        if (regime_dir / "lambda_calibration.json").exists():
+            run_dir = regime_dir / f"{dir_prefix}_s{seed}"
+            pec.upload_folder_to_hf(run_dir, path_in_repo=f"{pec.HF_BACKUP_PREFIX}/{args.regime}/{dir_prefix}_s{seed}")
+        if (regime_dir / cal_fname).exists():
             pec.upload_file_to_hf(
-                regime_dir / "lambda_calibration.json",
-                path_in_repo=f"{pec.HF_BACKUP_PREFIX}/{args.regime}/lambda_calibration.json",
+                regime_dir / cal_fname,
+                path_in_repo=f"{pec.HF_BACKUP_PREFIX}/{args.regime}/{cal_fname}",
             )
     return 0
 

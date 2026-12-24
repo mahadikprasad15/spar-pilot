@@ -11,6 +11,7 @@ UPLOAD_HF=""
 SKIP_MATH500=""
 SKIP_PARITY=""
 MAX_PROJ_HRS=""
+OVERRIDE_HR_GATE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -18,13 +19,14 @@ while [[ $# -gt 0 ]]; do
     --upload-hf) UPLOAD_HF="--upload-hf"; shift ;;
     --skip-math500) SKIP_MATH500="--skip-math500"; shift ;;
     --skip-parity) SKIP_PARITY="1"; shift ;;
+    --override-hard-rft-gate) OVERRIDE_HR_GATE="--override-k2-gate"; shift ;;
     --max-projected-hours) MAX_PROJ_HRS="--max-projected-hours $2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
 if [[ -z "$TRACK" ]]; then
-  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|hard_rft_scout|wave1_diag|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|gold|k2_gate|k2_full> [--upload-hf] [--skip-math500]" >&2
+  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|gold|k2_gate|k2_full> [--upload-hf] [--skip-math500] [--override-hard-rft-gate]" >&2
   exit 2
 fi
 
@@ -127,26 +129,33 @@ case "$TRACK" in
     ;;
 
   wave1_diag)
-    run_step "Wave 1 (1/3): Gold val473 CE Decomp + Dense Forward-KL + J/R-Lenses (auto-downloads lenses if missing)" \
+    run_step "Wave 1 (1/3): Gold val473 CE Decomp (10 roles) + Dense Forward-KL + J/R-Lenses (auto-restores from mirror)" \
       python3 -u scripts/run_phase_e_analyze.py --regime gold --only ce_decomp,dense_kl,lenses $UPLOAD_HF || exit $?
-    run_step "Wave 1 (2/3): k=2 Dense-only CE Decomp (PR_token, deciles, cancellation, 9 roles)" \
+    run_step "Wave 1 (2/3): k=2 Dense-only CE Decomp (PR_token, deciles, cancellation, 10 roles)" \
       python3 -u scripts/run_phase_e_analyze.py --regime k2 --only ce_decomp $UPLOAD_HF || exit $?
-    run_step "Wave 1 (3/3): Hard-RFT Dense-only CE Decomp (PR_token, deciles, trailing numbers, 9 roles)" \
+    run_step "Wave 1 (3/3): Hard-RFT Dense-only CE Decomp (PR_token, deciles, post-answer prose & trailing numbers)" \
       python3 -u scripts/run_phase_e_analyze.py --regime hard_rft --only ce_decomp $UPLOAD_HF || exit $?
     ;;
 
+  wave2_s42_probe)
+    run_step "Wave 2 Probe (1/2): Hard-RFT Sparse L0 s42 ONLY (Gold discovery LR + 0.10 post-freeze consolidation floor; health-gated)" \
+      python3 -u scripts/run_phase_e_train_sparse.py --regime hard_rft --seeds 42 $OVERRIDE_HR_GATE --consolidation-lr-ratio 0.10 $UPLOAD_HF || exit $?
+    run_step "Wave 2 Probe (2/2): k=2 Sparse L0 s42 ONLY (Gold discovery LR + 0.10 post-freeze consolidation floor; health-gated)" \
+      python3 -u scripts/run_phase_e_train_sparse.py --regime k2 --seeds 42 --override-k2-gate --consolidation-lr-ratio 0.10 $UPLOAD_HF || exit $?
+    ;;
+
   wave2_hard_rft_sparse)
-    run_step "Wave 2A (1/3): Hard-RFT Sparse L0 (s42 & s43, consolidation LR floor=0.10)" \
-      python3 -u scripts/run_phase_e_train_sparse.py --regime hard_rft --min-lr-ratio 0.10 --allow-hardening-drift $UPLOAD_HF || exit $?
+    run_step "Wave 2A (1/3): Hard-RFT Sparse L0 (s42 health-gated -> s43; Gold discovery LR + 0.10 consolidation floor)" \
+      python3 -u scripts/run_phase_e_train_sparse.py --regime hard_rft $OVERRIDE_HR_GATE --consolidation-lr-ratio 0.10 $UPLOAD_HF || exit $?
     run_step "Wave 2A (2/3): Hard-RFT Sparse vLLM Eval (test-1319 + MATH-500)" \
-      python3 -u scripts/run_phase_e_vllm_eval.py --mode hard_rft_sparse $SKIP_MATH500 $UPLOAD_HF || exit $?
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode hard_rft_sparse $OVERRIDE_HR_GATE $SKIP_MATH500 $UPLOAD_HF || exit $?
     run_step "Wave 2A (3/3): Hard-RFT Full Analysis (CE decomp + Dense KL + Exp A/B/C + J/R-Lenses)" \
       python3 -u scripts/run_phase_e_analyze.py --regime hard_rft --only ce_decomp,dense_kl,behavior,lenses $UPLOAD_HF || exit $?
     ;;
 
   wave2_k2_sparse)
-    run_step "Wave 2B (1/3): k=2 Sparse L0 (s42 & s43, consolidation LR floor=0.10)" \
-      python3 -u scripts/run_phase_e_train_sparse.py --regime k2 --override-k2-gate --min-lr-ratio 0.10 --allow-hardening-drift $UPLOAD_HF || exit $?
+    run_step "Wave 2B (1/3): k=2 Sparse L0 (s42 health-gated -> s43; Gold discovery LR + 0.10 consolidation floor)" \
+      python3 -u scripts/run_phase_e_train_sparse.py --regime k2 --override-k2-gate --consolidation-lr-ratio 0.10 $UPLOAD_HF || exit $?
     run_step "Wave 2B (2/3): k=2 Sparse vLLM Eval (test-1319 + MATH-500)" \
       python3 -u scripts/run_phase_e_vllm_eval.py --mode k2_sparse --override-k2-gate $SKIP_MATH500 $UPLOAD_HF || exit $?
     run_step "Wave 2B (3/3): k=2 Full Analysis (CE decomp + Dense KL + Exp A/B/C + J/R-Lenses)" \
@@ -154,14 +163,14 @@ case "$TRACK" in
     ;;
 
   wave2_sparse)
-    run_step "Wave 2A (1/6): Hard-RFT Sparse L0 (s42 & s43, consolidation LR floor=0.10)" \
-      python3 -u scripts/run_phase_e_train_sparse.py --regime hard_rft --min-lr-ratio 0.10 --allow-hardening-drift $UPLOAD_HF || exit $?
+    run_step "Wave 2A (1/6): Hard-RFT Sparse L0 (s42 health-gated -> s43; Gold discovery LR + 0.10 consolidation floor)" \
+      python3 -u scripts/run_phase_e_train_sparse.py --regime hard_rft $OVERRIDE_HR_GATE --consolidation-lr-ratio 0.10 $UPLOAD_HF || exit $?
     run_step "Wave 2A (2/6): Hard-RFT Sparse vLLM Eval (test-1319 + MATH-500)" \
-      python3 -u scripts/run_phase_e_vllm_eval.py --mode hard_rft_sparse $SKIP_MATH500 $UPLOAD_HF || exit $?
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode hard_rft_sparse $OVERRIDE_HR_GATE $SKIP_MATH500 $UPLOAD_HF || exit $?
     run_step "Wave 2A (3/6): Hard-RFT Full Analysis (CE decomp + Dense KL + Exp A/B/C + J/R-Lenses)" \
       python3 -u scripts/run_phase_e_analyze.py --regime hard_rft --only ce_decomp,dense_kl,behavior,lenses $UPLOAD_HF || exit $?
-    run_step "Wave 2B (4/6): k=2 Sparse L0 (s42 & s43, consolidation LR floor=0.10)" \
-      python3 -u scripts/run_phase_e_train_sparse.py --regime k2 --override-k2-gate --min-lr-ratio 0.10 --allow-hardening-drift $UPLOAD_HF || exit $?
+    run_step "Wave 2B (4/6): k=2 Sparse L0 (s42 health-gated -> s43; Gold discovery LR + 0.10 consolidation floor)" \
+      python3 -u scripts/run_phase_e_train_sparse.py --regime k2 --override-k2-gate --consolidation-lr-ratio 0.10 $UPLOAD_HF || exit $?
     run_step "Wave 2B (5/6): k=2 Sparse vLLM Eval (test-1319 + MATH-500)" \
       python3 -u scripts/run_phase_e_vllm_eval.py --mode k2_sparse --override-k2-gate $SKIP_MATH500 $UPLOAD_HF || exit $?
     run_step "Wave 2B (6/6): k=2 Full Analysis (CE decomp + Dense KL + Exp A/B/C + J/R-Lenses)" \
@@ -169,7 +178,7 @@ case "$TRACK" in
     ;;
 
   *)
-    echo "Invalid --track '$TRACK' (expected prep|scout|hard_rft_scout|wave1_diag|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|gold|k2_gate|k2_full)" >&2
+    echo "Invalid --track '$TRACK' (expected prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|gold|k2_gate|k2_full)" >&2
     exit 2
     ;;
 esac

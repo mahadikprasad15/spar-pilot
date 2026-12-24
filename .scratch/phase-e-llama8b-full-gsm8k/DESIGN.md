@@ -205,7 +205,7 @@ Because `k=2` (`ΔCE = 0.0157`) and `Hard-RFT` (`ΔCE = 0.0196`) have `42×–53
    - Measure `val_ce_stochastic` (Monte Carlo sampled gates right before `step = 960`) → `val_ce_soft` (deterministic continuous gate) → `val_ce_hard` (binary `+20/−20` hardened mask) → `val_ce_final` (after 64 consolidation steps `961..1024`).
    - Compute **normalized freeze drift**:
      $$D_{\text{freeze}}^{\text{raw}} = \frac{\mathrm{CE}_{\text{hard}} - \mathrm{CE}_{\text{stoch}}}{\Delta\mathrm{CE}_{\text{dense}}}, \qquad D_{\text{freeze}}^{\text{post}} = \frac{\mathrm{CE}_{\text{final}} - \mathrm{CE}_{\text{stoch}}}{\Delta\mathrm{CE}_{\text{dense}}}$$
-     Operational tolerances: `< 2%` excellent, `2–5%` acceptable, `5–10%` investigate, `≥ 10%` `high_background_drift` (extend consolidation or switch to Constrained Hard-Concrete). Small-gap Wave 2 runs (`k2`, `hard_rft`) use a consolidation LR floor (`--min-lr-ratio 0.10`) while Gold keeps `0.0` for `identity_sha256` parity.
+     Operational tolerances: `< 2%` excellent, `2–5%` acceptable, `5–10%` investigate, `≥ 10%` `high_background_drift` (plus `collapsed_zero_neurons` if `nz=0` and `poor_recovery` if `rec < 50%` — all three halt before `s43`). Small-gap Wave 2 runs (`k2`, `hard_rft`) use a **post-freeze-only** consolidation LR floor (`--consolidation-lr-ratio 0.10`) so discovery (`steps 1..960`) uses the exact same LR schedule as Gold.
 2. **Background & Gate-Gradient Instrumentation:**
    - Log `background_exp_active = sum_{i not in S_hard} P(m_i > 0)`, tail quantiles (`p90_la`, `p99_la`, `p999_la`), and competing gate-gradient norm ratio $\rho = \|\nabla_\alpha L_{\text{task}}\|_2 / (\|\lambda \nabla_\alpha R_{L_0}\|_2 + \epsilon)$ on candidate vs. background gates.
 3. **Contingency Knob (Only If Needed):**
@@ -222,7 +222,7 @@ Every surviving neuron across all 4 sparse models is profiled uniformly along fo
 
 1. **Factor 1a — Extended Per-Token CE Decomposition & $\mathrm{PR}_{\text{token}}$:**
    - **Position bins:** 10 normalized deciles (`0–10% ... 90–100%`) plus `final 16 tokens` and `final 32 tokens`.
-   - **Token categories:** `intro_prose`, `intermediate_prose`, `arithmetic_ops`, `intermediate_digits`, `delimiters`, `conclusion_markers`, `final_answer_number`, `post_answer_trailing_numbers`, and `<|eot_id|>` — reporting both within-bucket intensity $\mu_c$ and additive share $A_c = p_c \mu_c$.
+   - **Token categories (10 disjoint roles):** `intro_prose`, `intermediate_prose`, `arithmetic_ops`, `intermediate_digits`, `delimiters`, `conclusion_markers`, `final_answer_number`, `post_answer_trailing_numbers`, `post_answer_prose`, and `<|eot_id|>` — reporting both within-bucket intensity $\mu_c$ and additive share $A_c = p_c \mu_c$.
    - **Cancellation & concentration:** Separate $\Delta\mathrm{CE}^+$ and $\Delta\mathrm{CE}^-$ (cancellation ratio $\gamma_{\text{cancel}} = \Delta\mathrm{CE}^- / \Delta\mathrm{CE}^+$), top-1%/5%/10% positive token share, and normalized token participation ratio $f_{\text{tok}} = \mathrm{PR}_{\text{token}} / N$.
 2. **Common Functional Ruler — Dense-to-Sparse Forward-KL Recovery ($R_{\text{KL}}$):**
    - Evaluate $R_{\text{KL}} = 1 - \mathbb{E}[D_{\text{KL}}(\pi_D \| \pi_S)] / \mathbb{E}[D_{\text{KL}}(\pi_D \| \pi_0)]$ (reporting raw numerator, raw denominator, and question-level bootstrap CIs) on shared held-out prefix banks (`GSM8K val`, `GSM8K base rollouts`, and `MATH-500`).

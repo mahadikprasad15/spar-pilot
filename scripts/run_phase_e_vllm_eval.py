@@ -414,6 +414,10 @@ def main(argv: list[str] | None = None) -> int:
 
     gsm8k_path = args.data_dir / "gsm8k_test1319.jsonl"
     math500_path = args.data_dir / "math500_test.jsonl"
+    if args.mirror_root is not None:
+        pec.ensure_file_present_from_mirror(gsm8k_path, args.mirror_root / "data" / "gsm8k_test1319.jsonl")
+        if not args.skip_math500:
+            pec.ensure_file_present_from_mirror(math500_path, args.mirror_root / "data" / "math500_test.jsonl")
     gsm8k_items = pdc.load_items_or_sequences(gsm8k_path)
     math500_items = pdc.load_items_or_sequences(math500_path) if (not args.skip_math500 and math500_path.exists()) else []
     gsm8k_sha = pec.file_sha256(gsm8k_path)
@@ -445,10 +449,23 @@ def main(argv: list[str] | None = None) -> int:
         expected_n_random=args.expected_n_random,
     )
 
-    # Verify every expected LoRA directory exists before initializing vLLM
+    # Restore missing LoRA units from mirror on a fresh pod before verifying every expected LoRA directory
     for sp in specs:
-        if sp["lora_dir"] is not None and not (Path(sp["lora_dir"]) / "adapter_model.safetensors").exists():
-            raise FileNotFoundError(f"Missing LoRA weights for {sp['name']}: {sp['lora_dir']}")
+        if sp["lora_dir"] is not None:
+            lpath = Path(sp["lora_dir"])
+            if not (lpath / "adapter_model.safetensors").exists() and args.mirror_root is not None:
+                unit_local = lpath.parent
+                try:
+                    rel_unit = unit_local.relative_to(args.work_root)
+                    pec.ensure_unit_present_from_mirror(
+                        unit_local,
+                        args.mirror_root / rel_unit,
+                        required_rel_files=(f"{lpath.name}/adapter_model.safetensors",),
+                    )
+                except ValueError:
+                    pass
+            if not (lpath / "adapter_model.safetensors").exists():
+                raise FileNotFoundError(f"Missing LoRA weights for {sp['name']}: {sp['lora_dir']}")
 
     eval_root = args.work_root / regime / "eval_test1319"
     math_root = args.work_root / regime / "eval_math500"

@@ -1610,6 +1610,7 @@ EXTENDED_TOKEN_CATEGORIES: tuple[str, ...] = (
     "eos_eot",
     "delimiters",
     "post_answer_trailing_numbers",
+    "post_answer_prose",
     "final_answer_number",
     "intermediate_digits",
     "arithmetic_ops",
@@ -1624,6 +1625,67 @@ _CONCLUSION_WORDS: frozenset[str] = frozenset({
 
 _NUM_CLEAN_RE = re.compile(r"^-?\d[\d,]*(?:\.\d+)?$")
 _ANY_NUM_SPAN_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+
+
+def ensure_file_present_from_mirror(local_file: str | Path, mirror_file: str | Path | None) -> bool:
+    """Restore a single missing file from persistent mirror (e.g. fresh Pod after maintenance)."""
+    lf = Path(local_file)
+    if lf.is_file():
+        return True
+    if mirror_file is not None:
+        mf = Path(mirror_file)
+        if mf.is_file():
+            mirror_file_bytes(mf, lf)
+            return True
+    return False
+
+
+def is_sealed_unit_intact(unit_dir: str | Path) -> bool:
+    """Verify a unit's ``complete.json`` seal and every sealed file SHA-256 without requiring caller-known identity."""
+    u = Path(unit_dir)
+    cpath = u / "complete.json"
+    if not cpath.is_file():
+        return False
+    try:
+        data = json.loads(cpath.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict) or not data.get("identity_sha256"):
+        return False
+    return is_unit_complete(u, expected_identity_sha256=str(data["identity_sha256"]))
+
+
+def ensure_unit_present_from_mirror(
+    local_dir: str | Path,
+    mirror_dir: str | Path | None,
+    *,
+    required_rel_files: Sequence[str] = (),
+) -> bool:
+    """Ensure a local work-unit directory exists, restoring from persistent mirror if missing.
+
+    If the mirror carries a ``complete.json`` seal, verifies every sealed SHA-256 via
+    ``is_sealed_unit_intact`` before copying (preserving P1-5 partial-mirror protection).
+    """
+    ld = Path(local_dir)
+    if required_rel_files:
+        if all((ld / rel).is_file() for rel in required_rel_files):
+            return True
+    elif ld.is_dir() and any(ld.iterdir()):
+        return True
+
+    if mirror_dir is None:
+        return False
+    md = Path(mirror_dir)
+    if not md.is_dir():
+        return False
+    if required_rel_files and not all((md / rel).is_file() for rel in required_rel_files):
+        return False
+    if (md / "complete.json").is_file() and not is_sealed_unit_intact(md):
+        return False
+    mirror_dir_bytes(md, ld)
+    if required_rel_files:
+        return all((ld / rel).is_file() for rel in required_rel_files)
+    return ld.is_dir() and any(ld.iterdir())
 
 
 def resolve_regime_data_dir(regime: str, data_dir: str | Path, work_root: str | Path) -> Path:
@@ -1664,12 +1726,13 @@ def classify_extended_response_tokens(
     gold_str: str | None = None,
     special_ids: set[int] | frozenset[int] = LLAMA3_SPECIAL_IDS,
 ) -> list[str]:
-    """Classify each response token into exactly 1 of 9 disjoint roles in ``EXTENDED_TOKEN_CATEGORIES``.
+    """Classify each response token into exactly 1 of 10 disjoint roles in ``EXTENDED_TOKEN_CATEGORIES``.
 
-    Distinguishes ``final_answer_number`` from ``post_answer_trailing_numbers`` inside the
-    final paragraph (capturing P1-2 closing-sentence word-order effects) alongside
-    ``eos_eot``, ``delimiters``, ``arithmetic_ops``, ``intermediate_digits``,
-    ``conclusion_markers``, ``intro_prose``, and ``intermediate_prose``.
+    Distinguishes ``final_answer_number`` from ``post_answer_trailing_numbers`` and
+    ``post_answer_prose`` inside the final paragraph (capturing both trailing numbers and the
+    stop-vs-continue prose immediately following the answer) alongside ``eos_eot``,
+    ``delimiters``, ``arithmetic_ops``, ``intermediate_digits``, ``conclusion_markers``,
+    ``intro_prose``, and ``intermediate_prose``.
     """
     n = len(token_ids)
     if n != len(token_strs):
@@ -1785,6 +1848,11 @@ def classify_extended_response_tokens(
         # Arithmetic operators (excluding lone sentence punctuation)
         if stripped and all(ch in "+-*/=×÷$%()−" for ch in stripped):
             cats.append("arithmetic_ops")
+            continue
+
+        # Post-answer prose inside final paragraph (exact stop-vs-continue tokens right after answer)
+        if in_final_para and ans_char_end is not None and cs >= ans_char_end:
+            cats.append("post_answer_prose")
             continue
 
         # Conclusion markers: lexical conclusion words or prose inside final paragraph before final answer

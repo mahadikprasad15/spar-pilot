@@ -57,6 +57,64 @@ def _per_token_nll_list(model, items: Sequence[Mapping[str, Any]], *, pad_token_
     return out_arrays
 
 
+def _restore_regime_artifacts_from_mirror(
+    *,
+    regime: str,
+    data_dir: Path,
+    work_root: Path,
+    mirror_root: Path | None,
+    need_dense: bool = False,
+    need_val: bool = False,
+    need_sparse: bool = False,
+    need_eval_base: bool = False,
+) -> Path:
+    """Auto-restore missing local NVMe inputs from persistent ``mirror_root`` (fresh-pod safe; Fix #5)."""
+    resolved_data_dir = pec.resolve_regime_data_dir(regime, data_dir, work_root)
+    if mirror_root is None:
+        return resolved_data_dir
+
+    rdir = work_root / regime
+    mrdir = mirror_root / regime
+    if need_val:
+        m_data_dir = (mirror_root / "hard_rft" / "data") if regime == "hard_rft" else (mirror_root / "data")
+        if regime == "hard_rft" and resolved_data_dir == data_dir and not (resolved_data_dir / "hard_rft_val.jsonl").exists():
+            resolved_data_dir = work_root / "hard_rft" / "data"
+        pec.ensure_file_present_from_mirror(resolved_data_dir / f"{regime}_val.jsonl", m_data_dir / f"{regime}_val.jsonl")
+
+    if need_dense:
+        pec.ensure_unit_present_from_mirror(
+            rdir / f"dense_{regime}",
+            mrdir / f"dense_{regime}",
+            required_rel_files=("adapter/adapter_model.safetensors",),
+        )
+
+    if need_sparse:
+        for s in (42, 43):
+            pec.ensure_unit_present_from_mirror(
+                rdir / f"sparse_{regime}_s{s}",
+                mrdir / f"sparse_{regime}_s{s}",
+                required_rel_files=("survivors.json",),
+            )
+        m_ctrl = mrdir / "controls"
+        if m_ctrl.is_dir():
+            for sub in sorted(m_ctrl.iterdir()):
+                if sub.is_dir():
+                    pec.ensure_unit_present_from_mirror(rdir / "controls" / sub.name, sub)
+
+    if need_eval_base:
+        pec.ensure_file_present_from_mirror(data_dir / "gsm8k_test1319.jsonl", mirror_root / "data" / "gsm8k_test1319.jsonl")
+        pec.ensure_file_present_from_mirror(data_dir / "math500_test.jsonl", mirror_root / "data" / "math500_test.jsonl")
+        for src_reg in (regime, "gold", "scout"):
+            for bench_dir in ("eval_test1319", "eval_math500"):
+                pec.ensure_unit_present_from_mirror(
+                    work_root / src_reg / bench_dir / "base",
+                    mirror_root / src_reg / bench_dir / "base",
+                    required_rel_files=("responses.jsonl",),
+                )
+
+    return resolved_data_dir
+
+
 def run_val_ce_decomposition(
     *,
     regime: str,
@@ -71,7 +129,15 @@ def run_val_ce_decomposition(
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    resolved_data_dir = pec.resolve_regime_data_dir(regime, data_dir, work_root)
+    resolved_data_dir = _restore_regime_artifacts_from_mirror(
+        regime=regime,
+        data_dir=data_dir,
+        work_root=work_root,
+        mirror_root=mirror_root,
+        need_dense=True,
+        need_val=True,
+        need_sparse=True,
+    )
     val_items = pdc.load_items_or_sequences(resolved_data_dir / f"{regime}_val.jsonl")
     tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
 
@@ -324,11 +390,16 @@ def run_dense_forward_kl(
     kl_max_items: int = 200,
     n_bootstrap: int = 2000,
 ) -> dict[str, Any]:
-    import gc
-    import torch
-    from peft import PeftModel
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
+    resolved_data_dir = _restore_regime_artifacts_from_mirror(
+        regime=regime,
+        data_dir=data_dir,
+        work_root=work_root,
+        mirror_root=mirror_root,
+        need_dense=True,
+        need_val=True,
+        need_sparse=True,
+        need_eval_base=True,
+    )
     rdir = work_root / regime
     dense_dir = rdir / f"dense_{regime}" / "adapter"
     if not (dense_dir / "adapter_model.safetensors").exists():
@@ -349,10 +420,16 @@ def run_dense_forward_kl(
             sparse_adapters.append((f"{regime}_layer_norm_matched_m{m}", lp))
 
     if not sparse_adapters:
-        print(f"[dense_kl:{regime}] No sparse/control lora_export adapters found; skipping.", flush=True)
-        return {"regime": regime, "banks": {}, "skipped": "no_sparse_adapters"}
+        raise FileNotFoundError(
+            f"[dense_kl:{regime}] No sparse/control lora_export adapters found under {rdir} "
+            f"(checked mirror={mirror_root}). Restore sparse checkpoints before running dense_kl."
+        )
 
-    resolved_data_dir = pec.resolve_regime_data_dir(regime, data_dir, work_root)
+    import gc
+    import torch
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
     tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
 
     banks: dict[str, list[dict[str, Any]]] = {}
@@ -453,6 +530,15 @@ def run_behavioral_abc(
 ) -> dict[str, Any]:
     rdir = work_root / regime
     eval_dir = rdir / "eval_test1319"
+    if mirror_root is not None:
+        for bench_dir in ("eval_test1319", "eval_math500"):
+            m_bench = mirror_root / regime / bench_dir
+            if m_bench.is_dir():
+                for sub in sorted(m_bench.iterdir()):
+                    if sub.is_dir():
+                        pec.ensure_unit_present_from_mirror(rdir / bench_dir / sub.name, sub)
+                for fname in ("test1319_summary.json", "math500_summary.json"):
+                    pec.ensure_file_present_from_mirror(rdir / bench_dir / fname, m_bench / fname)
     out_dir = rdir / "analysis"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_json = out_dir / "behavioral_analysis_test1319.json"
@@ -581,6 +667,13 @@ def run_lens_and_subspace_audit(
     jlens_f64 = {L: pdc._to_numpy_f64(j) for L, j in jlens.items()}
     rlens_f64 = {L: pdc._to_numpy_f64(j) for L, j in rlens.items()}
 
+    _restore_regime_artifacts_from_mirror(
+        regime=regime,
+        data_dir=work_root / "data",
+        work_root=work_root,
+        mirror_root=mirror_root,
+        need_sparse=True,
+    )
     rdir = work_root / regime
     s42 = json.loads((rdir / f"sparse_{regime}_s42" / "survivors.json").read_text(encoding="utf-8"))
     s43 = json.loads((rdir / f"sparse_{regime}_s43" / "survivors.json").read_text(encoding="utf-8"))
