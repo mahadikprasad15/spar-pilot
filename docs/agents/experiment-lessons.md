@@ -217,3 +217,23 @@ Found at `fbd663c` on CPU; not fixed at the time of writing. Evidence: `.scratch
 - **When correct counts define difficulty, check the scorer on correct answers phrased differently.** With eight correct answers, one ending "$18 from the 9 eggs" moved a prompt from 8/8 (dropped) to 7/8 (kept), and eight such endings gave 0/8. Reproduced on constructed text; the rate on real rollouts is unknown.
 - **Calculate a gate's false-GO rate before using it, and count every recipe tried on the same test set.** `+1.0 pp or p < 0.05` on 1,319 questions passes about 18% of the time with no real effect if 200 answers flip.
 - **REPEAT (lines 55 and 73): run finite differences in FP32 or higher, and test the function production calls.** The lens check crashes on a BF16 model; with types matched it rejects a correct lens (cosine 0.12), because BF16 rounds away most of the nudge. The passing test covers a different, unused function.
+
+## Phase E sparse training review, 2026-12-24
+
+Found at `aeacb12` on CPU with stubbed training. `fe5bdfe` has code for each; read, not rerun. Summary: `.scratch/phase-e-llama8b-full-gsm8k/review-0ec4b3b-wave3-wave4.md` (last section).
+
+- **A quality grade must check that the model works, not only that it is stable.** A sparse model with no surviving neurons had zero freeze drift and was graded `excellent`. Check survivor count and recovery before grading drift.
+- **REPEAT ("make the gated stage read the gate and count its inputs"): act on a bad first seed, and check the retry too.** An s42 marked `high_background_drift` did not stop s43, and a lambda retry that ended with no neurons was accepted.
+- **Give each experimental variant its own output folder.** A `--target-k` rerun overwrote the baseline s42 and s43 locally and on the mirror.
+
+## Phase E Wave 3 and 4 review, 2026-12-25
+
+Found at `0ec4b3b` on CPU; not fixed at the time of writing. Evidence: `.scratch/phase-e-llama8b-full-gsm8k/review-0ec4b3b-wave3-wave4.md`.
+
+- **Check that a metric cannot move through the formatting an ablation may change.** `gold_in_final_para` finds paragraphs by blank lines, and one ablated neuron is decoded as a newline neuron. With single newlines the "paragraph" is the whole response: 1,314 of 1,319 GSM8K reference solutions were still credited after their final answer was made wrong.
+- **REPEAT ("run each writer's real output through its real reader"): keep every field the reader needs when joining files.** The rollout join drops `gold`, so B1's role tagger falls back to the last number and labels the `60` in "spend $16 after 60 days" as the final answer.
+- **REPEAT ("Not measured" must not read as "no effect"): never seal a unit whose required input was missing.** B1 without rollouts and B2 without the MATH-500 file both wrote `complete: True`. Put optional inputs such as the lens audit in the identity, or the result stays blank after they appear.
+- **A named neuron group must contain exactly the neurons it names.** Presets drop non-survivors silently, so `ablate_shared_core5` can ablate four. Raise on a missing neuron, and test presets against the real survivor files.
+- **A base-vs-rewired activation shift includes upstream edits.** A survivor whose own LoRA row was zero still showed a shift. Do not describe the shift as that neuron's own effect without a run that removes only its row.
+- **REPEAT ("Report skipped tests along with passed ones"): a silent fallback inside a test is a hidden skip.** `test_32` uses an algebra-only path without PEFT and fails with PEFT installed. Run the suite with the same packages as the Pod.
+- **REPEAT ("copy the completion marker last and check the files it vouches for"): treat a missing marker as incomplete.** The mirror restore verifies hashes only if `complete.json` exists, so a truncated, unsealed folder was restored.
