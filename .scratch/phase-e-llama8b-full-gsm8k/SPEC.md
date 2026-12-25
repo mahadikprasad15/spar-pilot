@@ -212,6 +212,24 @@ Extends the existing Hard-Concrete `FastRewireMLP` pipeline without altering Gol
   - `run_phase_e_vllm_eval.py` adds `--mode k2_sparse` and `--mode hard_rft_sparse` (evaluating `base`, `dense`, `sparse_s42`, `sparse_s43` without requiring all 10 controls).
   - `run_phase_e_track.sh` adds `wave1_diag`, `wave2_s42_probe` (`s42`-only inspect-before-`s43` probe), `wave2_hard_rft_sparse`, `wave2_k2_sparse`, and `wave2_sparse` (all `NO_STOP=1`, `/root/` caches, enforced health gate, `--consolidation-lr-ratio 0.10`, optional `--override-hard-rft-gate`).
 
+### 4.9 Wave 4 Regime Registry, Mirror-Safe Controls & Wave 3 B1/B2 Causal Suite Contract
+- **Centralized Regime Registry (`pilot_eval/phase_e_common.py`):**
+  - `PHASE_E_REGIME_SPECS` defines `data_subdir`, `gate_file`, and `eval_modes` once for `gold`, `k2`, `hard_rft`, `opsd`, and `opd` (with `PHASE_E_TRAIN_REGIMES`, `PHASE_E_ANALYZE_REGIMES`, `PHASE_E_VLLM_EVAL_MODES`, `get_regime_spec`, `regime_data_subdir`, `parse_vllm_eval_mode`, and `ensure_regime_data_files_from_mirror`).
+  - `run_phase_e_train_controls.py` adds `prepare_controls_inputs` (mirror auto-restore for `dense_{regime}`, `sparse_{regime}_s{42,43}`, and regime train/val JSONLs).
+  - `run_phase_e_vllm_eval.py` restores missing random LNM control LoRAs from `mirror_root` before checking `missing_rand` (still failing loudly if missing in both local and mirror) and keeps `_model_id` hashes unchanged.
+  - `scripts/analyze_test1319_behavior.py` dynamically loops over all `dense_<regime>` models (except `dense_offgrpo`) so `hard_rft`, `opsd`, and `opd` automatically receive Exp C fidelity + exact Mann-Whitney U tests.
+  - `scripts/run_phase_e_track.sh` adds direct Wave 4 tracks: `wave4_gold_controls`, `wave4_hard_rft_controls`, `wave4_k2_controls` (controls → full single-BOS vLLM `test-1319` + `MATH-500` → `ce_decomp,dense_kl,behavior,lenses`, skipping `prepare_data`/`train_dense`/`train_sparse`/`parity_gate`).
+- **Wave 3 Causal & Activation Suite (`scripts/run_phase_e_causal_ablation.py`, `--track wave3_causal`):**
+  - **B1 (`run_b1_activations` / `collect_b1_activation_shifts`):** Paired `fast_rewire_off` vs rewired forward passes measuring signed `Δa`, unsigned `‖Δa · w_i‖` (`mean_write_norm`), `rms_write_norm`, `sign_coherence`, 10-role and decile/`final_16_tokens` breakdowns, top-5 +/- contexts, GSM8K-vs-MATH-500 write ratios, and optional J/R-Lens `signed_z` sign resolution (`promotes`/`suppresses`/`neutral`). Per-seed `complete.json` sealing and mirror auto-restore.
+  - **B2 (`run_b2_surgical_ablations` / `export_ablated_peft_lora`):** Exports exact Rank-1 PEFT LoRAs by zeroing targeted `(layer, idx)` rows in both `gate_proj.lora_B.weight` and `up_proj.lora_B.weight` (`strict_active=True`, `lora_A` and non-target rows untouched bitwise, verified FP32/BF16 logit parity). Evaluates via one persistent single-BOS vLLM BF16 LoRA engine on `test-1319` + `MATH-500` with `compute_gsm8k_phrasing_audit` (`gold_in_final_para`) and paired McNemar two-sided p-values vs unablated and base.
+  - **Curated & Dynamic Neuron Groups (`build_b2_ablation_plan`):**
+    - `gold s42` (7n): `L26 #2189` (`=`), `L20 #2269` (`**`), pair, `L6` `\n` (`#3810`, `#9093`), all 4 OOD suspects, other 3 non-suspects.
+    - `gold s43` (5n): `L27 #9267` (`####`), `L31 #8881` (`digits 0-9`), pair, early/mid 3.
+    - `hard_rft s42/s43` (11n/8n): `L30 #1457` (`\n +6.1σ`), shared 5 core `L27-L29` neurons, pair, non-core except `L30 #1457`, all non-core.
+    - `k2 s42/s43` (9n/13n): shared 5 core `L27-L29` neurons, all non-core, `L27 #5147`, `L29` core 4.
+    - Dynamic fallback for future `opsd`/`opd` regimes (shared-across-seeds, seed-unique, late `L>=24` vs early/mid `<24`, top-4 read-norm LOO, plus `--plan-mode loo|preset+loo`, `--ablate`, and `--ablation-spec-json`).
+  - Zero modification to Gold `identity_sha256` hashes; `b2` logs warnings on `v3_ok_tm_miss > 5` or `tokens_mean <= 10.0` rather than aborting sibling ablations.
+
 ---
 
 ## 5. Content-Addressed Resume, Durability & Pod Rules
@@ -249,3 +267,10 @@ Before launching ANY GPU Pod, `pytest tests/test_phase_e_contracts.py` MUST pass
 26. **`test_26_consolidation_lr_matches_gold_during_discovery_and_floors_post_freeze`:** Verifies discovery steps `1..freeze_after_step` match Gold's exact LR multiplier when `consolidation_lr_ratio=0.10`, while post-freeze steps stay floored at `0.10`.
 27. **`test_27_target_k_run_tag_isolation_prevents_baseline_clobber`:** Verifies `--target-k 8` auto-resolves to `run_tag="targetk8"`, isolates output directories & calibration JSONs, and leaves default Gold `identity_sha256` keys untouched.
 28. **`test_28_fresh_pod_mirror_restore_and_dense_kl_fails_loud_when_missing`:** Verifies fresh-pod auto-restore from `mirror_root` (rejecting incomplete mirrored units without `complete.json`) and verifies `run_dense_forward_kl` raises `FileNotFoundError` when sparse adapters are missing.
+29. **`test_29_regime_registry_extensibility_and_gold_hash_stability`:** Verifies centralized `PHASE_E_REGIME_SPECS` covers `gold`/`k2`/`hard_rft`/`opsd`/`opd`, `parse_vllm_eval_mode` parses all modes and rejects unknowns, mirror data restore and gate enforcement work for `opsd`/`opd`, and Gold `identity_sha256` stays unchanged.
+30. **`test_30_wave4_fresh_pod_controls_and_vllm_eval_mirror_restore`:** Verifies `prepare_controls_inputs` and `run_phase_e_vllm_eval._build_track_model_specs` restore `hard_rft` data, dense, sparse, and all 8 random LNM controls from an empty local disk while failing loudly if any control is absent from both local and mirror.
+31. **`test_31_behavior_analyzer_exp_c_covers_hard_rft_and_opsd`:** Verifies dynamic Exp C discovery covers `hard_rft` and `opsd` with populated `per_model` and `reset_l0_vs_lnm_rank_tests`.
+32. **`test_32_export_ablated_peft_lora_exact_equivalence_and_guards`:** Verifies `export_ablated_peft_lora` zeroes targeted `lora_B` rows (preserving `lora_A` and other rows bitwise), rejects inactive/out-of-bounds targets, and matches `FastRewireMLP` logits with targeted `z=0` (`< 1e-5` FP32, `< 5e-3` BF16).
+33. **`test_33_wave3_b1_activation_shifts_alignment_signs_and_lens_join`:** Verifies `collect_b1_activation_shifts` token alignment, signed vs unsigned write magnitudes, 10-role sums, `sign_coherence`, and J/R-Lens sign resolution.
+34. **`test_34_wave3_b2_presets_phrasing_audit_and_opsd_fallback`:** Verifies `build_b2_ablation_plan` curated groups (`gold`, `hard_rft`, `k2`), dynamic `opsd` fallback, custom `--ablate` parsing, and `compute_gsm8k_phrasing_audit` (`gold_in_final_para`).
+35. **`test_35_wave3_interrupted_stage_resume_and_identity_invalidation`:** Verifies per-unit `complete.json` sealing, fresh-pod mirror restore, and identity invalidation on changed ablated neuron hash or `max_tokens`.

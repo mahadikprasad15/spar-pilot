@@ -639,7 +639,7 @@ def _run_one_seed(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase E Stages 2B & 3B: Sparse L0 discovery (s42 & s43)")
-    ap.add_argument("--regime", choices=("gold", "k2", "hard_rft"), required=True)
+    ap.add_argument("--regime", choices=pec.PHASE_E_TRAIN_REGIMES, required=True)
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
     ap.add_argument("--data-dir", type=Path, default=Path("/root/phase-e-work/data"))
     ap.add_argument("--work-root", type=Path, default=Path("/root/phase-e-work"))
@@ -668,7 +668,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--upload-hf", action="store_true")
     args = ap.parse_args(argv)
 
-    if args.regime in ("k2", "hard_rft"):
+    if pec.get_regime_spec(args.regime)["gate_file"] is not None:
         pec.assert_regime_gate_allows_full(args.regime, args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
 
     run_tag = _resolve_sparse_run_tag(args.run_tag, args.target_k)
@@ -717,14 +717,9 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
-    resolved_data_dir = pec.resolve_regime_data_dir(args.regime, args.data_dir, args.work_root)
-    # Restore train/val data from mirror on a fresh pod if absent locally
-    if args.mirror_root is not None:
-        mirror_data_dir = (args.mirror_root / "hard_rft" / "data") if args.regime == "hard_rft" else (args.mirror_root / "data")
-        if args.regime == "hard_rft" and resolved_data_dir == args.data_dir and not (resolved_data_dir / "hard_rft_train.jsonl").exists():
-            resolved_data_dir = args.work_root / "hard_rft" / "data"
-        pec.ensure_file_present_from_mirror(resolved_data_dir / f"{args.regime}_train.jsonl", mirror_data_dir / f"{args.regime}_train.jsonl")
-        pec.ensure_file_present_from_mirror(resolved_data_dir / f"{args.regime}_val.jsonl", mirror_data_dir / f"{args.regime}_val.jsonl")
+    resolved_data_dir = pec.ensure_regime_data_files_from_mirror(
+        args.regime, args.data_dir, args.work_root, args.mirror_root, splits=("train", "val")
+    )
 
     train_path = resolved_data_dir / f"{args.regime}_train.jsonl"
     val_path = resolved_data_dir / f"{args.regime}_val.jsonl"

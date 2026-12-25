@@ -133,9 +133,57 @@ def _survivors_to_active_by_layer(survivors: Sequence[Mapping[str, Any]]) -> dic
     return {L: sorted(set(idxs)) for L, idxs in out.items()}
 
 
+def prepare_controls_inputs(
+    regime: str,
+    data_dir: Path,
+    work_root: Path,
+    mirror_root: Path | None,
+    seeds: Sequence[int],
+) -> dict[str, Any]:
+    """Restore missing dense/sparse/data inputs from ``mirror_root`` and load metadata."""
+    regime_dir = work_root / regime
+    mirror_regime = mirror_root / regime if mirror_root else None
+
+    pec.ensure_unit_present_from_mirror(
+        regime_dir / f"dense_{regime}",
+        (mirror_regime / f"dense_{regime}") if mirror_regime else None,
+        required_rel_files=("summary.json",),
+    )
+    dense_summary_path = regime_dir / f"dense_{regime}" / "summary.json"
+    if not dense_summary_path.exists():
+        raise FileNotFoundError(f"Missing dense summary for {regime}: {dense_summary_path}")
+    dense_summary = json.loads(dense_summary_path.read_text(encoding="utf-8"))
+
+    survivors_by_seed: dict[int, list[dict[str, Any]]] = {}
+    exclude_by_layer: dict[int, set[int]] = {}
+    for s in seeds:
+        pec.ensure_unit_present_from_mirror(
+            regime_dir / f"sparse_{regime}_s{s}",
+            (mirror_regime / f"sparse_{regime}_s{s}") if mirror_regime else None,
+            required_rel_files=("survivors.json",),
+        )
+        sp = regime_dir / f"sparse_{regime}_s{s}" / "survivors.json"
+        if not sp.exists():
+            raise FileNotFoundError(f"Missing sparse survivors for s{s}: {sp}")
+        surv = json.loads(sp.read_text(encoding="utf-8"))
+        survivors_by_seed[int(s)] = surv
+        for item in surv:
+            exclude_by_layer.setdefault(int(item["layer"]), set()).add(int(item["idx"]))
+
+    resolved_data_dir = pec.ensure_regime_data_files_from_mirror(
+        regime, data_dir, work_root, mirror_root, splits=("train", "val")
+    )
+    return {
+        "resolved_data_dir": resolved_data_dir,
+        "dense_summary": dense_summary,
+        "survivors_by_seed": survivors_by_seed,
+        "exclude_by_layer": exclude_by_layer,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase E Stages 2C & 3C: Reset-L0 (2) + Random LNM (8)")
-    ap.add_argument("--regime", choices=("gold", "k2", "hard_rft"), required=True)
+    ap.add_argument("--regime", choices=pec.PHASE_E_TRAIN_REGIMES, required=True)
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
     ap.add_argument("--data-dir", type=Path, default=Path("/root/phase-e-work/data"))
     ap.add_argument("--work-root", type=Path, default=Path("/root/phase-e-work"))
@@ -155,26 +203,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--upload-hf", action="store_true")
     args = ap.parse_args(argv)
 
-    if args.regime in ("k2", "hard_rft"):
+    if pec.get_regime_spec(args.regime)["gate_file"] is not None:
         pec.assert_regime_gate_allows_full(args.regime, args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
 
     regime_dir = args.work_root / args.regime
     mirror_regime = args.mirror_root / args.regime if args.mirror_root else None
 
-    dense_summary = json.loads((regime_dir / f"dense_{args.regime}" / "summary.json").read_text(encoding="utf-8"))
+    inputs = prepare_controls_inputs(args.regime, args.data_dir, args.work_root, args.mirror_root, args.seeds)
+    dense_summary = inputs["dense_summary"]
     base_val_ce = float(dense_summary["val_ce_base"])
     dense_delta_ce = float(dense_summary["delta_ce_dense"])
-
-    survivors_by_seed: dict[int, list[dict[str, Any]]] = {}
-    exclude_by_layer: dict[int, set[int]] = {}
-    for s in args.seeds:
-        sp = regime_dir / f"sparse_{args.regime}_s{s}" / "survivors.json"
-        if not sp.exists():
-            raise FileNotFoundError(f"Missing sparse survivors for s{s}: {sp}")
-        surv = json.loads(sp.read_text(encoding="utf-8"))
-        survivors_by_seed[s] = surv
-        for item in surv:
-            exclude_by_layer.setdefault(int(item["layer"]), set()).add(int(item["idx"]))
+    survivors_by_seed = inputs["survivors_by_seed"]
+    exclude_by_layer = inputs["exclude_by_layer"]
+    resolved_data_dir = inputs["resolved_data_dir"]
 
     ref_seed = args.seeds[0]
     ref_survivors = survivors_by_seed[ref_seed]
@@ -183,8 +224,8 @@ def main(argv: list[str] | None = None) -> int:
         if max(nz_a, nz_b) > 2 * max(min(nz_a, nz_b), 1):
             print(f"[WARN] s{args.seeds[0]} (nz={nz_a}) and s{args.seeds[1]} (nz={nz_b}) differ by >2x", flush=True)
 
-    train_path = args.data_dir / f"{args.regime}_train.jsonl"
-    val_path = args.data_dir / f"{args.regime}_val.jsonl"
+    train_path = resolved_data_dir / f"{args.regime}_train.jsonl"
+    val_path = resolved_data_dir / f"{args.regime}_val.jsonl"
     train_items = pdc.load_items_or_sequences(train_path)
     val_items = pdc.load_items_or_sequences(val_path)
     train_sha = pec.file_sha256(train_path)

@@ -44,6 +44,7 @@ def _build_track_model_specs(
     sparse_only: bool = False,
     scout_mode: bool = False,
     expected_n_random: int = 8,
+    mirror_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     if scout_mode:
         return [
@@ -95,9 +96,16 @@ def _build_track_model_specs(
             "kind": "reset_l0",
         })
     # P2-3 fix: require ALL expected_n_random draws (never silently skip missing draws!)
+    # Restore missing control LoRA exports from mirror_root on fresh Pods before checking.
     missing_rand: list[str] = []
     for m in range(int(expected_n_random)):
         d = cdir / f"{regime}_layer_norm_matched_m{m}"
+        if not (d / "lora_export" / "adapter_model.safetensors").exists() and mirror_root is not None:
+            pec.ensure_unit_present_from_mirror(
+                d,
+                mirror_root / regime / "controls" / d.name,
+                required_rel_files=("lora_export/adapter_model.safetensors",),
+            )
         if not (d / "lora_export" / "adapter_model.safetensors").exists():
             missing_rand.append(str(d))
         else:
@@ -390,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase E vLLM BF16 LoRA Evaluator, Parity Gate, Scout & Track 2 Gate")
     ap.add_argument(
         "--mode",
-        choices=("scout", "hard_rft_gate", "hard_rft_sparse", "hard_rft_full", "gold_sparse", "gold", "k2_gate", "k2_sparse", "k2_full", "parity_gate"),
+        choices=pec.PHASE_E_VLLM_EVAL_MODES,
         required=True,
     )
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
@@ -407,10 +415,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--upload-hf", action="store_true")
     args = ap.parse_args(argv)
 
-    if args.mode in ("k2_sparse", "k2_full"):
-        pec.assert_regime_gate_allows_full("k2", args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
-    elif args.mode in ("hard_rft_sparse", "hard_rft_full"):
-        pec.assert_regime_gate_allows_full("hard_rft", args.work_root, args.mirror_root, override_gate=args.override_k2_gate)
+    mode_info = pec.parse_vllm_eval_mode(args.mode)
+    if mode_info["requires_gate_check"]:
+        pec.assert_regime_gate_allows_full(
+            mode_info["regime"], args.work_root, args.mirror_root, override_gate=args.override_k2_gate
+        )
 
     gsm8k_path = args.data_dir / "gsm8k_test1319.jsonl"
     math500_path = args.data_dir / "math500_test.jsonl"
@@ -423,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
     gsm8k_sha = pec.file_sha256(gsm8k_path)
     math500_sha = pec.file_sha256(math500_path) if math500_items else None
 
-    if args.mode == "parity_gate":
+    if mode_info["is_parity_gate"]:
         _run_pytorch_vs_vllm_parity_gate(
             model_dir=args.model_dir,
             work_root=args.work_root,
@@ -435,18 +444,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    regime = (
-        "scout"
-        if args.mode == "scout"
-        else ("hard_rft" if args.mode in ("hard_rft_gate", "hard_rft_sparse", "hard_rft_full") else ("gold" if args.mode in ("gold", "gold_sparse") else "k2"))
-    )
+    regime = mode_info["regime"]
     specs = _build_track_model_specs(
         regime,
         args.work_root,
-        gate_only=(args.mode in ("k2_gate", "hard_rft_gate")),
-        sparse_only=(args.mode in ("gold_sparse", "k2_sparse", "hard_rft_sparse")),
-        scout_mode=(args.mode == "scout"),
+        gate_only=mode_info["gate_only"],
+        sparse_only=mode_info["sparse_only"],
+        scout_mode=mode_info["scout_mode"],
         expected_n_random=args.expected_n_random,
+        mirror_root=args.mirror_root,
     )
 
     # Restore missing LoRA units from mirror on a fresh pod before verifying every expected LoRA directory
@@ -644,9 +650,9 @@ def main(argv: list[str] | None = None) -> int:
         if math500_summaries:
             pec.upload_folder_to_hf(math_root, path_in_repo=f"{pec.HF_BACKUP_PREFIX}/{regime}/eval_math500")
 
-    # Track 2 / Hard-RFT Go/No-Go Gate (SPEC.md §4.5)
-    if args.mode in ("k2_gate", "hard_rft_gate", "scout"):
-        dense_key = "dense_hard_rft" if args.mode == "hard_rft_gate" else "dense_k2"
+    # Track 2 / gated regime Go/No-Go Gate (SPEC.md §4.5)
+    if mode_info["gate_only"] or mode_info["scout_mode"]:
+        dense_key = "dense_k2" if mode_info["scout_mode"] else f"dense_{regime}"
         base_rows = pdc.load_items_or_sequences(eval_root / "base" / "responses.jsonl")
         dense_rows = pdc.load_items_or_sequences(eval_root / dense_key / "responses.jsonl")
         b_map = {r["id"]: int(bool(r["true_math_correct"])) for r in base_rows}
@@ -659,15 +665,15 @@ def main(argv: list[str] | None = None) -> int:
             gate["math500_delta_pp"] = round(
                 100.0 * (math500_summaries[dense_key]["acc"] - math500_summaries["base"]["acc"]), 2
             )
-        gate_subdir = "hard_rft" if args.mode == "hard_rft_gate" else "k2"
-        gate_fname = "hard_rft_gate.json" if args.mode == "hard_rft_gate" else "track2_gate.json"
+        gate_subdir = "k2" if mode_info["scout_mode"] else regime
+        gate_fname = "track2_gate.json" if mode_info["scout_mode"] else str(pec.get_regime_spec(regime)["gate_file"])
         gate_path = args.work_root / gate_subdir / gate_fname
         pdc.write_json_atomic(gate_path, gate)
         if args.mirror_root:
             pec.mirror_file_bytes(gate_path, args.mirror_root / gate_subdir / gate_fname)
-        if args.upload_hf and args.mode == "hard_rft_gate":
+        if args.upload_hf and not mode_info["scout_mode"]:
             pec.upload_file_to_hf(gate_path, path_in_repo=f"{pec.HF_BACKUP_PREFIX}/{gate_subdir}/{gate_fname}")
-        if args.mode == "scout":
+        if mode_info["scout_mode"]:
             gold_rows = pdc.load_items_or_sequences(eval_root / "dense_gold" / "responses.jsonl")
             g_map = {r["id"]: int(bool(r["true_math_correct"])) for r in gold_rows}
             gold_gate = pec.evaluate_track2_gate([b_map[q] for q in qids], [g_map[q] for q in qids])
@@ -692,7 +698,7 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
             return 0
-        banner_title = "HARD-RFT (G=8) GATE" if args.mode == "hard_rft_gate" else "TRACK 2 k=2 GATE"
+        banner_title = f"{regime.upper()} GATE"
         print(
             "\n================================================================\n"
             f"[{banner_title}] decision={gate['decision']} | "

@@ -88,6 +88,105 @@ REF_GOLD_LAMBDA = 6.0e-4
 FAST_REWIRE_PARTS: tuple[str, ...] = ("gate", "up")
 FAST_REWIRE_TAG = "rewire_"
 
+# ==============================================================================
+# 1b. Centralized Regime Registry (extensible to opsd / opd with zero script edits)
+# ==============================================================================
+
+PHASE_E_REGIME_SPECS: dict[str, dict[str, Any]] = {
+    "gold": {
+        "data_subdir": "data",
+        "gate_file": None,
+        "eval_modes": ("gold_sparse", "gold"),
+    },
+    "k2": {
+        "data_subdir": "data",
+        "gate_file": "track2_gate.json",
+        "eval_modes": ("k2_gate", "k2_sparse", "k2_full"),
+    },
+    "hard_rft": {
+        "data_subdir": "hard_rft/data",
+        "gate_file": "hard_rft_gate.json",
+        "eval_modes": ("hard_rft_gate", "hard_rft_sparse", "hard_rft_full"),
+    },
+    "opsd": {
+        "data_subdir": "opsd/data",
+        "gate_file": "opsd_gate.json",
+        "eval_modes": ("opsd_gate", "opsd_sparse", "opsd_full"),
+    },
+    "opd": {
+        "data_subdir": "opd/data",
+        "gate_file": "opd_gate.json",
+        "eval_modes": ("opd_gate", "opd_sparse", "opd_full"),
+    },
+}
+
+PHASE_E_TRAIN_REGIMES: tuple[str, ...] = tuple(PHASE_E_REGIME_SPECS.keys())
+PHASE_E_ANALYZE_REGIMES: tuple[str, ...] = ("scout",) + PHASE_E_TRAIN_REGIMES
+PHASE_E_VLLM_EVAL_MODES: tuple[str, ...] = ("scout", "parity_gate") + tuple(
+    m for spec in PHASE_E_REGIME_SPECS.values() for m in spec["eval_modes"]
+)
+
+
+def get_regime_spec(regime: str) -> dict[str, Any]:
+    """Return registry metadata for ``regime``, raising ``ValueError`` if unknown."""
+    key = str(regime)
+    if key not in PHASE_E_REGIME_SPECS:
+        raise ValueError(
+            f"Unknown Phase E regime {regime!r}; expected one of {PHASE_E_TRAIN_REGIMES}"
+        )
+    return dict(PHASE_E_REGIME_SPECS[key])
+
+
+def regime_data_subdir(regime: str) -> str:
+    """Return relative data subdir under ``work_root`` / ``mirror_root`` for ``regime``."""
+    return str(get_regime_spec(regime)["data_subdir"])
+
+
+def parse_vllm_eval_mode(mode: str) -> dict[str, Any]:
+    """Parse any Phase E vLLM eval ``--mode`` string into structured metadata."""
+    key = str(mode)
+    if key == "scout":
+        return {
+            "mode": key,
+            "regime": "scout",
+            "gate_only": False,
+            "sparse_only": False,
+            "scout_mode": True,
+            "is_parity_gate": False,
+            "requires_gate_check": False,
+            "gate_file": None,
+        }
+    if key == "parity_gate":
+        return {
+            "mode": key,
+            "regime": "gold",
+            "gate_only": False,
+            "sparse_only": False,
+            "scout_mode": False,
+            "is_parity_gate": True,
+            "requires_gate_check": False,
+            "gate_file": None,
+        }
+    for reg, spec in PHASE_E_REGIME_SPECS.items():
+        if key not in spec["eval_modes"]:
+            continue
+        gate_file = spec["gate_file"]
+        gate_only = key == f"{reg}_gate"
+        sparse_only = key == f"{reg}_sparse"
+        return {
+            "mode": key,
+            "regime": reg,
+            "gate_only": gate_only,
+            "sparse_only": sparse_only,
+            "scout_mode": False,
+            "is_parity_gate": False,
+            "requires_gate_check": bool(gate_file is not None and not gate_only),
+            "gate_file": gate_file,
+        }
+    raise ValueError(
+        f"Unknown Phase E vLLM eval mode {mode!r}; expected one of {PHASE_E_VLLM_EVAL_MODES}"
+    )
+
 
 # ==============================================================================
 # 2. Deterministic Train/Val Split & Leakage Guard (SPEC.md §1.1)
@@ -1045,6 +1144,178 @@ def assert_track2_gate_allows_full(
     )
 
 
+def gold_in_final_paragraph(text: str, gold: str) -> bool:
+    """Check whether the gold numeric value appears anywhere in the final non-empty paragraph."""
+    gold_frac = pdc.parse_gold_fraction(gold)
+    return _gold_in_final_paragraph(str(text), gold_frac)
+
+
+def compute_gsm8k_phrasing_audit(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Audit GSM8K responses for True-Math accuracy vs ``gold_in_final_para`` phrasing placement."""
+    n = len(records)
+    if n == 0:
+        return {
+            "n": 0,
+            "tm_correct": 0,
+            "tm_acc": 0.0,
+            "gold_in_final_para_correct": 0,
+            "gold_in_final_para_acc": 0.0,
+            "wrong_with_gold_in_final_para_count": 0,
+            "wrong_with_gold_in_final_para_pct": 0.0,
+            "phrasing_gap_pp": 0.0,
+            "per_item_gold_in_final_para": {},
+        }
+
+    tm_ok_count = 0
+    para_ok_count = 0
+    wrong_para_count = 0
+    per_item_para: dict[str, bool] = {}
+
+    for idx, rec in enumerate(records):
+        gold = str(rec.get("gold", ""))
+        text = str(rec.get("text", "") or "")
+        capped = bool(rec.get("capped", False))
+        if "true_math_correct" in rec and rec["true_math_correct"] is not None:
+            tm_ok = bool(rec["true_math_correct"])
+        else:
+            if capped or not text.strip():
+                tm_ok = False
+            else:
+                gold_frac = pdc.parse_gold_fraction(gold)
+                tm = pdc.extract_true_math_last_number(text, capped=False)
+                tm_ok = bool(tm["status"] == "valid" and tm["extracted"] == gold_frac)
+
+        has_gold_in_para = False if (capped or not text.strip()) else gold_in_final_paragraph(text, gold)
+        para_ok = bool(tm_ok or has_gold_in_para)
+
+        tm_ok_count += int(tm_ok)
+        para_ok_count += int(para_ok)
+        if not tm_ok and has_gold_in_para:
+            wrong_para_count += 1
+        item_id = rec.get("id")
+        if item_id is not None:
+            per_item_para[str(item_id)] = bool(para_ok)
+        else:
+            per_item_para[str(idx)] = bool(para_ok)
+
+    tm_acc = tm_ok_count / float(n)
+    para_acc = para_ok_count / float(n)
+    return {
+        "n": int(n),
+        "tm_correct": int(tm_ok_count),
+        "tm_acc": round(tm_acc, 6),
+        "gold_in_final_para_correct": int(para_ok_count),
+        "gold_in_final_para_acc": round(para_acc, 6),
+        "wrong_with_gold_in_final_para_count": int(wrong_para_count),
+        "wrong_with_gold_in_final_para_pct": round(100.0 * (wrong_para_count / float(n)), 4),
+        "phrasing_gap_pp": round(100.0 * (para_acc - tm_acc), 4),
+        "per_item_gold_in_final_para": per_item_para,
+    }
+
+
+def export_ablated_peft_lora(
+    source_lora_dir: str | Path,
+    out_dir: str | Path,
+    ablate_neurons: Sequence[tuple[int, int]],
+    *,
+    strict_active: bool = True,
+) -> dict[str, Any]:
+    """Export an exact Rank-1 PEFT LoRA with targeted ``(layer, neuron_idx)`` rows in ``lora_B``
+    zeroed for both ``gate_proj`` and ``up_proj`` without modifying ``lora_A`` or any other row.
+    """
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    src = Path(source_lora_dir)
+    out = Path(out_dir)
+    weights_src = src / "adapter_model.safetensors"
+    cfg_src = src / "adapter_config.json"
+    if not weights_src.is_file() or not cfg_src.is_file():
+        raise FileNotFoundError(f"Source LoRA adapter incomplete under {src}")
+
+    src_sha = file_sha256(weights_src)
+    adapter_cfg = json.loads(cfg_src.read_text(encoding="utf-8"))
+    raw_tensors = load_file(str(weights_src))
+    tensors = {k: v.detach().float().clone().contiguous() for k, v in raw_tensors.items()}
+
+    nnz_before = sum(int(torch.count_nonzero(v).item()) for k, v in tensors.items() if ".lora_B." in k)
+    targets = sorted({(int(L), int(idx)) for L, idx in ablate_neurons})
+
+    rows_zeroed_gate = 0
+    rows_zeroed_up = 0
+    already_zero_targets: list[list[int]] = []
+
+    for L, idx in targets:
+        k_gate = f"base_model.model.model.layers.{L}.mlp.gate_proj.lora_B.weight"
+        k_up = f"base_model.model.model.layers.{L}.mlp.up_proj.lora_B.weight"
+        if k_gate not in tensors:
+            raise KeyError(f"Missing {k_gate} in {weights_src}")
+        if k_up not in tensors:
+            raise KeyError(f"Missing {k_up} in {weights_src}")
+
+        g_b = tensors[k_gate]
+        u_b = tensors[k_up]
+        if idx < 0 or idx >= g_b.shape[0] or idx >= u_b.shape[0]:
+            raise IndexError(
+                f"Neuron index out of bounds for L{L} #{idx} (gate rows={g_b.shape[0]}, up rows={u_b.shape[0]})"
+            )
+
+        g_nonzero = bool(torch.count_nonzero(g_b[idx]).item() > 0)
+        u_nonzero = bool(torch.count_nonzero(u_b[idx]).item() > 0)
+        if not g_nonzero and not u_nonzero:
+            already_zero_targets.append([L, idx])
+            if strict_active:
+                raise ValueError(
+                    f"Refusing to ablate inactive neuron L{L} #{idx} (both gate_proj and up_proj lora_B rows are already zero)"
+                )
+
+        if g_nonzero:
+            rows_zeroed_gate += 1
+        if u_nonzero:
+            rows_zeroed_up += 1
+        g_b[idx, :] = 0.0
+        u_b[idx, :] = 0.0
+
+    # Verify every targeted row is exact zero
+    for L, idx in targets:
+        for part in ("gate_proj", "up_proj"):
+            key = f"base_model.model.model.layers.{L}.mlp.{part}.lora_B.weight"
+            if int(torch.count_nonzero(tensors[key][idx]).item()) != 0:
+                raise AssertionError(f"Ablated row {key}[{idx}] is not exact zero")
+
+    nnz_after = sum(int(torch.count_nonzero(v).item()) for k, v in tensors.items() if ".lora_B." in k)
+    if nnz_after > nnz_before:
+        raise AssertionError(f"nnz_after ({nnz_after}) exceeded nnz_before ({nnz_before})")
+
+    out.mkdir(parents=True, exist_ok=True)
+    weights_out = out / "adapter_model.safetensors"
+    save_file(tensors, str(weights_out))
+    pdc.write_json_atomic(out / "adapter_config.json", adapter_cfg)
+    manifest = {
+        "source_lora_dir": str(src),
+        "source_lora_sha256": src_sha,
+        "ablated_lora_sha256": file_sha256(weights_out),
+        "ablated_neurons": [[L, idx] for L, idx in targets],
+        "n_ablated_neurons": len(targets),
+        "nnz_before": int(nnz_before),
+        "nnz_after": int(nnz_after),
+        "rows_zeroed_gate": int(rows_zeroed_gate),
+        "rows_zeroed_up": int(rows_zeroed_up),
+        "already_zero_targets": already_zero_targets,
+    }
+    pdc.write_json_atomic(out / "ablation_manifest.json", manifest)
+    return manifest
+
+
+def exact_mcnemar_two_sided(b_fixes: int, c_regs: int) -> float:
+    """Exact two-sided binomial McNemar p-value."""
+    total = int(b_fixes) + int(c_regs)
+    if total == 0:
+        return 1.0
+    p_one = exact_mcnemar_greater(max(int(b_fixes), int(c_regs)), min(int(b_fixes), int(c_regs)))
+    return float(min(1.0, 2.0 * p_one))
+
+
 def exact_mcnemar_greater(b_fixes: int, c_regs: int) -> float:
     """Exact one-sided binomial McNemar p-value P(Bin(b+c, 0.5) >= b)."""
     n = int(b_fixes) + int(c_regs)
@@ -1114,16 +1385,14 @@ def assert_regime_gate_allows_full(
     *,
     override_gate: bool = False,
 ) -> dict[str, Any]:
-    """Enforce Go/No-Go gate for gated regimes (``k2`` or ``hard_rft``) before full sparse/control runs."""
-    if regime == "k2":
-        sub, fname = "k2", "track2_gate.json"
-    elif regime == "hard_rft":
-        sub, fname = "hard_rft", "hard_rft_gate.json"
-    else:
+    """Enforce Go/No-Go gate for gated regimes (from ``PHASE_E_REGIME_SPECS``) before full runs."""
+    spec = PHASE_E_REGIME_SPECS.get(str(regime))
+    fname = spec.get("gate_file") if spec is not None else None
+    if fname is None:
         return {"decision": "UNCONDITIONAL"}
-    candidates = [Path(work_root) / sub / fname]
+    candidates = [Path(work_root) / str(regime) / str(fname)]
     if mirror_root is not None:
-        candidates.append(Path(mirror_root) / sub / fname)
+        candidates.append(Path(mirror_root) / str(regime) / str(fname))
     gate_path = next((p for p in candidates if p.is_file()), None)
     if gate_path is None:
         if override_gate:
@@ -1691,18 +1960,48 @@ def ensure_unit_present_from_mirror(
 def resolve_regime_data_dir(regime: str, data_dir: str | Path, work_root: str | Path) -> Path:
     """Resolve the directory holding ``{regime}_train.jsonl`` / ``{regime}_val.jsonl``.
 
-    Falls back to ``{work_root}/hard_rft/data`` for ``hard_rft`` when the default ``data_dir``
-    does not contain those files; otherwise returns ``Path(data_dir)`` unchanged so missing
-    files still fail loudly with ``FileNotFoundError``.
+    Uses ``PHASE_E_REGIME_SPECS[regime]["data_subdir"]`` instead of hardcoding regime names.
+    If that subdir is not ``"data"`` and neither split exists in ``data_dir``, falls back to
+    ``{work_root}/{data_subdir}`` when it exists; otherwise returns ``Path(data_dir)``.
     """
     d_path = Path(data_dir)
     if (d_path / f"{regime}_train.jsonl").exists() or (d_path / f"{regime}_val.jsonl").exists():
         return d_path
-    if regime == "hard_rft":
-        alt = Path(work_root) / "hard_rft" / "data"
+    sub = regime_data_subdir(regime) if str(regime) in PHASE_E_REGIME_SPECS else "data"
+    if sub != "data":
+        alt = Path(work_root) / sub
         if alt.is_dir():
             return alt
     return d_path
+
+
+def ensure_regime_data_files_from_mirror(
+    regime: str,
+    data_dir: str | Path,
+    work_root: str | Path,
+    mirror_root: str | Path | None,
+    *,
+    splits: Sequence[str] = ("train", "val"),
+) -> Path:
+    """Resolve ``regime``'s data directory and restore missing ``{regime}_{split}.jsonl`` files
+    from ``mirror_root`` on fresh Pods using ``PHASE_E_REGIME_SPECS``.
+    """
+    resolved = resolve_regime_data_dir(regime, data_dir, work_root)
+    if mirror_root is not None:
+        sub = regime_data_subdir(regime) if str(regime) in PHASE_E_REGIME_SPECS else "data"
+        m_data_dir = Path(mirror_root) / sub
+        if (
+            sub != "data"
+            and resolved == Path(data_dir)
+            and not any((resolved / f"{regime}_{sp}.jsonl").exists() for sp in splits)
+        ):
+            resolved = Path(work_root) / sub
+        for sp in splits:
+            ensure_file_present_from_mirror(
+                resolved / f"{regime}_{sp}.jsonl",
+                m_data_dir / f"{regime}_{sp}.jsonl",
+            )
+    return resolved
 
 
 def _parse_num_float(s: str | None) -> float | None:

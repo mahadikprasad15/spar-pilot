@@ -12,6 +12,8 @@ SKIP_MATH500=""
 SKIP_PARITY=""
 MAX_PROJ_HRS=""
 OVERRIDE_HR_GATE=""
+CAUSAL_REGIME=""
+CAUSAL_STAGES="b1,b2"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -21,12 +23,14 @@ while [[ $# -gt 0 ]]; do
     --skip-parity) SKIP_PARITY="1"; shift ;;
     --override-hard-rft-gate) OVERRIDE_HR_GATE="--override-k2-gate"; shift ;;
     --max-projected-hours) MAX_PROJ_HRS="--max-projected-hours $2"; shift 2 ;;
+    --regime) CAUSAL_REGIME="$2"; shift 2 ;;
+    --causal-stages) CAUSAL_STAGES="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
 if [[ -z "$TRACK" ]]; then
-  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|gold|k2_gate|k2_full> [--upload-hf] [--skip-math500] [--override-hard-rft-gate]" >&2
+  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|wave3_causal|wave4_gold_controls|wave4_hard_rft_controls|wave4_k2_controls|gold|k2_gate|k2_full> [--regime <reg>] [--causal-stages b1,b2] [--upload-hf] [--skip-math500] [--override-hard-rft-gate]" >&2
   exit 2
 fi
 
@@ -177,8 +181,53 @@ case "$TRACK" in
       python3 -u scripts/run_phase_e_analyze.py --regime k2 --only ce_decomp,dense_kl,behavior,lenses $UPLOAD_HF || exit $?
     ;;
 
+  wave3_causal)
+    if [[ -n "$CAUSAL_REGIME" ]]; then
+      REGIME_LIST=("$CAUSAL_REGIME")
+    else
+      REGIME_LIST=("gold" "hard_rft" "k2")
+    fi
+    for reg in "${REGIME_LIST[@]}"; do
+      GATE_FLAG=""
+      if [[ "$reg" == "k2" ]]; then
+        GATE_FLAG="--override-k2-gate"
+      elif [[ "$reg" == "hard_rft" ]]; then
+        GATE_FLAG="$OVERRIDE_HR_GATE"
+      fi
+      run_step "Wave 3 (${reg}): B1 Activation Shifts + B2 Surgical Causal Ablations (stages=${CAUSAL_STAGES})" \
+        python3 -u scripts/run_phase_e_causal_ablation.py --regime "$reg" --stages "$CAUSAL_STAGES" $GATE_FLAG $SKIP_MATH500 $UPLOAD_HF || exit $?
+    done
+    ;;
+
+  wave4_gold_controls)
+    run_step "Wave 4 Gold (1/3): Matched Controls (2 Reset-L0 + 8 Random LNM)" \
+      python3 -u scripts/run_phase_e_train_controls.py --regime gold $MAX_PROJ_HRS $UPLOAD_HF || exit $?
+    run_step "Wave 4 Gold (2/3): Full Single-BOS vLLM Eval (test-1319 + MATH-500)" \
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode gold $SKIP_MATH500 $UPLOAD_HF || exit $?
+    run_step "Wave 4 Gold (3/3): Full Analysis (ce_decomp + dense_kl + behavior + lenses)" \
+      python3 -u scripts/run_phase_e_analyze.py --regime gold --only ce_decomp,dense_kl,behavior,lenses $UPLOAD_HF || exit $?
+    ;;
+
+  wave4_hard_rft_controls)
+    run_step "Wave 4 Hard-RFT (1/3): Matched Controls (2 Reset-L0 + 8 Random LNM)" \
+      python3 -u scripts/run_phase_e_train_controls.py --regime hard_rft $OVERRIDE_HR_GATE $MAX_PROJ_HRS $UPLOAD_HF || exit $?
+    run_step "Wave 4 Hard-RFT (2/3): Full Single-BOS vLLM Eval (test-1319 + MATH-500)" \
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode hard_rft_full $OVERRIDE_HR_GATE $SKIP_MATH500 $UPLOAD_HF || exit $?
+    run_step "Wave 4 Hard-RFT (3/3): Full Analysis (ce_decomp + dense_kl + behavior + lenses)" \
+      python3 -u scripts/run_phase_e_analyze.py --regime hard_rft --only ce_decomp,dense_kl,behavior,lenses $UPLOAD_HF || exit $?
+    ;;
+
+  wave4_k2_controls)
+    run_step "Wave 4 k=2 (1/3): Matched Controls (2 Reset-L0 + 8 Random LNM)" \
+      python3 -u scripts/run_phase_e_train_controls.py --regime k2 --override-k2-gate $MAX_PROJ_HRS $UPLOAD_HF || exit $?
+    run_step "Wave 4 k=2 (2/3): Full Single-BOS vLLM Eval (test-1319 + MATH-500)" \
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode k2_full --override-k2-gate $SKIP_MATH500 $UPLOAD_HF || exit $?
+    run_step "Wave 4 k=2 (3/3): Full Analysis (ce_decomp + dense_kl + behavior + lenses)" \
+      python3 -u scripts/run_phase_e_analyze.py --regime k2 --only ce_decomp,dense_kl,behavior,lenses $UPLOAD_HF || exit $?
+    ;;
+
   *)
-    echo "Invalid --track '$TRACK' (expected prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|gold|k2_gate|k2_full)" >&2
+    echo "Invalid --track '$TRACK' (expected prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|wave3_causal|wave4_gold_controls|wave4_hard_rft_controls|wave4_k2_controls|gold|k2_gate|k2_full)" >&2
     exit 2
     ;;
 esac

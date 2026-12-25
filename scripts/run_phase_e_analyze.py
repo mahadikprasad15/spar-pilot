@@ -76,10 +76,11 @@ def _restore_regime_artifacts_from_mirror(
     rdir = work_root / regime
     mrdir = mirror_root / regime
     if need_val:
-        m_data_dir = (mirror_root / "hard_rft" / "data") if regime == "hard_rft" else (mirror_root / "data")
-        if regime == "hard_rft" and resolved_data_dir == data_dir and not (resolved_data_dir / "hard_rft_val.jsonl").exists():
-            resolved_data_dir = work_root / "hard_rft" / "data"
-        pec.ensure_file_present_from_mirror(resolved_data_dir / f"{regime}_val.jsonl", m_data_dir / f"{regime}_val.jsonl")
+        resolved_data_dir = pec.ensure_regime_data_files_from_mirror(
+            regime, data_dir, work_root, mirror_root, splits=("val",)
+        )
+    else:
+        resolved_data_dir = pec.resolve_regime_data_dir(regime, data_dir, work_root)
 
     if need_dense:
         pec.ensure_unit_present_from_mirror(
@@ -795,7 +796,7 @@ def run_lens_and_subspace_audit(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase E Analysis Suite: val473 CE decomp + CPU Exp A/B/C + J/R-Lens Audit")
-    ap.add_argument("--regime", choices=("scout", "gold", "k2", "hard_rft"), required=True)
+    ap.add_argument("--regime", choices=pec.PHASE_E_ANALYZE_REGIMES, required=True)
     ap.add_argument("--only", default="ce_decomp,behavior,lenses", help="Comma-separated stages: ce_decomp,dense_kl,behavior,lenses")
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
     ap.add_argument("--lens-dir", type=Path, default=Path("/root/lenses"))

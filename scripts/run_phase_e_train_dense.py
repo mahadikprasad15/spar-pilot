@@ -167,7 +167,7 @@ def run_dense_training_loop(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Phase E Stages 2A & 3A: Dense Rank-1 LoRA training")
-    ap.add_argument("--regime", choices=("gold", "k2", "hard_rft"), required=True)
+    ap.add_argument("--regime", choices=pec.PHASE_E_TRAIN_REGIMES, required=True)
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
     ap.add_argument("--data-dir", type=Path, default=Path("/root/phase-e-work/data"))
     ap.add_argument("--out-dir", type=Path, default=None)
@@ -187,8 +187,9 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.out_dir or Path(f"/root/phase-e-work/{args.regime}/dense_{args.regime}")
     mirror_dir = args.mirror_dir or Path(f"/workspace/neuron-audit/c-attribution/phase-e/{args.regime}/dense_{args.regime}")
 
-    train_path = args.data_dir / f"{args.regime}_train.jsonl"
-    val_path = args.data_dir / f"{args.regime}_val.jsonl"
+    resolved_data_dir = pec.resolve_regime_data_dir(args.regime, args.data_dir, out_dir.parent.parent)
+    train_path = resolved_data_dir / f"{args.regime}_train.jsonl"
+    val_path = resolved_data_dir / f"{args.regime}_val.jsonl"
     train_items = pdc.load_items_or_sequences(train_path)
     val_items = pdc.load_items_or_sequences(val_path)
 

@@ -806,9 +806,12 @@ def main() -> int:
 
     # Experiment C: Learned (Reset-L0) vs Random (LNM / LM) behavioral fidelity to Dense (+ GRPO single-pair)
     exp_c: dict[str, Any] = {}
-    for regime, dense_name in (("k2", "dense_k2"), ("gold", "dense_gold")):
-        if dense_name not in records:
-            continue
+    detected_regimes = [
+        (name[len("dense_"):], name)
+        for name in sorted(records)
+        if name.startswith("dense_") and name != "dense_offgrpo"
+    ]
+    for regime, dense_name in detected_regimes:
         r_names = sorted(n for n in records if n.startswith(f"{regime}_reset_l0_"))
         lnm_names = sorted(n for n in records if n.startswith(f"{regime}_layer_norm_matched_m"))
         lm_names = sorted(n for n in records if n.startswith(f"{regime}_layer_matched_m"))

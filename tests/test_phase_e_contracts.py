@@ -1357,6 +1357,434 @@ class TestPhaseEContracts(unittest.TestCase):
                     mirror_root=mirror_work,
                 )
 
+    def test_29_regime_registry_extensibility_and_gold_hash_stability(self):
+        # Registry covers all 3 active regimes + future opsd / opd cleanly
+        self.assertEqual(pec.PHASE_E_TRAIN_REGIMES, ("gold", "k2", "hard_rft", "opsd", "opd"))
+        self.assertEqual(pec.PHASE_E_ANALYZE_REGIMES, ("scout", "gold", "k2", "hard_rft", "opsd", "opd"))
+        for mode in ("gold", "gold_sparse", "k2_gate", "k2_sparse", "k2_full", "hard_rft_gate", "hard_rft_sparse", "hard_rft_full", "opsd_gate", "opsd_sparse", "opsd_full", "opd_full"):
+            self.assertIn(mode, pec.PHASE_E_VLLM_EVAL_MODES)
+
+        m_opsd = pec.parse_vllm_eval_mode("opsd_full")
+        self.assertEqual(m_opsd["regime"], "opsd")
+        self.assertFalse(m_opsd["gate_only"])
+        self.assertFalse(m_opsd["sparse_only"])
+        self.assertTrue(m_opsd["requires_gate_check"])
+        self.assertEqual(m_opsd["gate_file"], "opsd_gate.json")
+
+        m_opd_gate = pec.parse_vllm_eval_mode("opd_gate")
+        self.assertTrue(m_opd_gate["gate_only"])
+        self.assertFalse(m_opd_gate["requires_gate_check"])
+
+        m_gold = pec.parse_vllm_eval_mode("gold")
+        self.assertEqual(m_gold["regime"], "gold")
+        self.assertFalse(m_gold["requires_gate_check"])
+
+        with self.assertRaises(ValueError):
+            pec.parse_vllm_eval_mode("nonexistent_mode")
+        with self.assertRaises(ValueError):
+            pec.get_regime_spec("nonexistent_regime")
+
+        # Empty local disk mirror restore for hard_rft, opsd, opd
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_work = root / "local"
+            mirror_work = root / "mirror"
+            local_data = local_work / "data"
+            for reg in ("hard_rft", "opsd", "opd"):
+                sub = pec.regime_data_subdir(reg)
+                m_dir = mirror_work / sub
+                m_dir.mkdir(parents=True, exist_ok=True)
+                (m_dir / f"{reg}_train.jsonl").write_text('{"id":"t0"}\n')
+                (m_dir / f"{reg}_val.jsonl").write_text('{"id":"v0"}\n')
+                resolved = pec.ensure_regime_data_files_from_mirror(reg, local_data, local_work, mirror_work, splits=("train", "val"))
+                self.assertEqual(resolved, local_work / sub)
+                self.assertTrue((resolved / f"{reg}_train.jsonl").is_file())
+                self.assertTrue((resolved / f"{reg}_val.jsonl").is_file())
+
+            # Gate enforcement works for future opsd / opd without script edits
+            with self.assertRaises(RuntimeError):
+                pec.assert_regime_gate_allows_full("opsd", local_work, mirror_work)
+            (mirror_work / "opsd").mkdir(parents=True, exist_ok=True)
+            (mirror_work / "opsd" / "opsd_gate.json").write_text('{"decision":"AUTO_GO","delta_tm_pp":2.5,"p_mcnemar_greater":0.01}')
+            self.assertEqual(pec.assert_regime_gate_allows_full("opsd", local_work, mirror_work)["decision"], "AUTO_GO")
+            (mirror_work / "opd").mkdir(parents=True, exist_ok=True)
+            (mirror_work / "opd" / "opd_gate.json").write_text('{"decision":"BORDERLINE_PAUSE","delta_tm_pp":0.4,"p_mcnemar_greater":0.22}')
+            with self.assertRaises(RuntimeError):
+                pec.assert_regime_gate_allows_full("opd", local_work, mirror_work)
+            self.assertEqual(pec.assert_regime_gate_allows_full("opd", local_work, mirror_work, override_gate=True)["decision"], "BORDERLINE_PAUSE")
+
+        # Verify canonical Gold sparse/control identity_sha256 hash stability
+        gold_cfg = {
+            "stage": "phase_e_sparse_l0_v1",
+            "regime": "gold",
+            "seed": 42,
+            "mask_noise_seed": 1042,
+            "model_id": pec.LLAMA31_8B_REPO,
+            "model_rev": pec.LLAMA31_8B_REV,
+            "train_sha256": "aaa",
+            "val_sha256": "bbb",
+            "l0_lambda": 0.0028,
+            "total_steps": 1024,
+            "freeze_after_step": 960,
+            "warmup_steps": 32,
+            "microbatch": 4,
+            "grad_accum": 4,
+            "read_lr": 3e-3,
+            "mask_lr": 0.10,
+        }
+        import hashlib
+        expected = hashlib.sha256(
+            json.dumps(gold_cfg, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(pec.compute_identity_sha256(gold_cfg), expected)
+
+    def test_30_wave4_fresh_pod_controls_and_vllm_eval_mirror_restore(self):
+        from scripts import run_phase_e_train_controls as tc
+        from scripts import run_phase_e_vllm_eval as ve
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_work = root / "local"
+            mirror_work = root / "mirror"
+            local_data = local_work / "data"
+
+            # Populate ONLY mirror_work (simulating fresh Pod wipe)
+            hr_m_data = mirror_work / "hard_rft" / "data"
+            hr_m_data.mkdir(parents=True)
+            (hr_m_data / "hard_rft_train.jsonl").write_text('{"id":"tr0"}\n')
+            (hr_m_data / "hard_rft_val.jsonl").write_text('{"id":"va0"}\n')
+
+            m_dense = mirror_work / "hard_rft" / "dense_hard_rft"
+            m_dense.mkdir(parents=True)
+            (m_dense / "summary.json").write_text('{"val_ce_base":0.30,"delta_ce_dense":0.0197}')
+            pec.mark_unit_complete(m_dense, identity_sha256="dense-hr")
+
+            for s in (42, 43):
+                m_sp = mirror_work / "hard_rft" / f"sparse_hard_rft_s{s}"
+                m_sp.mkdir(parents=True)
+                (m_sp / "survivors.json").write_text(json.dumps([{"layer": 29, "idx": 5}]))
+                pec.mark_unit_complete(m_sp, identity_sha256=f"sp-hr-{s}")
+
+            for m in range(8):
+                m_ctrl = mirror_work / "hard_rft" / "controls" / f"hard_rft_layer_norm_matched_m{m}"
+                (m_ctrl / "lora_export").mkdir(parents=True)
+                (m_ctrl / "lora_export" / "adapter_model.safetensors").write_bytes(f"ctrl-{m}".encode())
+                pec.mark_unit_complete(m_ctrl, identity_sha256=f"ctrl-{m}")
+
+            inputs = tc.prepare_controls_inputs("hard_rft", local_data, local_work, mirror_work, [42, 43])
+            self.assertEqual(inputs["resolved_data_dir"], local_work / "hard_rft" / "data")
+            self.assertTrue((inputs["resolved_data_dir"] / "hard_rft_train.jsonl").is_file())
+            self.assertTrue((inputs["resolved_data_dir"] / "hard_rft_val.jsonl").is_file())
+            self.assertAlmostEqual(inputs["dense_summary"]["delta_ce_dense"], 0.0197)
+            self.assertIn(5, inputs["exclude_by_layer"][29])
+
+            # vLLM eval spec builder restores all 8 random LNM controls from mirror_root
+            specs = ve._build_track_model_specs("hard_rft", local_work, mirror_root=mirror_work, expected_n_random=8)
+            self.assertEqual(len(specs), 14)
+            self.assertTrue(
+                (local_work / "hard_rft" / "controls" / "hard_rft_layer_norm_matched_m7" / "lora_export" / "adapter_model.safetensors").is_file()
+            )
+
+            # Deleting 1 control from BOTH local and mirror MUST still fail loudly!
+            import shutil
+
+            shutil.rmtree(local_work / "hard_rft" / "controls" / "hard_rft_layer_norm_matched_m7")
+            shutil.rmtree(mirror_work / "hard_rft" / "controls" / "hard_rft_layer_norm_matched_m7")
+            with self.assertRaises(FileNotFoundError):
+                ve._build_track_model_specs("hard_rft", local_work, mirror_root=mirror_work, expected_n_random=8)
+
+    def test_31_behavior_analyzer_exp_c_covers_hard_rft_and_opsd(self):
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td) / "eval_test1319"
+            out_json = Path(td) / "beh.json"
+            models = [
+                "base",
+                "dense_hard_rft",
+                "hard_rft_reset_l0_s42",
+                "hard_rft_reset_l0_s43",
+                "hard_rft_layer_norm_matched_m0",
+                "hard_rft_layer_norm_matched_m1",
+                "hard_rft_layer_norm_matched_m2",
+                "dense_opsd",
+                "opsd_reset_l0_s42",
+                "opsd_layer_norm_matched_m0",
+            ]
+            for m_i, mname in enumerate(models):
+                mdir = tdir / mname
+                mdir.mkdir(parents=True)
+                recs = []
+                per_item = []
+                for q in range(6):
+                    ok = (q % 2 == 0) if mname == "base" else ((q < 4) if "hard_rft" in mname else (q != 1))
+                    if mname.endswith("m0") and q == 5:
+                        ok = False
+                    ans = "10" if ok else "99"
+                    recs.append({
+                        "id": f"gsm8k:test:{q}",
+                        "gold": "#### 10",
+                        "tokens": 20 + m_i + q,
+                        "stop_reason": "stop",
+                        "capped": False,
+                        "text": f"Step 1: 5 + 5 = 10.\n#### {ans}",
+                        "true_math_correct": ok,
+                        "v3_correct": ok,
+                    })
+                    per_item.append({
+                        "id": f"gsm8k:test:{q}",
+                        "true_math_correct": ok,
+                        "v3_correct": ok,
+                        "tokens": 20 + m_i + q,
+                        "capped": False,
+                    })
+                (mdir / "responses.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+                (mdir / "summary.json").write_text(json.dumps({"n": 6, "per_item": per_item}))
+
+            cmd = [
+                sys.executable,
+                str(REPO / "scripts" / "analyze_test1319_behavior.py"),
+                "--test1319-dir",
+                str(tdir),
+                "--allow-no-question-text",
+                "--out-json",
+                str(out_json),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            self.assertEqual(proc.returncode, 0)
+            beh = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertIn("hard_rft", beh["exp_c_fidelity"])
+            self.assertIn("opsd", beh["exp_c_fidelity"])
+            self.assertTrue(beh["exp_c_fidelity"]["hard_rft"]["reset_l0_vs_lnm_rank_tests"])
+            self.assertTrue(beh["exp_c_fidelity"]["opsd"]["reset_l0_vs_lnm_rank_tests"])
+            self.assertIn("hard_rft_reset_l0_s42", beh["exp_c_fidelity"]["hard_rft"]["per_model"])
+            self.assertIn("opsd_reset_l0_s42", beh["exp_c_fidelity"]["opsd"]["per_model"])
+
+    def test_32_export_ablated_peft_lora_exact_equivalence_and_guards(self):
+        import torch
+        from safetensors.torch import load_file
+
+        # 1. FP32 exact logit equivalence + row-zeroing guarantees
+        model_fp32 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+        mods = pec.install_fast_rewire(model_fp32, rank=1, seed=42, mask_init=pec.LOG_ALPHA_INIT)
+        active = {0: [2, 7], 1: [5, 19]}
+        pec.set_fast_rewire_frozen_binary_mask(model_fp32, active)
+        torch.manual_seed(77)
+        with torch.no_grad():
+            for mod in mods:
+                mod.rewire_B_gate.zero_()
+                mod.rewire_B_up.zero_()
+                for idx in active[mod.layer]:
+                    mod.rewire_B_gate[idx, 0] = torch.randn((), dtype=torch.float32) * 0.4 + 0.1
+                    mod.rewire_B_up[idx, 0] = torch.randn((), dtype=torch.float32) * 0.4 - 0.1
+
+        ablate_targets = [(0, 2), (1, 19)]
+        ids = torch.tensor([[1, 5, 9, 12, 3]], dtype=torch.long)
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src_lora"
+            ab_dir = Path(td) / "ab_lora"
+            pec.export_rewire_to_peft_lora(model_fp32, src_dir)
+            manifest = pec.export_ablated_peft_lora(src_dir, ab_dir, ablate_targets, strict_active=True)
+
+            self.assertEqual(manifest["n_ablated_neurons"], 2)
+            self.assertEqual(manifest["rows_zeroed_gate"], 2)
+            self.assertEqual(manifest["rows_zeroed_up"], 2)
+            self.assertLess(manifest["nnz_after"], manifest["nnz_before"])
+            self.assertEqual(manifest["nnz_after"], 4)  # 2 remaining neurons * 2 projections
+
+            src_sd = load_file(str(src_dir / "adapter_model.safetensors"))
+            ab_sd = load_file(str(ab_dir / "adapter_model.safetensors"))
+            for k in src_sd:
+                if ".lora_A." in k:
+                    self.assertTrue(torch.equal(src_sd[k], ab_sd[k]))
+            for L, idx in ablate_targets:
+                for part in ("gate_proj", "up_proj"):
+                    kb = f"base_model.model.model.layers.{L}.mlp.{part}.lora_B.weight"
+                    self.assertEqual(int(torch.count_nonzero(ab_sd[kb][idx]).item()), 0)
+            # Non-targeted active rows untouched bitwise
+            for L, idx in ((0, 7), (1, 5)):
+                for part in ("gate_proj", "up_proj"):
+                    kb = f"base_model.model.model.layers.{L}.mlp.{part}.lora_B.weight"
+                    self.assertTrue(torch.equal(src_sd[kb][idx], ab_sd[kb][idx]))
+
+            # strict_active rejects inactive neuron; out-of-bounds raises IndexError
+            with self.assertRaises(ValueError):
+                pec.export_ablated_peft_lora(src_dir, Path(td) / "bad_inactive", [(0, 3)], strict_active=True)
+            with self.assertRaises(IndexError):
+                pec.export_ablated_peft_lora(src_dir, Path(td) / "bad_oob", [(0, 999)], strict_active=True)
+
+            # Compare ablated LoRA logits against FastRewireMLP with targeted z=0 (exact FP32 & BF16)
+            try:
+                from peft import PeftModel
+                has_peft = True
+            except ModuleNotFoundError:
+                has_peft = False
+
+            # Use exact weights from model_fp32 with targeted neurons turned off
+            with torch.no_grad():
+                pec.set_fast_rewire_frozen_binary_mask(model_fp32, {0: [7], 1: [5]})
+                logits_rewire_ab = model_fp32(input_ids=ids, use_cache=False).logits
+
+            if has_peft:
+                clean_fp32 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+                pm_fp32 = PeftModel.from_pretrained(clean_fp32, str(ab_dir))
+                pm_fp32.eval()
+                with torch.no_grad():
+                    logits_peft_fp32 = pm_fp32(input_ids=ids, use_cache=False).logits
+                self.assertLess(float((logits_rewire_ab - logits_peft_fp32).abs().max().item()), 1e-5)
+
+                clean_bf16 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.bfloat16)
+                pm_bf16 = PeftModel.from_pretrained(clean_bf16, str(ab_dir))
+                pm_bf16.eval()
+                with torch.no_grad():
+                    logits_peft_bf16 = pm_bf16(input_ids=ids, use_cache=False).logits.float()
+                self.assertLess(float((logits_rewire_ab - logits_peft_bf16).abs().max().item()), 5e-3)
+            else:
+                # Direct algebraic equivalence check: ΔW_p = B_p @ A_p matches FastRewireMLP
+                clean_fp32 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+                with torch.no_grad():
+                    for L, layer in enumerate(clean_fp32.model.layers):
+                        for part in ("gate_proj", "up_proj"):
+                            a = ab_sd[f"base_model.model.model.layers.{L}.mlp.{part}.lora_A.weight"]
+                            b = ab_sd[f"base_model.model.model.layers.{L}.mlp.{part}.lora_B.weight"]
+                            getattr(layer.mlp, part).weight.add_(b @ a)
+                    logits_merged_fp32 = clean_fp32(input_ids=ids, use_cache=False).logits
+                self.assertLess(float((logits_rewire_ab - logits_merged_fp32).abs().max().item()), 1e-5)
+
+    def test_33_wave3_b1_activation_shifts_alignment_signs_and_lens_join(self):
+        import torch
+        from scripts import run_phase_e_causal_ablation as ca
+
+        class _SimpleTok:
+            def decode(self, token_ids, skip_special_tokens=False):
+                vocab = {1: "BOS", 2: "Solve", 3: " ", 4: "2", 5: "+", 6: "2", 7: "=", 8: "4", 9: "\n", 128009: "<|eot_id|>"}
+                return "".join(vocab.get(int(t), f"t{t}") for t in token_ids)
+
+        model = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+        mods = pec.install_fast_rewire(model, rank=1, seed=42)
+        active = {0: [2], 1: [5]}
+        pec.set_fast_rewire_frozen_binary_mask(model, active)
+        with torch.no_grad():
+            mods[0].rewire_B_gate[2, 0] = 0.5
+            mods[0].rewire_B_up[2, 0] = 0.5
+            mods[1].rewire_B_gate[5, 0] = -0.5
+            mods[1].rewire_B_up[5, 0] = -0.5
+
+        items = [
+            {"id": "i0", "gold": "#### 4", "prompt_tokens": 3, "input_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9]},
+            {"id": "i1", "gold": "#### 4", "prompt_tokens": 2, "input_ids": [1, 2, 4, 7, 8, 9]},
+        ]
+        surv = [
+            {"layer": 0, "idx": 2, "v_norm": float(mods[0].down_proj.weight[:, 2].float().norm().item())},
+            {"layer": 1, "idx": 5, "v_norm": float(mods[1].down_proj.weight[:, 5].float().norm().item())},
+        ]
+        lens_lookup = {
+            (0, 2): {"rlens": {"top_probe": "=", "signed_z": 10.0, "max_abs_z": 10.0}},
+            (1, 5): {"rlens": {"top_probe": "**", "signed_z": -8.0, "max_abs_z": 8.0}},
+        }
+        res = ca.collect_b1_activation_shifts(model, surv, items, _SimpleTok(), lens_lookup=lens_lookup)
+        expected_ans = (9 - 3) + (6 - 2)
+        self.assertEqual(res["n_items"], 2)
+        self.assertEqual(res["n_answer_tokens"], expected_ans)
+        self.assertEqual(len(res["neurons"]), 2)
+
+        for n in res["neurons"]:
+            self.assertEqual(n["n_answer_tokens"], expected_ans)
+            self.assertEqual(sum(v["n_tokens"] for v in n["by_role"].values()), expected_ans)
+            self.assertAlmostEqual(n["mean_write_norm"], n["mean_abs_delta_a"] * n["v_norm"], places=5)
+            self.assertGreaterEqual(n["mean_write_norm"], abs(n["mean_signed_write"]) - 1e-6)
+            self.assertTrue(0.0 <= n["sign_coherence"] <= 1.0001)
+            lr = n["lens_sign_resolution"]["rlens"]
+            expected_dir = "promotes" if (n["mean_delta_a"] * lr["signed_z"]) > 0 else ("suppresses" if (n["mean_delta_a"] * lr["signed_z"]) < 0 else "neutral")
+            self.assertEqual(lr["direction"], expected_dir)
+
+    def test_34_wave3_b2_presets_phrasing_audit_and_opsd_fallback(self):
+        from scripts import run_phase_e_causal_ablation as ca
+
+        # Gold s42 (7n)
+        g42 = [{"layer": L, "idx": i} for L, i in ((6, 3810), (6, 9093), (9, 2879), (15, 7111), (20, 2269), (26, 2189), (31, 12423))]
+        p_g42 = {g["name"]: g["neurons"] for g in ca.build_b2_ablation_plan("gold", 42, g42)}
+        self.assertEqual(p_g42["ablate_l26_2189"], [(26, 2189)])
+        self.assertEqual(p_g42["ablate_l20_2269"], [(20, 2269)])
+        self.assertEqual(p_g42["ablate_l6_newlines"], [(6, 3810), (6, 9093)])
+        self.assertIn("ablate_other_3_non_suspects", p_g42)
+
+        # Gold s43 (5n)
+        g43 = [{"layer": L, "idx": i} for L, i in ((6, 11581), (8, 9620), (14, 11141), (27, 9267), (31, 8881))]
+        p_g43 = {g["name"]: g["neurons"] for g in ca.build_b2_ablation_plan("gold", 43, g43)}
+        self.assertEqual(p_g43["ablate_l27_9267"], [(27, 9267)])
+        self.assertEqual(p_g43["ablate_l31_8881"], [(31, 8881)])
+
+        # Hard-RFT s42 (11n) & k2 s42 (9n)
+        hr42 = [{"layer": L, "idx": i} for L, i in ((25, 11584), (27, 5147), (28, 4080), (28, 6931), (28, 7839), (29, 5), (29, 142), (29, 3716), (29, 6625), (29, 11794), (30, 1457))]
+        p_hr42 = {g["name"]: g["neurons"] for g in ca.build_b2_ablation_plan("hard_rft", 42, hr42)}
+        self.assertEqual(p_hr42["ablate_l30_1457"], [(30, 1457)])
+        self.assertEqual(p_hr42["ablate_shared_core5"], sorted(ca.SHARED_ONPOLICY_CORE5))
+        self.assertNotIn((30, 1457), p_hr42["ablate_non_core_except_l30_1457"])
+
+        k2_42 = [{"layer": L, "idx": i} for L, i in ((27, 5147), (28, 4080), (29, 5), (29, 142), (29, 1710), (29, 3716), (29, 9927), (29, 11794), (29, 13822))]
+        p_k2 = {g["name"]: g["neurons"] for g in ca.build_b2_ablation_plan("k2", 42, k2_42)}
+        self.assertEqual(p_k2["ablate_shared_core5"], sorted(ca.SHARED_ONPOLICY_CORE5))
+        self.assertEqual(len(p_k2["ablate_all_non_core"]), 4)
+
+        # Dynamic opsd fallback + custom override + CLI parser
+        opsd_42 = [{"layer": 12, "idx": 100, "gate_read_norm": 1.0}, {"layer": 28, "idx": 200, "gate_read_norm": 2.0}, {"layer": 29, "idx": 300, "gate_read_norm": 0.5}]
+        opsd_43 = [{"layer": 28, "idx": 200}, {"layer": 30, "idx": 400}]
+        p_opsd = {g["name"]: g["neurons"] for g in ca.build_b2_ablation_plan("opsd", 42, opsd_42, other_seed_survivors=opsd_43)}
+        self.assertEqual(p_opsd["ablate_shared_across_seeds"], [(28, 200)])
+        self.assertEqual(p_opsd["ablate_seed_unique"], [(12, 100), (29, 300)])
+        self.assertEqual(p_opsd["ablate_late_l24_plus"], [(28, 200), (29, 300)])
+
+        name, ns = ca.parse_neuron_spec("my_grp=28:200,12:100")
+        self.assertEqual((name, ns), ("my_grp", [(12, 100), (28, 200)]))
+        p_custom = {g["name"]: g["neurons"] for g in ca.build_b2_ablation_plan("opsd", 42, opsd_42, plan_mode="loo", custom_groups={name: ns})}
+        self.assertIn("loo_l12_100", p_custom)
+        self.assertEqual(p_custom["my_grp"], [(12, 100), (28, 200)])
+        with self.assertRaises(ValueError):
+            ca.build_b2_ablation_plan("opsd", 42, opsd_42, custom_groups={"bad": [(99, 1)]})
+
+        # Phrasing audit distinguishes TM correct vs phrasing miss vs wrong/capped
+        audit = pec.compute_gsm8k_phrasing_audit([
+            {"id": "q1", "gold": "#### 16", "capped": False, "text": "Total is 16.\n\n#### 16"},
+            {"id": "q2", "gold": "#### 16", "capped": False, "text": "We compute it.\n\nCynthia will spend $16 after 60 days."},
+            {"id": "q3", "gold": "#### 16", "capped": False, "text": "Answer is 99."},
+            {"id": "q4", "gold": "#### 16", "capped": True, "text": "Total is 16."},
+        ])
+        self.assertEqual(audit["tm_correct"], 1)
+        self.assertEqual(audit["gold_in_final_para_correct"], 2)
+        self.assertEqual(audit["wrong_with_gold_in_final_para_count"], 1)
+        self.assertAlmostEqual(audit["phrasing_gap_pp"], 25.0, places=3)
+
+    def test_35_wave3_interrupted_stage_resume_and_identity_invalidation(self):
+        from scripts import run_phase_e_causal_ablation as ca
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_u = root / "local" / "gold_sparse_s42__ablate_l26_2189"
+            mirror_u = root / "mirror" / "gold_sparse_s42__ablate_l26_2189"
+            id_v1 = ca._eval_identity_sha256("v1", "sha_a", "gsm8k", "data_a", 1024)
+            id_v2_neurons = ca._eval_identity_sha256("v1", "sha_b", "gsm8k", "data_a", 1024)
+            id_v3_maxtok = ca._eval_identity_sha256("v1", "sha_a", "gsm8k", "data_a", 1536)
+            self.assertNotEqual(id_v1, id_v2_neurons)
+            self.assertNotEqual(id_v1, id_v3_maxtok)
+
+            # Seal ONLY in mirror (simulating interrupted Pod + fresh restart)
+            mirror_u.mkdir(parents=True)
+            (mirror_u / "responses.jsonl").write_text('{"id":"q0"}\n')
+            (mirror_u / "summary.json").write_text('{"n":1,"true_math_acc":1.0}')
+            pec.mark_unit_complete(mirror_u, identity_sha256=id_v1, payload={"n": 1})
+
+            # Matching identity restores cleanly; changed ablate hash or max_tokens invalidates!
+            self.assertTrue(pec.restore_from_mirror_if_needed(local_u, mirror_u, expected_identity_sha256=id_v1, required_n=1))
+            self.assertFalse(pec.restore_from_mirror_if_needed(local_u, mirror_u, expected_identity_sha256=id_v2_neurons, required_n=1))
+            self.assertFalse(pec.restore_from_mirror_if_needed(local_u, mirror_u, expected_identity_sha256=id_v3_maxtok, required_n=1))
+
+            # Unlink before re-run leaves unit incomplete so a crash is never skipped
+            pec.invalidate_unit_completion(local_u)
+            self.assertFalse(pec.is_unit_complete(local_u, expected_identity_sha256=id_v1, required_n=1))
+
 
 if __name__ == "__main__":
     unittest.main()

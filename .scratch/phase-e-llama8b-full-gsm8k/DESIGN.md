@@ -187,13 +187,13 @@ Following the verified single-BOS Scout, Gold Sparse (`s42` `7n`, `s43` `5n`), a
 | Stage / Deliverable | 1. Gold SFT (`7,000` train) | 2. Sampling `k=2` (`~6,216` train) | 3. Hard-RFT (`G=8`, `2,182` train) | 4. OPSD (Privileged-Context) |
 |---|:---:|:---:|:---:|:---:|
 | **Data Prep & Verification** | **DONE** (`val473`) | **DONE** (`k=2` rollouts) | **DONE** (`56k` `.jsonl.gz` + P1-2 audit) | **PLANNED** (clean `\boxed{}`) |
-| **Dense `r=1` Teacher** | **DONE** (`ΔCE=0.8338`, TM `73.6%`, M500 `32.8%`) | **DONE** (`ΔCE=0.0157`, TM `78.7%`, M500 `46.8%`) | **DONE** (`ΔCE=0.0196`, TM `79.8%` raw / `+0.15pp` ex-phrasing, M500 `45.2%`) | **PLANNED** (after `k=2` & `Hard-RFT` sparse) |
-| **Sparse $L_0$ Seeds (`s42`, `s43`)** | **DONE** (`s42` `7n` `89.0%` CE, `s43` `5n` `89.2%` CE, Parity Gate PASS) | **NEXT (Priority 1)** | **NEXT (Priority 1)** | **PLANNED** (after Dense OPSD) |
-| **vLLM `test-1319` + `MATH-500` + Exp A/B** | **DONE** (Base, Dense, `s42`, `s43`) | **DONE** (Dense) / **NEXT** (Sparse) | **DONE** (Dense) / **NEXT** (Sparse) | **PLANNED** |
-| **CE Decomp + $\mathrm{PR}_{\text{token}}$ + Dense KL ($R_{\text{KL}}$)** | **QUEUED (P2)** | **QUEUED (P2)** | **QUEUED (P2)** | **PLANNED (P2)** |
-| **Neuronpedia `J/R-Lens` + Read-Vector (`a_g, a_u`) Audit** | **QUEUED (P2)** | **QUEUED (P2)** | **QUEUED (P2)** | **PLANNED (P2)** |
-| **Matched Controls (`2 Reset-L₀ + 8 Random LNM`) + Random Decomp** | **LATER (P3)** | **LATER / CONDITIONAL (P3)** | **LATER / CONDITIONAL (P3)** | **LATER (P3)** |
-| **`B1` Token-Stream Activations & `B2` Causal Ablations** | **LATER (P3)** | **LATER (P3)** | **LATER (P3)** | **LATER (P3)** |
+| **Dense `r=1` Teacher** | **DONE** (`ΔCE=0.8338`, TM `73.6%`, M500 `32.8%`) | **DONE** (`ΔCE=0.0157`, TM `78.7%`, M500 `46.8%`) | **DONE** (`ΔCE=0.0196`, TM `79.8%` raw / `+0.15pp` ex-phrasing, M500 `45.2%`) | **PLANNED** (Wave 5) |
+| **Sparse $L_0$ Seeds (`s42`, `s43`)** | **DONE** (`s42` `7n` `89.0%` CE, `s43` `5n` `89.2%` CE, Parity Gate PASS) | **DONE** (`s42` `9n`, `s43` `13n`, `98%` CE, `85%` `R_KL`) | **DONE** (`s42` `11n`, `s43` `8n`, `95.7%` CE, `75%` val `R_KL`) | **PLANNED** (Wave 5) |
+| **vLLM `test-1319` + `MATH-500` + Exp A/B** | **DONE** (Base, Dense, `s42`, `s43`) | **DONE** (Dense, `s42`, `s43`) | **DONE** (Dense, `s42`, `s43`) | **PLANNED** (Wave 5) |
+| **CE Decomp + $\mathrm{PR}_{\text{token}}$ + Dense KL ($R_{\text{KL}}$)** | **DONE** | **DONE** | **DONE** | **PLANNED** (Wave 5) |
+| **Neuronpedia `J/R-Lens` + Subspace Audit** | **DONE** (`O_R=0.064, p=0.379`) | **DONE** (`O_R=0.783, p=0.001`) | **DONE** (`O_R=0.763, p=0.001`) | **PLANNED** (Wave 5) |
+| **Matched Controls (`2 Reset-L₀ + 8 Random LNM`)** | **CODE READY (`wave4_gold_controls`)** | **CODE READY (`wave4_k2_controls`)** | **CODE READY (`wave4_hard_rft_controls`)** | **PLANNED** (Wave 5, registry ready) |
+| **`B1` Token-Stream Activations & `B2` Causal Ablations** | **CODE READY (`wave3_causal --regime gold`)** | **CODE READY (`wave3_causal --regime k2`)** | **CODE READY (`wave3_causal --regime hard_rft`)** | **PLANNED** (Wave 5, dynamic fallback) |
 
 ---
 
@@ -236,17 +236,18 @@ Every surviving neuron across all 4 sparse models is profiled uniformly along fo
 
 ---
 
-### 7.4 Stage P3 — Deferred Controls, Activations & Causal Ablations (Run After P1–P2)
+### 7.4 Waves 3 & 4 — Controls, Activations & Surgical Causal Ablations (Implemented, CPU-Tested)
 
-Kept strictly out of the immediate P1 critical path until all sparse seeds are trained and profiled:
-
-1. **Matched Random Controls (`2 Reset-L₀ + 8 Random LNM`) & Random-Draw Factor Decomposition:**
-   - Run full `2 + 8` controls on `Gold` and `OPSD` (and conditionally on `k=2` / `Hard-RFT`).
-   - For each random draw (`m0..m7`), correlate `CE rec`, $R_{\text{KL}}$, and Exp C fidelity against **(a) Factor 1 write luck (`O(S,R)`)**, **(b) Factor 2 base excitability**, and **(c) Factor 3 read effort (`∑ ||b a||`)** to determine whether strong random draws succeeded via write-vector overlap or read-vector compensation.
-2. **Factor 2 — `B1` Token-Stream Activation Shifts:**
-   - Pretrained Base excitability selectivity (`high-CE tokens / background prose`) and rewired shift $\Delta z_i(t) = z'_i(t) - z_i(t)$ binned by response position and token category.
-3. **Surgical Causal Ablations (`B2`):**
-   - **Gold (`s42` 7n vs `s43` 5n):** Leave-one-out / subset ablations testing whether zeroing 1–2 neurons in `s42` rescues `MATH-500` (`31.8% → 44%+`) and GSM8K `depth 5+`.
-   - **Hard-RFT:** Paired-conclusion answer-placement causal test (`"Cynthia will spend $16 after 60 days"` vs. `"After 60 days, Cynthia will spend $16"`) measuring log-prob shift $\Delta M_\theta$ and testing whether zeroing 1–3 surviving neurons selectively reverses verifier exploitation while preserving true mathematical correctness.
-   - **OPSD:** Leave-one-out ablations on `MATH-500` / GSM8K reasoning gains.
+1. **Wave 4 — Direct Matched Controls (`wave4_gold_controls`, `wave4_hard_rft_controls`, `wave4_k2_controls`):**
+   - Powered by a centralized `PHASE_E_REGIME_SPECS` registry in `pilot_eval/phase_e_common.py` covering `gold`, `k2`, `hard_rft`, and future `opsd` / `opd` with zero edits to training/eval/analysis scripts.
+   - Fresh-pod safe: `run_phase_e_train_controls.py` restores `dense_{regime}`, `sparse_{regime}_s{42,43}`, and regime train/val JSONLs; `run_phase_e_vllm_eval.py` restores missing control LoRA exports before verifying `expected_n_random=8`.
+   - `scripts/analyze_test1319_behavior.py` dynamically computes Exp C fidelity + exact Mann-Whitney U tests across every `dense_<regime>` present (including `hard_rft`, `opsd`, `opd`).
+2. **Wave 3 — `B1` Activation Shifts & `B2` Surgical Causal Ablations (`scripts/run_phase_e_causal_ablation.py`, `--track wave3_causal`):**
+   - **B1 (`Δa` & `‖Δa · w_i‖`):** Measures paired base-vs-rewired shifts on `regime_val`, `gsm8k_base_rollout`, and `math500_base_rollout` prefixes, resolving pretrained `J/R-Lens` `signed_z` directions into effective `promotes`/`suppresses` effects alongside unsigned magnitudes, 10-role and decile profiles, and top-5 +/- contexts.
+   - **B2 (Exact Row-Zeroed Rank-1 LoRAs + Single-BOS vLLM):** Zeroes targeted `(layer, idx)` rows in `lora_B` (`gate_proj` + `up_proj`) without modifying base weights or `lora_A`, evaluating full `test-1319` + `MATH-500` (with `gold_in_final_para` phrasing audit):
+     - **Gold `s42` (7n):** `L26 #2189` (`=`), `L20 #2269` (`**`), pair, `L6` `\n` (`#3810`, `#9093`), all 4 OOD suspects, and the other 3 non-suspects (testing MATH-500 rescue from `31.8%` / `153` caps).
+     - **Gold `s43` (5n):** `L27 #9267` (`####`), `L31 #8881` (`digits 0–9`), pair, and the remaining 3 early/mid neurons.
+     - **Hard-RFT (`s42` 11n / `s43` 8n):** Hard-RFT-unique `L30 #1457` (`\n +6.1σ`) vs the 5 shared `L27–L29` core neurons (and non-core complements), tracking `gold_in_final_para` phrasing deltas.
+     - **`k=2` (`s42` 9n / `s43` 13n):** Shared 5 core `L27–L29` neurons vs non-core neurons (plus `L27 #5147` and `L29` core 4).
+     - **Future `opsd` / `opd`:** Automatic shared/unique, late-vs-early/mid, and top-4 read-norm LOO groups (plus `--plan-mode loo|preset+loo`, `--ablate`, and `--ablation-spec-json`).
 
