@@ -14,6 +14,7 @@ MAX_PROJ_HRS=""
 OVERRIDE_HR_GATE=""
 CAUSAL_REGIME=""
 CAUSAL_STAGES="b1,b2"
+PLAN_MODE="preset"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -25,12 +26,13 @@ while [[ $# -gt 0 ]]; do
     --max-projected-hours) MAX_PROJ_HRS="--max-projected-hours $2"; shift 2 ;;
     --regime) CAUSAL_REGIME="$2"; shift 2 ;;
     --causal-stages) CAUSAL_STAGES="$2"; shift 2 ;;
+    --plan-mode) PLAN_MODE="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
 if [[ -z "$TRACK" ]]; then
-  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|wave3_causal|wave4_gold_controls|wave4_hard_rft_controls|wave4_k2_controls|gold|k2_gate|k2_full> [--regime <reg>] [--causal-stages b1,b2] [--upload-hf] [--skip-math500] [--override-hard-rft-gate]" >&2
+  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|wave3_causal|wave4_gold_controls|wave4_hard_rft_controls|wave4_k2_controls|gold|k2_gate|k2_full> [--regime <reg>] [--causal-stages b1,b2] [--plan-mode preset|loo|preset+loo] [--upload-hf] [--skip-math500] [--override-hard-rft-gate]" >&2
   exit 2
 fi
 
@@ -194,8 +196,8 @@ case "$TRACK" in
       elif [[ "$reg" == "hard_rft" ]]; then
         GATE_FLAG="$OVERRIDE_HR_GATE"
       fi
-      run_step "Wave 3 (${reg}): B1 Activation Shifts + B2 Surgical Causal Ablations (stages=${CAUSAL_STAGES})" \
-        python3 -u scripts/run_phase_e_causal_ablation.py --regime "$reg" --stages "$CAUSAL_STAGES" $GATE_FLAG $SKIP_MATH500 $UPLOAD_HF || exit $?
+      run_step "Wave 3 (${reg}): B1 Activation Shifts + B2 Surgical Causal Ablations (stages=${CAUSAL_STAGES}, plan=${PLAN_MODE})" \
+        python3 -u scripts/run_phase_e_causal_ablation.py --regime "$reg" --stages "$CAUSAL_STAGES" --plan-mode "$PLAN_MODE" $GATE_FLAG $SKIP_MATH500 $UPLOAD_HF || exit $?
     done
     ;;
 

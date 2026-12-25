@@ -477,6 +477,57 @@ def run_sparse_l0_loop(
     }
 
 
+def build_sparse_run_cfg(
+    *,
+    regime: str,
+    seed: int,
+    train_sha: str,
+    val_sha: str,
+    l0_lambda: float,
+    total_steps: int,
+    freeze_after_step: int,
+    warmup_steps: int,
+    microbatch: int,
+    grad_accum: int,
+    read_lr: float,
+    mask_lr: float,
+    min_lr_ratio: float = 0.0,
+    consolidation_lr_ratio: float = 0.0,
+    target_k: float | None = None,
+    dual_lr: float = 1.0e-5,
+    run_tag: str = "",
+) -> dict[str, Any]:
+    """Build canonical sparse run config (preserves historical Gold ``identity_sha256``)."""
+    cfg: dict[str, Any] = {
+        "stage": "phase_e_sparse_l0_v1",
+        "regime": regime,
+        "seed": int(seed),
+        "mask_noise_seed": int(1000 + seed),
+        "model_id": pec.LLAMA31_8B_REPO,
+        "model_rev": pec.LLAMA31_8B_REV,
+        "train_sha256": train_sha,
+        "val_sha256": val_sha,
+        "l0_lambda": float(l0_lambda),
+        "total_steps": int(total_steps),
+        "freeze_after_step": int(freeze_after_step),
+        "warmup_steps": int(warmup_steps),
+        "microbatch": int(microbatch),
+        "grad_accum": int(grad_accum),
+        "read_lr": float(read_lr),
+        "mask_lr": float(mask_lr),
+    }
+    if float(min_lr_ratio) != 0.0:
+        cfg["min_lr_ratio"] = float(min_lr_ratio)
+    if float(consolidation_lr_ratio) != 0.0:
+        cfg["consolidation_lr_ratio"] = float(consolidation_lr_ratio)
+    if target_k is not None:
+        cfg["target_k"] = float(target_k)
+        cfg["dual_lr"] = float(dual_lr)
+    if run_tag:
+        cfg["run_tag"] = str(run_tag)
+    return cfg
+
+
 def _run_one_seed(
     *,
     model,
@@ -495,34 +546,25 @@ def _run_one_seed(
     run_tag: str = "",
     enforce_health: bool = True,
 ) -> dict[str, Any]:
-    cfg = {
-        "stage": "phase_e_sparse_l0_v1",
-        "regime": regime,
-        "seed": int(seed),
-        "mask_noise_seed": int(1000 + seed),
-        "model_id": pec.LLAMA31_8B_REPO,
-        "model_rev": pec.LLAMA31_8B_REV,
-        "train_sha256": train_sha,
-        "val_sha256": val_sha,
-        "l0_lambda": float(l0_lambda),
-        "total_steps": int(args.total_steps),
-        "freeze_after_step": int(args.freeze_after_step),
-        "warmup_steps": int(args.warmup_steps),
-        "microbatch": int(args.microbatch),
-        "grad_accum": int(args.grad_accum),
-        "read_lr": float(args.read_lr),
-        "mask_lr": float(args.mask_lr),
-    }
-    # Preserve completed Gold identity_sha256 hashes when optional Wave 0 flags stay at defaults
-    if float(args.min_lr_ratio) != 0.0:
-        cfg["min_lr_ratio"] = float(args.min_lr_ratio)
-    if float(args.consolidation_lr_ratio) != 0.0:
-        cfg["consolidation_lr_ratio"] = float(args.consolidation_lr_ratio)
-    if args.target_k is not None:
-        cfg["target_k"] = float(args.target_k)
-        cfg["dual_lr"] = float(args.dual_lr)
-    if run_tag:
-        cfg["run_tag"] = str(run_tag)
+    cfg = build_sparse_run_cfg(
+        regime=regime,
+        seed=seed,
+        train_sha=train_sha,
+        val_sha=val_sha,
+        l0_lambda=l0_lambda,
+        total_steps=args.total_steps,
+        freeze_after_step=args.freeze_after_step,
+        warmup_steps=args.warmup_steps,
+        microbatch=args.microbatch,
+        grad_accum=args.grad_accum,
+        read_lr=args.read_lr,
+        mask_lr=args.mask_lr,
+        min_lr_ratio=args.min_lr_ratio,
+        consolidation_lr_ratio=args.consolidation_lr_ratio,
+        target_k=args.target_k,
+        dual_lr=args.dual_lr,
+        run_tag=run_tag,
+    )
     id_sha = pec.compute_identity_sha256(cfg)
     if pec.restore_from_mirror_if_needed(out_dir, mirror_dir, expected_identity_sha256=id_sha):
         print(f"[SKIP] Sparse {regime} s{seed} already complete (id={id_sha[:12]}...)", flush=True)

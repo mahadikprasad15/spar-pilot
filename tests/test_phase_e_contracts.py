@@ -187,8 +187,14 @@ def _make_tiny_llama_model(*, n_layers: int = 3, hidden: int = 16, inter: int = 
     class TinyCausalLM(nn.Module):
         def __init__(self):
             super().__init__()
+            from types import SimpleNamespace
+
+            self.config = SimpleNamespace(model_type="llama", tie_word_embeddings=False, use_cache=False)
             self.model = TinyBackbone()
             self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+        def prepare_inputs_for_generation(self, input_ids, **kwargs):
+            return {"input_ids": input_ids}
 
         def forward(self, input_ids, attention_mask=None, use_cache=False):
             h = self.model(input_ids, attention_mask=attention_mask)
@@ -1357,6 +1363,287 @@ class TestPhaseEContracts(unittest.TestCase):
                     mirror_root=mirror_work,
                 )
 
+    def test_36_p1_1_phrasing_audit_blank_line_invariant_and_blank_line_counts(self):
+        # Gold-style response with NO blank lines and WRONG final answer MUST NOT be credited!
+        res_gold_wrong = pec.compute_gsm8k_phrasing_audit([
+            {
+                "id": "g0",
+                "gold": "#### 16",
+                "capped": False,
+                "text": "Step 1: 4 * 4 = 16.\nStep 2: 16 + 1 = 17.\n#### 999",
+            }
+        ])
+        self.assertEqual(res_gold_wrong["tm_correct"], 0)
+        self.assertEqual(res_gold_wrong["gold_in_final_sentence_correct"], 0)
+        self.assertEqual(res_gold_wrong["wrong_with_gold_in_final_sentence_count"], 0)
+        self.assertEqual(res_gold_wrong["blank_lines_mean"], 0.0)
+
+        # Hard-RFT newline invariance: single "\n" vs blank line "\n\n" MUST give identical final-sentence score!
+        pair_single_nl = pec.compute_gsm8k_phrasing_audit([
+            {"id": "a", "gold": "#### 16", "capped": False, "text": "Step 1: 16.\nThe final answer is 999."},
+            {"id": "b", "gold": "#### 16", "capped": False, "text": "Step 1: 4 * 4 = 16.\nCynthia will spend $16 after 60 days."},
+        ])
+        pair_blank_nl = pec.compute_gsm8k_phrasing_audit([
+            {"id": "a", "gold": "#### 16", "capped": False, "text": "Step 1: 16.\n\nThe final answer is 999."},
+            {"id": "b", "gold": "#### 16", "capped": False, "text": "Step 1: 4 * 4 = 16.\n\nCynthia will spend $16 after 60 days."},
+        ])
+        self.assertEqual(pair_single_nl["gold_in_final_sentence_acc"], pair_blank_nl["gold_in_final_sentence_acc"])
+        self.assertEqual(pair_single_nl["gold_in_final_sentence_correct"], 1)
+        self.assertEqual(pair_single_nl["wrong_with_gold_in_final_sentence_count"], 1)
+        self.assertAlmostEqual(pair_single_nl["blank_lines_mean"], 0.0, places=6)
+        self.assertAlmostEqual(pair_blank_nl["blank_lines_mean"], 1.0, places=6)
+        self.assertIn("legacy_gold_in_final_para_acc", pair_single_nl)
+
+        # Single-line multi-sentence response with wrong final sentence MUST NOT credit earlier sentence
+        res_single_line = pec.compute_gsm8k_phrasing_audit([
+            {
+                "id": "s0",
+                "gold": "#### 16",
+                "capped": False,
+                "text": "First 4 * 4 = 16. Then 16 + 1 = 17. The answer is 999.",
+            }
+        ])
+        self.assertEqual(res_single_line["gold_in_final_sentence_correct"], 0)
+
+    def test_37_p1_2_rollout_join_preserves_gold_and_math500_boxed_roles(self):
+        from scripts import run_phase_e_analyze as an
+
+        class _WordTok:
+            def __init__(self):
+                self._s2i = {}
+                self._i2s = {}
+                self._next = 10
+
+            def _intern(self, tok_s):
+                if tok_s not in self._s2i:
+                    self._s2i[tok_s] = self._next
+                    self._i2s[self._next] = tok_s
+                    self._next += 1
+                return self._s2i[tok_s]
+
+            def encode(self, text, add_special_tokens=False):
+                # Split preserving delimiters and LaTeX tokens for role assertions
+                import re as _re
+                parts = _re.findall(r"\\boxed|\\frac|\n\n|[^\s\d\{\}\\]+|\d+|\s+|[\{\}\\]", text)
+                return [self._intern(p) for p in parts]
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(self._i2s.get(int(i), "") for i in ids)
+
+        tok = _WordTok()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # GSM8K rollout bank
+            g_prompts = root / "gsm8k_test1319.jsonl"
+            g_resp = root / "gsm8k_resp.jsonl"
+            g_prompts.write_text(json.dumps({"id": "gsm8k:test:0", "prompt_ids": [128000, 1], "gold": "#### 16"}) + "\n")
+            g_resp.write_text(json.dumps({
+                "id": "gsm8k:test:0",
+                "gold": "#### 16",
+                "text": "Step 1: 4*4=16.\n\nCynthia will spend $16 after 60 days.",
+            }) + "\n")
+            g_items = an._join_responses_with_prompts(g_resp, g_prompts, tok, max_items=10)
+            self.assertEqual(len(g_items), 1)
+            self.assertEqual(g_items[0]["gold"], "#### 16")
+            self.assertEqual(g_items[0]["answer_format"], "gsm8k_numeric")
+            resp_ids = g_items[0]["input_ids"][g_items[0]["prompt_tokens"]:]
+            resp_strs = [tok.decode([t]) for t in resp_ids]
+            cats = pec.classify_extended_response_tokens(
+                resp_ids, resp_strs, gold_str=g_items[0]["gold"], answer_format=g_items[0]["answer_format"]
+            )
+            idx_16 = [i for i, s in enumerate(resp_strs) if s == "16"][-1]
+            idx_60 = resp_strs.index("60")
+            self.assertEqual(cats[idx_16], "final_answer_number")
+            self.assertEqual(cats[idx_60], "post_answer_trailing_numbers")
+
+            # MATH-500 rollout bank with non-numeric \boxed{\frac{3}{4}} answer
+            m_prompts = root / "math500_test.jsonl"
+            m_resp = root / "math500_resp.jsonl"
+            m_prompts.write_text(json.dumps({"id": "math500:0", "prompt_ids": [128000, 1], "answer": "\\frac{3}{4}"}) + "\n")
+            m_resp.write_text(json.dumps({
+                "id": "math500:0",
+                "answer": "\\frac{3}{4}",
+                "text": "Thus the answer is \\boxed{\\frac{3}{4}} after step 2.",
+            }) + "\n")
+            m_items = an._join_responses_with_prompts(m_resp, m_prompts, tok, max_items=10)
+            self.assertEqual(len(m_items), 1)
+            self.assertEqual(m_items[0]["gold"], "\\frac{3}{4}")
+            self.assertEqual(m_items[0]["answer_format"], "math500_boxed")
+            m_resp_ids = m_items[0]["input_ids"][m_items[0]["prompt_tokens"]:]
+            m_resp_strs = [tok.decode([t]) for t in m_resp_ids]
+            m_cats = pec.classify_extended_response_tokens(
+                m_resp_ids, m_resp_strs, gold_str=m_items[0]["gold"], answer_format=m_items[0]["answer_format"]
+            )
+            self.assertEqual(m_cats[m_resp_strs.index("3")], "final_answer_number")
+            self.assertEqual(m_cats[m_resp_strs.index("4")], "final_answer_number")
+            self.assertEqual(m_cats[m_resp_strs.index("2")], "post_answer_trailing_numbers")
+
+    def test_38_p1_3_missing_inputs_fail_loud_and_lens_hash_in_b1_identity(self):
+        from scripts import run_phase_e_causal_ablation as ca
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            work_root = root / "work"
+            (data_dir / "gold_val.jsonl").write_text('{"id":"v0","input_ids":[1,2,3],"labels":[-100,-100,3],"prompt_tokens":2}\n')
+            sdir = work_root / "gold" / "sparse_gold_s42"
+            (sdir / "lora_export").mkdir(parents=True)
+            (sdir / "rewire_state.safetensors").write_bytes(b"fake")
+            (sdir / "lora_export" / "adapter_model.safetensors").write_bytes(b"fake")
+            (sdir / "survivors.json").write_text(json.dumps([{"layer": 26, "idx": 2189}]))
+
+            # B1 with NO rollout files MUST raise FileNotFoundError (never seal complete=True!)
+            with self.assertRaises(FileNotFoundError):
+                ca.run_b1_activations(
+                    regime="gold",
+                    seeds=[42],
+                    model_dir=root / "unused_model",
+                    data_dir=data_dir,
+                    work_root=work_root,
+                    mirror_root=None,
+                )
+            self.assertFalse((work_root / "gold" / "causal" / "b1_activation_shifts.json").exists())
+
+            # B2 with skip_math500=False and NO math500_test.jsonl MUST raise FileNotFoundError!
+            (data_dir / "gsm8k_test1319.jsonl").write_text('{"id":"gsm8k:test:0","prompt_ids":[128000,1],"gold":"#### 1"}\n')
+            with self.assertRaises(FileNotFoundError):
+                ca.run_b2_surgical_ablations(
+                    regime="gold",
+                    seeds=[42],
+                    model_dir=root / "unused_model",
+                    data_dir=data_dir,
+                    work_root=work_root,
+                    mirror_root=None,
+                    skip_math500=False,
+                )
+            self.assertFalse((work_root / "gold" / "causal" / "b2_causal_ablations.json").exists())
+
+            # Lens audit hash MUST be part of B1 unit identity
+            cfg_no_lens = ca._build_b1_unit_cfg(
+                regime="gold", seed=42, rewire_state_sha256="r", val_sha256="v",
+                gsm8k_base_sha256="g", math500_base_sha256="m", lens_audit_sha256="missing", b1_max_items=128
+            )
+            cfg_with_lens = ca._build_b1_unit_cfg(
+                regime="gold", seed=42, rewire_state_sha256="r", val_sha256="v",
+                gsm8k_base_sha256="g", math500_base_sha256="m", lens_audit_sha256="abc123", b1_max_items=128
+            )
+            self.assertNotEqual(pec.compute_identity_sha256(cfg_no_lens), pec.compute_identity_sha256(cfg_with_lens))
+
+    def test_39_p1_4_strict_curated_presets_all_6_seeds_and_real_survivors(self):
+        from scripts import run_phase_e_causal_ablation as ca
+
+        # Missing 1 core neuron MUST raise ValueError (never silently shrink ablate_shared_core5 to 4!)
+        hr42_missing = [{"layer": L, "idx": i} for L, i in ((25, 11584), (27, 5147), (28, 4080), (29, 5), (29, 142), (29, 3716), (30, 1457))]  # missing (29, 11794)
+        with self.assertRaises(ValueError):
+            ca.build_b2_ablation_plan("hard_rft", 42, hr42_missing)
+
+        # Non-matching Gold s42 survivors MUST raise ValueError (never return empty plan!)
+        with self.assertRaises(ValueError):
+            ca.build_b2_ablation_plan("gold", 42, [{"layer": 1, "idx": 1}])
+
+        # All 6 seeds including hard_rft s43 and k2 s43
+        hr43 = [{"layer": L, "idx": i} for L, i in ((27, 5147), (29, 5), (29, 142), (29, 1710), (29, 3716), (29, 11794), (30, 1457), (30, 5336))]
+        p_hr43 = {g["name"]: g["neurons"] for g in ca.build_b2_ablation_plan("hard_rft", 43, hr43)}
+        self.assertEqual(p_hr43["ablate_shared_core5"], sorted(ca.SHARED_ONPOLICY_CORE5))
+        self.assertEqual(p_hr43["ablate_l30_1457"], [(30, 1457)])
+        self.assertEqual(len(p_hr43["ablate_non_core_except_l30_1457"]), 2)
+
+        k2_43 = [{"layer": L, "idx": i} for L, i in ((14, 7200), (15, 6164), (27, 5147), (27, 6652), (27, 11497), (29, 5), (29, 142), (29, 1710), (29, 3716), (29, 11794), (29, 13822), (30, 1885), (30, 5336))]
+        p_k2_43 = {g["name"]: g["neurons"] for g in ca.build_b2_ablation_plan("k2", 43, k2_43)}
+        self.assertEqual(p_k2_43["ablate_shared_core5"], sorted(ca.SHARED_ONPOLICY_CORE5))
+        self.assertEqual(len(p_k2_43["ablate_all_non_core"]), 8)
+
+        # Verify against real local survivors.json files when available on this workstation
+        real_root = Path("/Users/prasadmahadik/.gemini/antigravity/scratch/phase-e-results/phase-e")
+        if real_root.is_dir():
+            checked = 0
+            for reg in ("gold", "hard_rft", "k2"):
+                for s in (42, 43):
+                    sp = real_root / reg / f"sparse_{reg}_s{s}" / "survivors.json"
+                    if sp.is_file():
+                        surv = json.loads(sp.read_text(encoding="utf-8"))
+                        plan = ca.build_b2_ablation_plan(reg, s, surv)
+                        self.assertGreater(len(plan), 0, f"Empty plan for real {reg}/s{s}")
+                        checked += 1
+            self.assertEqual(checked, 6, f"Expected all 6 real survivors.json checked, got {checked}")
+
+    def test_40_p2_unsealed_mirror_rejected_b1_low_coherence_b2_base_pvals_and_real_gold_cfg(self):
+        from scripts import run_phase_e_causal_ablation as ca
+        from scripts import run_phase_e_train_controls as tc
+        from scripts import run_phase_e_train_sparse as ts
+
+        # 1. Unsealed mirror directory (missing complete.json) MUST be rejected!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            m_unsealed = root / "mirror" / "sparse_opsd_s42"
+            m_unsealed.mkdir(parents=True)
+            (m_unsealed / "summary.json").write_text('{"truncated')  # no complete.json
+            local_d = root / "local" / "sparse_opsd_s42"
+            self.assertFalse(
+                pec.ensure_unit_present_from_mirror(local_d, m_unsealed, required_rel_files=("summary.json",))
+            )
+            self.assertFalse(local_d.exists())
+
+        # 2. B1 low sign coherence labels mixed_net_promotes instead of unqualified promotes
+        low = ca._resolve_lens_sign(
+            0.01, {"rlens": {"top_probe": "=", "signed_z": 10.0, "max_abs_z": 10.0}}, sign_coherence=0.20
+        )
+        self.assertEqual(low["rlens"]["direction"], "mixed_net_promotes")
+        high = ca._resolve_lens_sign(
+            0.01, {"rlens": {"top_probe": "=", "signed_z": 10.0, "max_abs_z": 10.0}}, sign_coherence=0.85
+        )
+        self.assertEqual(high["rlens"]["direction"], "promotes")
+
+        # 3. BH-FDR helper and B2 paired vs-base p-values
+        qvals = pec.benjamini_hochberg([0.01, 0.04, 0.20, 0.80])
+        self.assertEqual(len(qvals), 4)
+        self.assertAlmostEqual(qvals[0], 0.04, places=6)
+        self.assertTrue(all(0.0 <= q <= 1.0 for q in qvals))
+
+        base_g = {
+            "summary": {"true_math_acc": 0.5, "tokens_mean": 10.0, "capped": 0, "phrasing_audit": {"gold_in_final_sentence_acc": 0.5, "wrong_with_gold_in_final_sentence_count": 0, "blank_lines_mean": 0.0, "frac_with_blank_line": 0.0}},
+            "tm_map": {"q0": 1, "q1": 1, "q2": 0, "q3": 0},
+            "sent_map": {"q0": 1, "q1": 1, "q2": 0, "q3": 0},
+        }
+        unab_g = {
+            "summary": {"true_math_acc": 0.25, "tokens_mean": 20.0, "capped": 1, "phrasing_audit": {"gold_in_final_sentence_acc": 0.25, "wrong_with_gold_in_final_sentence_count": 0, "blank_lines_mean": 1.0, "frac_with_blank_line": 1.0}},
+            "tm_map": {"q0": 1, "q1": 0, "q2": 0, "q3": 0},
+            "sent_map": {"q0": 1, "q1": 0, "q2": 0, "q3": 0},
+        }
+        var_g = {
+            "summary": {"true_math_acc": 0.75, "tokens_mean": 12.0, "capped": 0, "phrasing_audit": {"gold_in_final_sentence_acc": 0.75, "wrong_with_gold_in_final_sentence_count": 0, "blank_lines_mean": 0.0, "frac_with_blank_line": 0.0}},
+            "tm_map": {"q0": 1, "q1": 1, "q2": 1, "q3": 0},
+            "sent_map": {"q0": 1, "q1": 1, "q2": 1, "q3": 0},
+        }
+        comp = ca._compute_b2_variant_comparison(base_g=base_g, unab_g=unab_g, var_g=var_g, base_m=None, unab_m=None, var_m=None)
+        self.assertIn("p_mcnemar_two_sided_vs_base", comp["gsm8k"])
+        self.assertIn("p_mcnemar_gold_in_final_sentence_two_sided_vs_base", comp["gsm8k"])
+        self.assertIn("delta_blank_lines_mean_vs_unablated", comp["gsm8k"])
+
+        # 4. Real script config builders preserve exact Gold identity_sha256
+        sp_cfg = ts.build_sparse_run_cfg(
+            regime="gold", seed=42, train_sha="aaa", val_sha="bbb", l0_lambda=0.0028,
+            total_steps=1024, freeze_after_step=960, warmup_steps=32, microbatch=4, grad_accum=4,
+            read_lr=3e-3, mask_lr=0.10, min_lr_ratio=0.0, consolidation_lr_ratio=0.0,
+            target_k=None, dual_lr=1e-5, run_tag="",
+        )
+        self.assertEqual(
+            set(sp_cfg.keys()),
+            {"stage", "regime", "seed", "mask_noise_seed", "model_id", "model_rev", "train_sha256", "val_sha256",
+             "l0_lambda", "total_steps", "freeze_after_step", "warmup_steps", "microbatch", "grad_accum", "read_lr", "mask_lr"},
+        )
+        ctrl_cfg = tc.build_control_run_cfg(
+            regime="gold", name="gold_reset_l0_s42", arm="arm_b_reset_l0", train_sha="aaa", val_sha="bbb",
+            read_seed=42, data_seed=42, total_steps=1024, warmup_steps=32, microbatch=4, grad_accum=4,
+            read_lr=3e-3, active_canonical={"26": [2189]},
+        )
+        self.assertEqual(
+            set(ctrl_cfg.keys()),
+            {"stage", "regime", "name", "arm", "model_rev", "train_sha256", "val_sha256", "read_seed", "data_seed",
+             "total_steps", "warmup_steps", "microbatch", "grad_accum", "read_lr", "active_by_layer"},
+        )
+
     def test_29_regime_registry_extensibility_and_gold_hash_stability(self):
         # Registry covers all 3 active regimes + future opsd / opd cleanly
         self.assertEqual(pec.PHASE_E_TRAIN_REGIMES, ("gold", "k2", "hard_rft", "opsd", "opd"))
@@ -1615,43 +1902,79 @@ class TestPhaseEContracts(unittest.TestCase):
             with self.assertRaises(IndexError):
                 pec.export_ablated_peft_lora(src_dir, Path(td) / "bad_oob", [(0, 999)], strict_active=True)
 
-            # Compare ablated LoRA logits against FastRewireMLP with targeted z=0 (exact FP32 & BF16)
+            # Compare ablated LoRA logits against FastRewireMLP with targeted z=0 (FP32 vs FP32 < 1e-5, BF16 vs BF16 < 5e-3!)
+            with torch.no_grad():
+                pec.set_fast_rewire_frozen_binary_mask(model_fp32, {0: [7], 1: [5]})
+                logits_rewire_ab = model_fp32(input_ids=ids, use_cache=False).logits
+
+            # Exact algebraic equivalence in FP32 (< 1e-5)
+            clean_fp32 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+            with torch.no_grad():
+                for L, layer in enumerate(clean_fp32.model.layers):
+                    for part in ("gate_proj", "up_proj"):
+                        a = ab_sd[f"base_model.model.model.layers.{L}.mlp.{part}.lora_A.weight"]
+                        b = ab_sd[f"base_model.model.model.layers.{L}.mlp.{part}.lora_B.weight"]
+                        getattr(layer.mlp, part).weight.add_(b @ a)
+                logits_merged_fp32 = clean_fp32(input_ids=ids, use_cache=False).logits
+            self.assertLess(float((logits_rewire_ab - logits_merged_fp32).abs().max().item()), 1e-5)
+
+            # Exact BF16 parity: FastRewireMLP (BF16 trunk + FP32 reads) vs additive LoRA (BF16 trunk + FP32 branch)
+            model_bf16 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.bfloat16)
+            mods_b16 = pec.install_fast_rewire(model_bf16, rank=1, seed=42, mask_init=pec.LOG_ALPHA_INIT)
+            with torch.no_grad():
+                for m_f32, m_b16 in zip(mods, mods_b16):
+                    m_b16.rewire_A_gate.copy_(m_f32.rewire_A_gate)
+                    m_b16.rewire_B_gate.copy_(m_f32.rewire_B_gate)
+                    m_b16.rewire_A_up.copy_(m_f32.rewire_A_up)
+                    m_b16.rewire_B_up.copy_(m_f32.rewire_B_up)
+                pec.set_fast_rewire_frozen_binary_mask(model_bf16, {0: [7], 1: [5]})
+                logits_rewire_bf16 = model_bf16(input_ids=ids, use_cache=False).logits.float()
+
+            class _LoraLinearRef(torch.nn.Module):
+                def __init__(self, base_linear, a_w, b_w):
+                    super().__init__()
+                    self.base_linear = base_linear
+                    self.a_w = a_w
+                    self.b_w = b_w
+
+                def forward(self, x):
+                    base_out = self.base_linear(x)
+                    delta = (x.float() @ self.a_w.T) @ self.b_w.T
+                    return base_out + delta.to(base_out.dtype)
+
+            clean_bf16_alg = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.bfloat16)
+            for L, layer in enumerate(clean_bf16_alg.model.layers):
+                for part in ("gate_proj", "up_proj"):
+                    a = ab_sd[f"base_model.model.model.layers.{L}.mlp.{part}.lora_A.weight"]
+                    b = ab_sd[f"base_model.model.model.layers.{L}.mlp.{part}.lora_B.weight"]
+                    setattr(layer.mlp, part, _LoraLinearRef(getattr(layer.mlp, part), a, b))
+            with torch.no_grad():
+                logits_lora_bf16 = clean_bf16_alg(input_ids=ids, use_cache=False).logits.float()
+            self.assertLess(float((logits_rewire_bf16 - logits_lora_bf16).abs().max().item()), 5e-3)
+
+            # Real PEFT PeftModel check when peft is installed (e.g. on RunPod / CI with peft)
             try:
                 from peft import PeftModel
                 has_peft = True
             except ModuleNotFoundError:
                 has_peft = False
 
-            # Use exact weights from model_fp32 with targeted neurons turned off
-            with torch.no_grad():
-                pec.set_fast_rewire_frozen_binary_mask(model_fp32, {0: [7], 1: [5]})
-                logits_rewire_ab = model_fp32(input_ids=ids, use_cache=False).logits
-
             if has_peft:
-                clean_fp32 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
-                pm_fp32 = PeftModel.from_pretrained(clean_fp32, str(ab_dir))
+                clean_p32 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
+                pm_fp32 = PeftModel.from_pretrained(clean_p32, str(ab_dir))
                 pm_fp32.eval()
                 with torch.no_grad():
                     logits_peft_fp32 = pm_fp32(input_ids=ids, use_cache=False).logits
                 self.assertLess(float((logits_rewire_ab - logits_peft_fp32).abs().max().item()), 1e-5)
 
-                clean_bf16 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.bfloat16)
-                pm_bf16 = PeftModel.from_pretrained(clean_bf16, str(ab_dir))
+                clean_p16 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.bfloat16)
+                pm_bf16 = PeftModel.from_pretrained(clean_p16, str(ab_dir))
                 pm_bf16.eval()
                 with torch.no_grad():
                     logits_peft_bf16 = pm_bf16(input_ids=ids, use_cache=False).logits.float()
-                self.assertLess(float((logits_rewire_ab - logits_peft_bf16).abs().max().item()), 5e-3)
+                self.assertLess(float((logits_rewire_bf16 - logits_peft_bf16).abs().max().item()), 5e-3)
             else:
-                # Direct algebraic equivalence check: ΔW_p = B_p @ A_p matches FastRewireMLP
-                clean_fp32 = _make_tiny_llama_model(n_layers=2, hidden=16, inter=24, vocab=64, dtype=torch.float32)
-                with torch.no_grad():
-                    for L, layer in enumerate(clean_fp32.model.layers):
-                        for part in ("gate_proj", "up_proj"):
-                            a = ab_sd[f"base_model.model.model.layers.{L}.mlp.{part}.lora_A.weight"]
-                            b = ab_sd[f"base_model.model.model.layers.{L}.mlp.{part}.lora_B.weight"]
-                            getattr(layer.mlp, part).weight.add_(b @ a)
-                    logits_merged_fp32 = clean_fp32(input_ids=ids, use_cache=False).logits
-                self.assertLess(float((logits_rewire_ab - logits_merged_fp32).abs().max().item()), 1e-5)
+                print("[note] peft not installed in this env; verified algebraic FP32+BF16 equivalence (re-run PeftModel check on Pod).", flush=True)
 
     def test_33_wave3_b1_activation_shifts_alignment_signs_and_lens_join(self):
         import torch
@@ -1745,7 +2068,7 @@ class TestPhaseEContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             ca.build_b2_ablation_plan("opsd", 42, opsd_42, custom_groups={"bad": [(99, 1)]})
 
-        # Phrasing audit distinguishes TM correct vs phrasing miss vs wrong/capped
+        # Phrasing audit distinguishes TM correct vs phrasing miss vs wrong/capped (blank-line invariant)
         audit = pec.compute_gsm8k_phrasing_audit([
             {"id": "q1", "gold": "#### 16", "capped": False, "text": "Total is 16.\n\n#### 16"},
             {"id": "q2", "gold": "#### 16", "capped": False, "text": "We compute it.\n\nCynthia will spend $16 after 60 days."},
@@ -1753,9 +2076,11 @@ class TestPhaseEContracts(unittest.TestCase):
             {"id": "q4", "gold": "#### 16", "capped": True, "text": "Total is 16."},
         ])
         self.assertEqual(audit["tm_correct"], 1)
-        self.assertEqual(audit["gold_in_final_para_correct"], 2)
-        self.assertEqual(audit["wrong_with_gold_in_final_para_count"], 1)
+        self.assertEqual(audit["gold_in_final_sentence_correct"], 2)
+        self.assertEqual(audit["wrong_with_gold_in_final_sentence_count"], 1)
         self.assertAlmostEqual(audit["phrasing_gap_pp"], 25.0, places=3)
+        self.assertAlmostEqual(audit["blank_lines_mean"], 0.5, places=4)
+        self.assertAlmostEqual(audit["frac_with_blank_line"], 0.5, places=4)
 
     def test_35_wave3_interrupted_stage_resume_and_identity_invalidation(self):
         from scripts import run_phase_e_causal_ablation as ca

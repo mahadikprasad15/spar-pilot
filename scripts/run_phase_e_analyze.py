@@ -162,6 +162,7 @@ def run_val_ce_decomposition(
         )
 
     print(f"[ce_decomp:{regime}] Computing Base & Dense per-token FP32 NLL on {len(val_items)} val items ...", flush=True)
+    pec.ensure_base_model_present(model_dir)
     base = AutoModelForCausalLM.from_pretrained(
         str(model_dir), torch_dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True
     ).to("cuda")
@@ -349,7 +350,18 @@ def _load_prefix_bank_from_responses(
         if len(ids) <= len(prefix):
             continue
         labels = [-100] * len(prefix) + ids[len(prefix) :]
-        out.append({"id": str(r.get("id", len(out))), "input_ids": ids, "labels": labels, "prompt_tokens": len(prefix)})
+        is_math500 = ("answer" in r) and ("gold" not in r)
+        rec_out: dict[str, Any] = {
+            "id": str(r.get("id", len(out))),
+            "input_ids": ids,
+            "labels": labels,
+            "prompt_tokens": len(prefix),
+            "answer_format": "math500_boxed" if is_math500 else "gsm8k_numeric",
+        }
+        gold_val = r.get("gold") if r.get("gold") is not None else r.get("answer")
+        if gold_val is not None:
+            rec_out["gold"] = str(gold_val)
+        out.append(rec_out)
     return out
 
 
@@ -377,7 +389,24 @@ def _join_responses_with_prompts(responses_path: Path, prompts_jsonl: Path, toke
         if len(ids) <= len(prefix):
             continue
         labels = [-100] * len(prefix) + ids[len(prefix) :]
-        out.append({"id": qid, "input_ids": ids, "labels": labels, "prompt_tokens": len(prefix)})
+        has_gold = (r.get("gold") is not None) or (src.get("gold") is not None)
+        has_answer = (r.get("answer") is not None) or (src.get("answer") is not None)
+        is_math500 = has_answer and not has_gold
+        gold_val = (
+            r.get("gold")
+            if r.get("gold") is not None
+            else (src.get("gold") if src.get("gold") is not None else (r.get("answer") if r.get("answer") is not None else src.get("answer")))
+        )
+        rec_out: dict[str, Any] = {
+            "id": qid,
+            "input_ids": ids,
+            "labels": labels,
+            "prompt_tokens": len(prefix),
+            "answer_format": "math500_boxed" if is_math500 else "gsm8k_numeric",
+        }
+        if gold_val is not None:
+            rec_out["gold"] = str(gold_val)
+        out.append(rec_out)
     return out
 
 
@@ -431,6 +460,7 @@ def run_dense_forward_kl(
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    pec.ensure_base_model_present(model_dir)
     tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
 
     banks: dict[str, list[dict[str, Any]]] = {}
@@ -638,6 +668,7 @@ def run_lens_and_subspace_audit(
     jlens = pec.load_neuronpedia_lens_pt(jlens_path)
     rlens = pec.load_neuronpedia_lens_pt(rlens_path)
 
+    pec.ensure_base_model_present(model_dir)
     tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
     id_to_str = [tok.decode([i], skip_special_tokens=False) for i in range(len(tok))]
 

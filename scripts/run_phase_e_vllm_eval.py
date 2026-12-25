@@ -433,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
     math500_sha = pec.file_sha256(math500_path) if math500_items else None
 
     if mode_info["is_parity_gate"]:
+        pec.ensure_base_model_present(args.model_dir)
         _run_pytorch_vs_vllm_parity_gate(
             model_dir=args.model_dir,
             work_root=args.work_root,
@@ -515,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         from vllm import LLM
         from vllm.lora.request import LoRARequest as _LoRARequest
 
+        pec.ensure_base_model_present(args.model_dir)
         tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir), local_files_only=True)
         LoRARequest = _LoRARequest
         print(f"[vllm_eval:{args.mode}] Initializing persistent vLLM BF16 LoRA engine (max_lora_rank=8) for {len(specs)} models ...", flush=True)

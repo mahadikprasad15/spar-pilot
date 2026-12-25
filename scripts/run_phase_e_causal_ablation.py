@@ -131,37 +131,48 @@ def build_b2_ablation_plan(
 
         if key in CURATED_B2_PRESETS:
             for gname, gneurons in CURATED_B2_PRESETS[key]:
-                present = [n for n in gneurons if n in surv_set]
-                if present:
-                    groups.append((gname, present))
+                missing = [n for n in gneurons if n not in surv_set]
+                if missing:
+                    raise ValueError(
+                        f"Curated group {gname!r} for {regime}/s{seed} is missing expected survivor(s): {missing}"
+                    )
+                groups.append((gname, list(gneurons)))
         elif str(regime) == "hard_rft":
-            l30 = [(30, 1457)] if (30, 1457) in surv_set else []
-            core_present = sorted(surv_set & core5_set)
+            missing_core = sorted(core5_set - surv_set)
+            if missing_core:
+                raise ValueError(
+                    f"Curated group 'ablate_shared_core5' for {regime}/s{seed} is missing expected survivor(s): {missing_core}"
+                )
+            if (30, 1457) not in surv_set:
+                raise ValueError(
+                    f"Curated group 'ablate_l30_1457' for {regime}/s{seed} is missing expected survivor (30, 1457)"
+                )
+            l30 = [(30, 1457)]
+            core_present = sorted(core5_set)
             non_core = sorted(surv_set - core5_set)
             non_core_ex_l30 = sorted(surv_set - (core5_set | {(30, 1457)}))
-            if l30:
-                groups.append(("ablate_l30_1457", l30))
-            if core_present:
-                groups.append(("ablate_shared_core5", core_present))
-            if l30 and core_present:
-                groups.append(("ablate_l30_1457_and_core5", sorted(set(l30) | set(core_present))))
+            groups.append(("ablate_l30_1457", l30))
+            groups.append(("ablate_shared_core5", core_present))
+            groups.append(("ablate_l30_1457_and_core5", sorted(set(l30) | set(core_present))))
             if non_core_ex_l30:
                 groups.append(("ablate_non_core_except_l30_1457", non_core_ex_l30))
             if non_core:
                 groups.append(("ablate_all_non_core", non_core))
         elif str(regime) == "k2":
-            core_present = sorted(surv_set & core5_set)
+            missing_core = sorted(core5_set - surv_set)
+            if missing_core:
+                raise ValueError(
+                    f"Curated group 'ablate_shared_core5' for {regime}/s{seed} is missing expected survivor(s): {missing_core}"
+                )
+            core_present = sorted(core5_set)
             non_core = sorted(surv_set - core5_set)
-            l27 = [(27, 5147)] if (27, 5147) in surv_set else []
-            l29_core4 = sorted(surv_set & (core5_set - {(27, 5147)}))
-            if core_present:
-                groups.append(("ablate_shared_core5", core_present))
+            l27 = [(27, 5147)]
+            l29_core4 = sorted(core5_set - {(27, 5147)})
+            groups.append(("ablate_shared_core5", core_present))
             if non_core:
                 groups.append(("ablate_all_non_core", non_core))
-            if l27:
-                groups.append(("ablate_l27_5147", l27))
-            if l29_core4:
-                groups.append(("ablate_l29_core4", l29_core4))
+            groups.append(("ablate_l27_5147", l27))
+            groups.append(("ablate_l29_core4", l29_core4))
         else:
             # Dynamic fallback for future regimes (opsd / opd / custom)
             if other_seed_survivors is not None:
@@ -204,7 +215,10 @@ def build_b2_ablation_plan(
                 )
             groups.append((str(gname), clean))
 
-    return _dedup_groups(groups)
+    plan = _dedup_groups(groups)
+    if not plan:
+        raise ValueError(f"Empty B2 ablation plan for {regime}/s{seed} (plan_mode={plan_mode!r})")
+    return plan
 
 
 # ==============================================================================
@@ -229,10 +243,16 @@ def _build_lens_lookup(lens_audit_path: Path, sparse_model_key: str) -> dict[tup
     return out
 
 
-def _resolve_lens_sign(mean_delta_a: float, lens_entry: Mapping[str, Any] | None) -> dict[str, Any] | None:
+def _resolve_lens_sign(
+    mean_delta_a: float,
+    lens_entry: Mapping[str, Any] | None,
+    *,
+    sign_coherence: float | None = None,
+) -> dict[str, Any] | None:
     if not lens_entry:
         return None
     out: dict[str, Any] = {}
+    is_mixed = (sign_coherence is not None) and (float(sign_coherence) < 0.5)
     for lens_name in ("rlens", "jlens"):
         sub = lens_entry.get(lens_name)
         if not sub:
@@ -241,15 +261,46 @@ def _resolve_lens_sign(mean_delta_a: float, lens_entry: Mapping[str, Any] | None
         eff = 0.0
         if abs(mean_delta_a) > 1e-12 and abs(sz) > 1e-12:
             eff = math.copysign(1.0, mean_delta_a) * sz
-        direction = "promotes" if eff > 1e-12 else ("suppresses" if eff < -1e-12 else "neutral")
+        if eff > 1e-12:
+            direction = "mixed_net_promotes" if is_mixed else "promotes"
+        elif eff < -1e-12:
+            direction = "mixed_net_suppresses" if is_mixed else "suppresses"
+        else:
+            direction = "neutral"
         out[lens_name] = {
             "top_probe": sub.get("top_probe"),
             "signed_z": sz,
             "max_abs_z": sub.get("max_abs_z"),
             "effective_signed_z": round(eff, 4),
             "direction": direction,
+            "sign_coherence": round(float(sign_coherence), 4) if sign_coherence is not None else None,
         }
     return out or None
+
+
+def _build_b1_unit_cfg(
+    *,
+    regime: str,
+    seed: int,
+    rewire_state_sha256: str,
+    val_sha256: str,
+    gsm8k_base_sha256: str,
+    math500_base_sha256: str,
+    lens_audit_sha256: str,
+    b1_max_items: int,
+) -> dict[str, Any]:
+    return {
+        "stage": "phase_e_wave3_b1_v2",
+        "regime": str(regime),
+        "seed": int(seed),
+        "model_rev": pec.LLAMA31_8B_REV,
+        "rewire_state_sha256": str(rewire_state_sha256),
+        "val_sha256": str(val_sha256),
+        "gsm8k_base_sha256": str(gsm8k_base_sha256),
+        "math500_base_sha256": str(math500_base_sha256),
+        "lens_audit_sha256": str(lens_audit_sha256),
+        "b1_max_items": int(b1_max_items),
+    }
 
 
 def collect_b1_activation_shifts(
@@ -371,6 +422,7 @@ def collect_b1_activation_shifts(
                     resp_ids,
                     resp_strs,
                     gold_str=it.get("gold"),
+                    answer_format=str(it.get("answer_format", "gsm8k_numeric")),
                     special_ids=pec.LLAMA3_SPECIAL_IDS,
                 )
                 n_ans = len(resp_ids)
@@ -601,7 +653,7 @@ def collect_b1_activation_shifts(
             "by_position": by_position,
             "top_pos_contexts": top_pos,
             "top_neg_contexts": top_neg,
-            "lens_sign_resolution": _resolve_lens_sign(mean_delta, lens_entry),
+            "lens_sign_resolution": _resolve_lens_sign(mean_delta, lens_entry, sign_coherence=sign_coherence),
         })
 
     return {
@@ -647,6 +699,8 @@ def run_b1_activations(
     work_root: Path,
     mirror_root: Path | None,
     b1_max_items: int = 128,
+    skip_math500: bool = False,
+    allow_missing_rollouts: bool = False,
 ) -> dict[str, Any]:
     """Run Stage B1 across requested seeds with per-seed ``complete.json`` sealing & mirror restore."""
     rdir = work_root / regime
@@ -660,7 +714,8 @@ def run_b1_activations(
     )
     if mirror_root is not None:
         pec.ensure_file_present_from_mirror(data_dir / "gsm8k_test1319.jsonl", mirror_root / "data" / "gsm8k_test1319.jsonl")
-        pec.ensure_file_present_from_mirror(data_dir / "math500_test.jsonl", mirror_root / "data" / "math500_test.jsonl")
+        if not skip_math500:
+            pec.ensure_file_present_from_mirror(data_dir / "math500_test.jsonl", mirror_root / "data" / "math500_test.jsonl")
         for src_reg in (regime, "gold", "scout"):
             for bench_dir in ("eval_test1319", "eval_math500"):
                 pec.ensure_unit_present_from_mirror(
@@ -680,11 +735,11 @@ def run_b1_activations(
             required_rel_files=("rewire_state.safetensors", "survivors.json"),
         )
 
-    # Check which seeds still need computation before loading model
-    seed_meta: dict[int, dict[str, Any]] = {}
-    pending_seeds: list[int] = []
     val_path = resolved_data_dir / f"{regime}_val.jsonl"
-    val_sha = pec.file_sha256(val_path) if val_path.is_file() else "missing"
+    if not val_path.is_file():
+        raise FileNotFoundError(f"Missing required val JSONL for B1: {val_path}")
+    val_sha = pec.file_sha256(val_path)
+
     gsm_resp = next(
         (
             p
@@ -709,9 +764,27 @@ def run_b1_activations(
         ),
         None,
     )
-    gsm_sha = pec.file_sha256(gsm_resp) if gsm_resp else "missing"
-    m500_sha = pec.file_sha256(m500_resp) if m500_resp else "missing"
+    gsm_prompts = data_dir / "gsm8k_test1319.jsonl"
+    m500_prompts = data_dir / "math500_test.jsonl"
+    if not allow_missing_rollouts:
+        if gsm_resp is None or not gsm_prompts.is_file():
+            raise FileNotFoundError(
+                f"B1 requires GSM8K base rollout responses and prompts (resp={gsm_resp}, prompts={gsm_prompts}). "
+                "Pass --allow-missing-rollouts only for debugging."
+            )
+        if not skip_math500 and (m500_resp is None or not m500_prompts.is_file()):
+            raise FileNotFoundError(
+                f"B1 requires MATH-500 base rollout responses and prompts (resp={m500_resp}, prompts={m500_prompts}). "
+                "Pass --skip-math500 or --allow-missing-rollouts only if intentionally omitting MATH-500."
+            )
 
+    gsm_sha = pec.file_sha256(gsm_resp) if gsm_resp else "missing"
+    m500_sha = pec.file_sha256(m500_resp) if (m500_resp and not skip_math500) else ("skipped" if skip_math500 else "missing")
+    lens_audit_path = rdir / "analysis" / "lens_subspace_audit.json"
+    lens_audit_sha = pec.file_sha256(lens_audit_path) if lens_audit_path.is_file() else "missing"
+
+    seed_meta: dict[int, dict[str, Any]] = {}
+    pending_seeds: list[int] = []
     for s in seeds:
         sdir = rdir / f"sparse_{regime}_s{s}"
         state_path = sdir / "rewire_state.safetensors"
@@ -719,17 +792,16 @@ def run_b1_activations(
         if not state_path.is_file() or not surv_path.is_file():
             raise FileNotFoundError(f"Missing sparse state/survivors for {regime}/s{s}: {sdir}")
         unit_name = f"{regime}_sparse_s{s}"
-        cfg = {
-            "stage": "phase_e_wave3_b1_v1",
-            "regime": regime,
-            "seed": int(s),
-            "model_rev": pec.LLAMA31_8B_REV,
-            "rewire_state_sha256": pec.file_sha256(state_path),
-            "val_sha256": val_sha,
-            "gsm8k_base_sha256": gsm_sha,
-            "math500_base_sha256": m500_sha,
-            "b1_max_items": int(b1_max_items),
-        }
+        cfg = _build_b1_unit_cfg(
+            regime=regime,
+            seed=int(s),
+            rewire_state_sha256=pec.file_sha256(state_path),
+            val_sha256=val_sha,
+            gsm8k_base_sha256=gsm_sha,
+            math500_base_sha256=m500_sha,
+            lens_audit_sha256=lens_audit_sha,
+            b1_max_items=b1_max_items,
+        )
         id_sha = pec.compute_identity_sha256(cfg)
         unit_dir = b1_root / unit_name
         m_unit_dir = (m_b1_root / unit_name) if m_b1_root else None
@@ -750,18 +822,19 @@ def run_b1_activations(
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
+        pec.ensure_base_model_present(model_dir)
         tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
         banks: dict[str, list[dict[str, Any]]] = {}
         val_items = pdc.load_items_or_sequences(val_path)
         val_items.sort(key=lambda r: str(r.get("id", "")))
         banks["regime_val"] = val_items[: int(b1_max_items)]
 
-        if gsm_resp is not None and (data_dir / "gsm8k_test1319.jsonl").exists():
-            b_gsm = an._join_responses_with_prompts(gsm_resp, data_dir / "gsm8k_test1319.jsonl", tok, max_items=b1_max_items)
+        if gsm_resp is not None and gsm_prompts.exists():
+            b_gsm = an._join_responses_with_prompts(gsm_resp, gsm_prompts, tok, max_items=b1_max_items)
             if b_gsm:
                 banks["gsm8k_base_rollout"] = b_gsm
-        if m500_resp is not None and (data_dir / "math500_test.jsonl").exists():
-            b_m500 = an._join_responses_with_prompts(m500_resp, data_dir / "math500_test.jsonl", tok, max_items=b1_max_items)
+        if not skip_math500 and m500_resp is not None and m500_prompts.exists():
+            b_m500 = an._join_responses_with_prompts(m500_resp, m500_prompts, tok, max_items=b1_max_items)
             if b_m500:
                 banks["math500_base_rollout"] = b_m500
 
@@ -775,7 +848,6 @@ def run_b1_activations(
         pec.install_fast_rewire(model, rank=1, seed=42)
         pec.set_fast_rewire_gate(model, None)
 
-        lens_audit_path = rdir / "analysis" / "lens_subspace_audit.json"
         for s in pending_seeds:
             meta = seed_meta[s]
             unit_dir = meta["unit_dir"]
@@ -800,6 +872,8 @@ def run_b1_activations(
                 "model": meta["unit_name"],
                 "n_survivors": len(survivors),
                 "b1_max_items": int(b1_max_items),
+                "lens_audit_sha256": lens_audit_sha,
+                "attribution_note": "whole_model_rewired_minus_base_includes_upstream_layers",
                 "wall_sec": round(wall, 2),
                 "banks": banks_out,
                 "math500_vs_gsm8k_ratios": _compute_bank_ratios(banks_out),
@@ -827,11 +901,13 @@ def run_b1_activations(
         by_seed[meta["unit_name"]] = json.loads((meta["unit_dir"] / "summary.json").read_text(encoding="utf-8"))
 
     out = {
-        "stage": "phase_e_wave3_b1_v1",
+        "stage": "phase_e_wave3_b1_v2",
         "complete": True,
         "regime": regime,
         "seeds": [int(s) for s in seeds],
         "b1_max_items": int(b1_max_items),
+        "attribution_note": "whole_model_rewired_minus_base_includes_upstream_layers",
+        "lens_audit_sha256": lens_audit_sha,
         "models": by_seed,
     }
     out_path = causal_dir / "b1_activation_shifts.json"
@@ -900,10 +976,10 @@ def _summarize_gsm8k_unit(unit_dir: Path) -> dict[str, Any]:
     summ = json.loads((unit_dir / "summary.json").read_text(encoding="utf-8"))
     recs = pdc.load_items_or_sequences(unit_dir / "responses.jsonl")
     phrasing = summ.get("phrasing_audit")
-    if phrasing is None:
+    if phrasing is None or "per_item_gold_in_final_sentence" not in phrasing:
         phrasing = pec.compute_gsm8k_phrasing_audit(recs)
     tm_map = {str(r["id"]): int(bool(r.get("true_math_correct", False))) for r in recs}
-    para_map = {k: int(bool(v)) for k, v in phrasing["per_item_gold_in_final_para"].items()}
+    sent_map = {k: int(bool(v)) for k, v in phrasing["per_item_gold_in_final_sentence"].items()}
     return {
         "summary": {
             "n": summ["n"],
@@ -913,11 +989,83 @@ def _summarize_gsm8k_unit(unit_dir: Path) -> dict[str, Any]:
             "tokens_mean": summ["tokens_mean"],
             "capped": summ["capped"],
             "v3_ok_tm_miss_count": len(summ.get("v3_ok_tm_miss_ids", [])),
-            "phrasing_audit": {k: v for k, v in phrasing.items() if k != "per_item_gold_in_final_para"},
+            "phrasing_audit": {k: v for k, v in phrasing.items() if k != "per_item_gold_in_final_sentence"},
         },
         "tm_map": tm_map,
-        "para_map": para_map,
+        "sent_map": sent_map,
     }
+
+
+def _compute_b2_variant_comparison(
+    *,
+    base_g: Mapping[str, Any],
+    unab_g: Mapping[str, Any],
+    var_g: Mapping[str, Any],
+    base_m: Mapping[str, Any] | None = None,
+    unab_m: Mapping[str, Any] | None = None,
+    var_m: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute exact paired McNemar stats vs BOTH unablated and base for one ablated variant."""
+    cmp_tm_u = _paired_binary_comparison(unab_g["tm_map"], var_g["tm_map"])
+    cmp_tm_b = _paired_binary_comparison(base_g["tm_map"], var_g["tm_map"])
+    cmp_sent_u = _paired_binary_comparison(unab_g["sent_map"], var_g["sent_map"])
+    cmp_sent_b = _paired_binary_comparison(base_g["sent_map"], var_g["sent_map"])
+
+    v_ph = var_g["summary"]["phrasing_audit"]
+    u_ph = unab_g["summary"]["phrasing_audit"]
+    out: dict[str, Any] = {
+        "gsm8k": {
+            **var_g["summary"],
+            "delta_tm_pp_vs_unablated": round(100.0 * (var_g["summary"]["true_math_acc"] - unab_g["summary"]["true_math_acc"]), 4),
+            "delta_tm_pp_vs_base": round(100.0 * (var_g["summary"]["true_math_acc"] - base_g["summary"]["true_math_acc"]), 4),
+            "fixes_vs_unablated": cmp_tm_u["fixes"],
+            "regs_vs_unablated": cmp_tm_u["regs"],
+            "p_mcnemar_two_sided_vs_unablated": cmp_tm_u["p_mcnemar_two_sided"],
+            "fixes_vs_base": cmp_tm_b["fixes"],
+            "regs_vs_base": cmp_tm_b["regs"],
+            "p_mcnemar_two_sided_vs_base": cmp_tm_b["p_mcnemar_two_sided"],
+            "delta_gold_in_final_sentence_pp_vs_unablated": round(
+                100.0 * (v_ph["gold_in_final_sentence_acc"] - u_ph["gold_in_final_sentence_acc"]),
+                4,
+            ),
+            "delta_wrong_with_gold_in_final_sentence_count": int(
+                v_ph["wrong_with_gold_in_final_sentence_count"] - u_ph["wrong_with_gold_in_final_sentence_count"]
+            ),
+            "p_mcnemar_gold_in_final_sentence_two_sided_vs_unablated": cmp_sent_u["p_mcnemar_two_sided"],
+            "p_mcnemar_gold_in_final_sentence_two_sided_vs_base": cmp_sent_b["p_mcnemar_two_sided"],
+            "delta_blank_lines_mean_vs_unablated": round(
+                float(v_ph["blank_lines_mean"]) - float(u_ph["blank_lines_mean"]), 4
+            ),
+            "delta_frac_with_blank_line_vs_unablated": round(
+                float(v_ph["frac_with_blank_line"]) - float(u_ph["frac_with_blank_line"]), 4
+            ),
+            "delta_tokens_vs_unablated": round(var_g["summary"]["tokens_mean"] - unab_g["summary"]["tokens_mean"], 2),
+            "delta_capped_vs_unablated": int(var_g["summary"]["capped"] - unab_g["summary"]["capped"]),
+        }
+    }
+    if var_m is not None and unab_m is not None and base_m is not None:
+        cmp_m_u = _paired_binary_comparison(unab_m["ok_map"], var_m["ok_map"])
+        cmp_m_b = _paired_binary_comparison(base_m["ok_map"], var_m["ok_map"])
+        by_lvl_delta = {}
+        for lvl, info in var_m["summary"]["by_level"].items():
+            u_info = unab_m["summary"]["by_level"].get(lvl)
+            if u_info is not None:
+                by_lvl_delta[lvl] = round(100.0 * (info["acc"] - u_info["acc"]), 2)
+        out["math500"] = {
+            **var_m["summary"],
+            "delta_acc_pp_vs_unablated": round(100.0 * (var_m["summary"]["acc"] - unab_m["summary"]["acc"]), 4),
+            "delta_acc_pp_vs_base": round(100.0 * (var_m["summary"]["acc"] - base_m["summary"]["acc"]), 4),
+            "fixes_vs_unablated": cmp_m_u["fixes"],
+            "regs_vs_unablated": cmp_m_u["regs"],
+            "p_mcnemar_two_sided_vs_unablated": cmp_m_u["p_mcnemar_two_sided"],
+            "fixes_vs_base": cmp_m_b["fixes"],
+            "regs_vs_base": cmp_m_b["regs"],
+            "p_mcnemar_two_sided_vs_base": cmp_m_b["p_mcnemar_two_sided"],
+            "delta_tokens_vs_unablated": round(var_m["summary"]["tokens_mean"] - unab_m["summary"]["tokens_mean"], 2),
+            "delta_capped_vs_unablated": int(var_m["summary"]["capped"] - unab_m["summary"]["capped"]),
+            "by_level_delta_pp_vs_unablated": by_lvl_delta,
+        }
+    return out
 
 
 def _summarize_math500_unit(unit_dir: Path) -> dict[str, Any]:
@@ -970,7 +1118,12 @@ def run_b2_surgical_ablations(
             pec.ensure_file_present_from_mirror(math500_path, mirror_root / "data" / "math500_test.jsonl")
 
     gsm8k_items = pdc.load_items_or_sequences(gsm8k_path)
-    math500_items = pdc.load_items_or_sequences(math500_path) if (not skip_math500 and math500_path.is_file()) else []
+    if not skip_math500 and not math500_path.is_file():
+        raise FileNotFoundError(
+            f"Missing required MATH-500 dataset for B2: {math500_path}. "
+            "Pass --skip-math500 only if intentionally omitting MATH-500."
+        )
+    math500_items = pdc.load_items_or_sequences(math500_path) if not skip_math500 else []
     gsm8k_sha = pec.file_sha256(gsm8k_path)
     math500_sha = pec.file_sha256(math500_path) if math500_items else None
 
@@ -1117,6 +1270,7 @@ def run_b2_surgical_ablations(
         from vllm import LLM
         from vllm.lora.request import LoRARequest as _LoRARequest
 
+        pec.ensure_base_model_present(model_dir)
         tokenizer = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
         LoRARequest = _LoRARequest
         print(
@@ -1198,8 +1352,8 @@ def run_b2_surgical_ablations(
                 pec.mirror_dir_bytes(gdir, sp["m_g_dir"])
             print(
                 f"  [{idx}/{len(specs)}] gsm8k:{name:44s} | TM={100*summary_full['true_math_acc']:6.2f}% | "
-                f"para={100*phrasing['gold_in_final_para_acc']:6.2f}% | len={summary_full['tokens_mean']:5.1f} | "
-                f"cap={summary_full['capped']:3d} | {wall:.1f}s",
+                f"sent={100*phrasing['gold_in_final_sentence_acc']:6.2f}% | bl={phrasing['blank_lines_mean']:.2f} | "
+                f"len={summary_full['tokens_mean']:5.1f} | cap={summary_full['capped']:3d} | {wall:.1f}s",
                 flush=True,
             )
 
@@ -1243,12 +1397,13 @@ def run_b2_surgical_ablations(
     if llm is not None:
         del llm
 
-    # Aggregate results with exact paired deltas vs unablated and base
+    # Aggregate results with exact paired deltas vs unablated AND base + BH-FDR q-values
     spec_by_name = {sp["name"]: sp for sp in specs}
     base_g = _summarize_gsm8k_unit(spec_by_name["base"]["g_dir"])
     base_m = _summarize_math500_unit(spec_by_name["base"]["m_dir"]) if math500_items else None
 
     seeds_report: dict[str, Any] = {}
+    all_p_refs: list[tuple[dict[str, Any], str, float]] = []
     for s in seeds:
         s_int = int(s)
         unab_name = f"{regime}_sparse_s{s_int}"
@@ -1258,56 +1413,22 @@ def run_b2_surgical_ablations(
         var_entries: list[dict[str, Any]] = []
         for vsp in variants_by_seed[s_int]:
             vg = _summarize_gsm8k_unit(vsp["g_dir"])
-            cmp_tm_u = _paired_binary_comparison(unab_g["tm_map"], vg["tm_map"])
-            cmp_para_u = _paired_binary_comparison(unab_g["para_map"], vg["para_map"])
+            vm = _summarize_math500_unit(vsp["m_dir"]) if math500_items else None
+            comp = _compute_b2_variant_comparison(
+                base_g=base_g, unab_g=unab_g, var_g=vg, base_m=base_m, unab_m=unab_m, var_m=vm
+            )
             entry: dict[str, Any] = {
                 "name": vsp["name"],
                 "group_name": vsp["group_name"],
                 "ablated_neurons": [[L, idx] for L, idx in vsp["ablate_neurons"]],
                 "n_ablated": len(vsp["ablate_neurons"]),
                 "ablation_manifest": vsp["manifest"],
-                "gsm8k": {
-                    **vg["summary"],
-                    "delta_tm_pp_vs_unablated": round(100.0 * (vg["summary"]["true_math_acc"] - unab_g["summary"]["true_math_acc"]), 4),
-                    "delta_tm_pp_vs_base": round(100.0 * (vg["summary"]["true_math_acc"] - base_g["summary"]["true_math_acc"]), 4),
-                    "fixes_vs_unablated": cmp_tm_u["fixes"],
-                    "regs_vs_unablated": cmp_tm_u["regs"],
-                    "p_mcnemar_two_sided_vs_unablated": cmp_tm_u["p_mcnemar_two_sided"],
-                    "delta_gold_in_final_para_pp_vs_unablated": round(
-                        100.0 * (
-                            vg["summary"]["phrasing_audit"]["gold_in_final_para_acc"]
-                            - unab_g["summary"]["phrasing_audit"]["gold_in_final_para_acc"]
-                        ),
-                        4,
-                    ),
-                    "delta_wrong_with_gold_in_final_para_count": int(
-                        vg["summary"]["phrasing_audit"]["wrong_with_gold_in_final_para_count"]
-                        - unab_g["summary"]["phrasing_audit"]["wrong_with_gold_in_final_para_count"]
-                    ),
-                    "p_mcnemar_gold_in_final_para_two_sided_vs_unablated": cmp_para_u["p_mcnemar_two_sided"],
-                    "delta_tokens_vs_unablated": round(vg["summary"]["tokens_mean"] - unab_g["summary"]["tokens_mean"], 2),
-                    "delta_capped_vs_unablated": int(vg["summary"]["capped"] - unab_g["summary"]["capped"]),
-                },
+                **comp,
             }
-            if math500_items and unab_m is not None and base_m is not None:
-                vm = _summarize_math500_unit(vsp["m_dir"])
-                cmp_m_u = _paired_binary_comparison(unab_m["ok_map"], vm["ok_map"])
-                by_lvl_delta = {}
-                for lvl, info in vm["summary"]["by_level"].items():
-                    u_info = unab_m["summary"]["by_level"].get(lvl)
-                    if u_info is not None:
-                        by_lvl_delta[lvl] = round(100.0 * (info["acc"] - u_info["acc"]), 2)
-                entry["math500"] = {
-                    **vm["summary"],
-                    "delta_acc_pp_vs_unablated": round(100.0 * (vm["summary"]["acc"] - unab_m["summary"]["acc"]), 4),
-                    "delta_acc_pp_vs_base": round(100.0 * (vm["summary"]["acc"] - base_m["summary"]["acc"]), 4),
-                    "fixes_vs_unablated": cmp_m_u["fixes"],
-                    "regs_vs_unablated": cmp_m_u["regs"],
-                    "p_mcnemar_two_sided_vs_unablated": cmp_m_u["p_mcnemar_two_sided"],
-                    "delta_tokens_vs_unablated": round(vm["summary"]["tokens_mean"] - unab_m["summary"]["tokens_mean"], 2),
-                    "delta_capped_vs_unablated": int(vm["summary"]["capped"] - unab_m["summary"]["capped"]),
-                    "by_level_delta_pp_vs_unablated": by_lvl_delta,
-                }
+            all_p_refs.append((entry["gsm8k"], "bh_fdr_q_vs_unablated", float(entry["gsm8k"]["p_mcnemar_two_sided_vs_unablated"])))
+            all_p_refs.append((entry["gsm8k"], "bh_fdr_q_gold_in_final_sentence_vs_unablated", float(entry["gsm8k"]["p_mcnemar_gold_in_final_sentence_two_sided_vs_unablated"])))
+            if "math500" in entry:
+                all_p_refs.append((entry["math500"], "bh_fdr_q_vs_unablated", float(entry["math500"]["p_mcnemar_two_sided_vs_unablated"])))
             var_entries.append(entry)
 
         seeds_report[unab_name] = {
@@ -1320,12 +1441,18 @@ def run_b2_surgical_ablations(
             "variants": var_entries,
         }
 
+    if all_p_refs:
+        qvals = pec.benjamini_hochberg([p for _, _, p in all_p_refs])
+        for (target_dict, qkey, _), qv in zip(all_p_refs, qvals):
+            target_dict[qkey] = qv
+
     out = {
-        "stage": "phase_e_wave3_b2_v1",
+        "stage": "phase_e_wave3_b2_v2",
         "complete": True,
         "regime": regime,
         "plan_mode": plan_mode,
         "seeds": [int(s) for s in seeds],
+        "n_hypothesis_tests": len(all_p_refs),
         "base": {
             "gsm8k": base_g["summary"],
             **({"math500": base_m["summary"]} if base_m is not None else {}),
@@ -1359,6 +1486,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gsm8k-max-tokens", type=int, default=1024)
     ap.add_argument("--math500-max-tokens", type=int, default=1536)
     ap.add_argument("--skip-math500", action="store_true")
+    ap.add_argument("--allow-missing-rollouts", action="store_true", help="Debug only: allow B1 to run without rollout prefix banks")
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     ap.add_argument("--override-k2-gate", action="store_true")
     ap.add_argument("--upload-hf", action="store_true")
@@ -1392,6 +1520,8 @@ def main(argv: list[str] | None = None) -> int:
             work_root=args.work_root,
             mirror_root=args.mirror_root,
             b1_max_items=args.b1_max_items,
+            skip_math500=args.skip_math500,
+            allow_missing_rollouts=args.allow_missing_rollouts,
         )
     if "b2" in stages:
         run_b2_surgical_ablations(

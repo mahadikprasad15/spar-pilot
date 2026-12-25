@@ -133,6 +133,42 @@ def _survivors_to_active_by_layer(survivors: Sequence[Mapping[str, Any]]) -> dic
     return {L: sorted(set(idxs)) for L, idxs in out.items()}
 
 
+def build_control_run_cfg(
+    *,
+    regime: str,
+    name: str,
+    arm: str,
+    train_sha: str,
+    val_sha: str,
+    read_seed: int,
+    data_seed: int,
+    total_steps: int,
+    warmup_steps: int,
+    microbatch: int,
+    grad_accum: int,
+    read_lr: float,
+    active_canonical: Mapping[str, list[int]],
+) -> dict[str, Any]:
+    """Build canonical control run config (preserves historical Gold ``identity_sha256``)."""
+    return {
+        "stage": "phase_e_control_v1",
+        "regime": regime,
+        "name": name,
+        "arm": arm,
+        "model_rev": pec.LLAMA31_8B_REV,
+        "train_sha256": train_sha,
+        "val_sha256": val_sha,
+        "read_seed": read_seed,
+        "data_seed": data_seed,
+        "total_steps": int(total_steps),
+        "warmup_steps": int(warmup_steps),
+        "microbatch": int(microbatch),
+        "grad_accum": int(grad_accum),
+        "read_lr": float(read_lr),
+        "active_by_layer": dict(active_canonical),
+    }
+
+
 def prepare_controls_inputs(
     regime: str,
     data_dir: Path,
@@ -235,6 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     from transformers import AutoModelForCausalLM
 
     print(f"[controls:{args.regime}] Loading Llama-3.1-8B BF16 + SDPA once ...", flush=True)
+    pec.ensure_base_model_present(args.model_dir)
     model = AutoModelForCausalLM.from_pretrained(
         str(args.model_dir),
         torch_dtype=torch.bfloat16,
@@ -296,23 +333,21 @@ def main(argv: list[str] | None = None) -> int:
         m_dir = (mirror_controls / name) if mirror_controls else None
 
         active_canonical = {str(L): list(v) for L, v in sorted(job["active_by_layer"].items())}
-        cfg = {
-            "stage": "phase_e_control_v1",
-            "regime": args.regime,
-            "name": name,
-            "arm": job["arm"],
-            "model_rev": pec.LLAMA31_8B_REV,
-            "train_sha256": train_sha,
-            "val_sha256": val_sha,
-            "read_seed": job["read_seed"],
-            "data_seed": job["data_seed"],
-            "total_steps": int(args.total_steps),
-            "warmup_steps": int(args.warmup_steps),
-            "microbatch": int(args.microbatch),
-            "grad_accum": int(args.grad_accum),
-            "read_lr": float(args.read_lr),
-            "active_by_layer": active_canonical,
-        }
+        cfg = build_control_run_cfg(
+            regime=args.regime,
+            name=name,
+            arm=job["arm"],
+            train_sha=train_sha,
+            val_sha=val_sha,
+            read_seed=job["read_seed"],
+            data_seed=job["data_seed"],
+            total_steps=args.total_steps,
+            warmup_steps=args.warmup_steps,
+            microbatch=args.microbatch,
+            grad_accum=args.grad_accum,
+            read_lr=args.read_lr,
+            active_canonical=active_canonical,
+        )
         id_sha = pec.compute_identity_sha256(cfg)
 
         if pec.restore_from_mirror_if_needed(run_dir, m_dir, expected_identity_sha256=id_sha):

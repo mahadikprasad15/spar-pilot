@@ -1144,32 +1144,72 @@ def assert_track2_gate_allows_full(
     )
 
 
+def _extract_final_sentence_region(text: str) -> str:
+    """Return the final sentence of the final non-empty line (blank-line invariant)."""
+    lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    last_line = lines[-1]
+    segs = [s.strip() for s in re.split(r"(?<=[.!?])\s+", last_line) if s.strip()]
+    return segs[-1] if segs else last_line
+
+
+def count_blank_lines(text: str) -> int:
+    """Count blank-line breaks (``\\n\\s*\\n+``) inside ``text``."""
+    return len(re.findall(r"\n[ \t]*\n+", str(text)))
+
+
+def gold_in_final_sentence(text: str, gold: str) -> bool:
+    """Check whether the gold numeric value appears in the final sentence (blank-line invariant)."""
+    gold_frac = pdc.parse_gold_fraction(gold)
+    region = _extract_final_sentence_region(str(text))
+    if not region:
+        return False
+    for m in pdc._NUM_RE.findall(region):
+        val = pdc._to_frac(m)
+        if val is not None and val == gold_frac:
+            return True
+    return False
+
+
 def gold_in_final_paragraph(text: str, gold: str) -> bool:
-    """Check whether the gold numeric value appears anywhere in the final non-empty paragraph."""
+    """Legacy check whether the gold numeric value appears anywhere in the final paragraph."""
     gold_frac = pdc.parse_gold_fraction(gold)
     return _gold_in_final_paragraph(str(text), gold_frac)
 
 
 def compute_gsm8k_phrasing_audit(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Audit GSM8K responses for True-Math accuracy vs ``gold_in_final_para`` phrasing placement."""
+    """Audit GSM8K responses for True-Math accuracy vs blank-line-invariant final-sentence placement.
+
+    Reports blank-line formatting telemetry and legacy ``gold_in_final_para`` metrics alongside the
+    primary ``gold_in_final_sentence`` phrasing metric so newline ablations cannot masquerade as
+    answer-placement changes.
+    """
     n = len(records)
     if n == 0:
         return {
             "n": 0,
             "tm_correct": 0,
             "tm_acc": 0.0,
-            "gold_in_final_para_correct": 0,
-            "gold_in_final_para_acc": 0.0,
-            "wrong_with_gold_in_final_para_count": 0,
-            "wrong_with_gold_in_final_para_pct": 0.0,
+            "gold_in_final_sentence_correct": 0,
+            "gold_in_final_sentence_acc": 0.0,
+            "wrong_with_gold_in_final_sentence_count": 0,
+            "wrong_with_gold_in_final_sentence_pct": 0.0,
             "phrasing_gap_pp": 0.0,
-            "per_item_gold_in_final_para": {},
+            "blank_lines_mean": 0.0,
+            "frac_with_blank_line": 0.0,
+            "legacy_gold_in_final_para_acc": 0.0,
+            "legacy_wrong_with_gold_in_final_para_count": 0,
+            "per_item_gold_in_final_sentence": {},
         }
 
     tm_ok_count = 0
-    para_ok_count = 0
-    wrong_para_count = 0
-    per_item_para: dict[str, bool] = {}
+    sent_ok_count = 0
+    wrong_sent_count = 0
+    legacy_para_ok_count = 0
+    legacy_wrong_para_count = 0
+    blank_counts: list[int] = []
+    per_item_sent: dict[str, bool] = {}
 
     for idx, rec in enumerate(records):
         gold = str(rec.get("gold", ""))
@@ -1185,32 +1225,64 @@ def compute_gsm8k_phrasing_audit(records: Sequence[Mapping[str, Any]]) -> dict[s
                 tm = pdc.extract_true_math_last_number(text, capped=False)
                 tm_ok = bool(tm["status"] == "valid" and tm["extracted"] == gold_frac)
 
+        has_gold_in_sent = False if (capped or not text.strip()) else gold_in_final_sentence(text, gold)
+        sent_ok = bool(tm_ok or has_gold_in_sent)
+
         has_gold_in_para = False if (capped or not text.strip()) else gold_in_final_paragraph(text, gold)
         para_ok = bool(tm_ok or has_gold_in_para)
 
+        n_blanks = count_blank_lines(text)
+        blank_counts.append(n_blanks)
+
         tm_ok_count += int(tm_ok)
-        para_ok_count += int(para_ok)
+        sent_ok_count += int(sent_ok)
+        if not tm_ok and has_gold_in_sent:
+            wrong_sent_count += 1
+        legacy_para_ok_count += int(para_ok)
         if not tm_ok and has_gold_in_para:
-            wrong_para_count += 1
+            legacy_wrong_para_count += 1
+
         item_id = rec.get("id")
-        if item_id is not None:
-            per_item_para[str(item_id)] = bool(para_ok)
-        else:
-            per_item_para[str(idx)] = bool(para_ok)
+        per_item_sent[str(item_id) if item_id is not None else str(idx)] = bool(sent_ok)
 
     tm_acc = tm_ok_count / float(n)
-    para_acc = para_ok_count / float(n)
+    sent_acc = sent_ok_count / float(n)
+    legacy_para_acc = legacy_para_ok_count / float(n)
     return {
         "n": int(n),
         "tm_correct": int(tm_ok_count),
         "tm_acc": round(tm_acc, 6),
-        "gold_in_final_para_correct": int(para_ok_count),
-        "gold_in_final_para_acc": round(para_acc, 6),
-        "wrong_with_gold_in_final_para_count": int(wrong_para_count),
-        "wrong_with_gold_in_final_para_pct": round(100.0 * (wrong_para_count / float(n)), 4),
-        "phrasing_gap_pp": round(100.0 * (para_acc - tm_acc), 4),
-        "per_item_gold_in_final_para": per_item_para,
+        "gold_in_final_sentence_correct": int(sent_ok_count),
+        "gold_in_final_sentence_acc": round(sent_acc, 6),
+        "wrong_with_gold_in_final_sentence_count": int(wrong_sent_count),
+        "wrong_with_gold_in_final_sentence_pct": round(100.0 * (wrong_sent_count / float(n)), 4),
+        "phrasing_gap_pp": round(100.0 * (sent_acc - tm_acc), 4),
+        "blank_lines_mean": round(float(np.mean(blank_counts)), 4),
+        "frac_with_blank_line": round(float(np.mean([1.0 if b > 0 else 0.0 for b in blank_counts])), 4),
+        "legacy_gold_in_final_para_acc": round(legacy_para_acc, 6),
+        "legacy_wrong_with_gold_in_final_para_count": int(legacy_wrong_para_count),
+        "per_item_gold_in_final_sentence": per_item_sent,
     }
+
+
+def benjamini_hochberg(p_values: Sequence[float]) -> list[float]:
+    """Exact Benjamini-Hochberg FDR q-values preserving input order."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda i: float(p_values[i]))
+    q_sorted = [0.0] * m
+    running_min = 1.0
+    for rank_rev in range(m - 1, -1, -1):
+        idx = order[rank_rev]
+        rank = rank_rev + 1
+        val = (float(p_values[idx]) * m) / float(rank)
+        running_min = min(running_min, val)
+        q_sorted[rank_rev] = max(0.0, min(1.0, running_min))
+    out = [0.0] * m
+    for rank_rev, idx in enumerate(order):
+        out[idx] = round(q_sorted[rank_rev], 6)
+    return out
 
 
 def export_ablated_peft_lora(
@@ -1929,11 +2001,12 @@ def ensure_unit_present_from_mirror(
     mirror_dir: str | Path | None,
     *,
     required_rel_files: Sequence[str] = (),
+    require_complete_seal: bool = True,
 ) -> bool:
     """Ensure a local work-unit directory exists, restoring from persistent mirror if missing.
 
-    If the mirror carries a ``complete.json`` seal, verifies every sealed SHA-256 via
-    ``is_sealed_unit_intact`` before copying (preserving P1-5 partial-mirror protection).
+    By default (``require_complete_seal=True``), refuses to restore any mirror directory that
+    lacks a valid ``complete.json`` seal or fails SHA-256 verification on any sealed file.
     """
     ld = Path(local_dir)
     if required_rel_files:
@@ -1949,12 +2022,58 @@ def ensure_unit_present_from_mirror(
         return False
     if required_rel_files and not all((md / rel).is_file() for rel in required_rel_files):
         return False
-    if (md / "complete.json").is_file() and not is_sealed_unit_intact(md):
+    if require_complete_seal:
+        if not is_sealed_unit_intact(md):
+            return False
+    elif (md / "complete.json").is_file() and not is_sealed_unit_intact(md):
         return False
     mirror_dir_bytes(md, ld)
     if required_rel_files:
         return all((ld / rel).is_file() for rel in required_rel_files)
     return ld.is_dir() and any(ld.iterdir())
+
+
+def ensure_base_model_present(
+    model_dir: str | Path,
+    *,
+    repo_id: str = LLAMA31_8B_REPO,
+    revision: str = LLAMA31_8B_REV,
+    cache_dir: str = "/root/.hf_cache",
+) -> Path:
+    """Ensure the pinned base model weights and tokenizer exist in ``model_dir``.
+
+    Returns immediately when ``config.json``, non-empty ``tokenizer_config.json``, and at least
+    one ``.safetensors`` shard are already present; otherwise downloads via ``snapshot_download``
+    using ``cache_dir`` on local NVMe (never ``/workspace``).
+    """
+    md = Path(model_dir)
+    cfg = md / "config.json"
+    tok_cfg = md / "tokenizer_config.json"
+    has_weights = md.is_dir() and any(md.glob("*.safetensors"))
+    if (
+        cfg.is_file()
+        and cfg.stat().st_size > 0
+        and tok_cfg.is_file()
+        and tok_cfg.stat().st_size > 0
+        and has_weights
+    ):
+        return md
+
+    from huggingface_hub import snapshot_download
+
+    md.mkdir(parents=True, exist_ok=True)
+    print(f"[model] Downloading pinned {repo_id}@{revision[:10]} -> {md} ...", flush=True)
+    snapshot_download(
+        repo_id=repo_id,
+        revision=revision,
+        local_dir=str(md),
+        cache_dir=str(cache_dir),
+        token=resolve_hf_token(),
+        ignore_patterns=["original/*", "*.pth"],
+    )
+    if not (cfg.is_file() and cfg.stat().st_size > 0 and tok_cfg.is_file() and tok_cfg.stat().st_size > 0):
+        raise RuntimeError(f"Base model download incomplete or corrupted under {md}")
+    return md
 
 
 def resolve_regime_data_dir(regime: str, data_dir: str | Path, work_root: str | Path) -> Path:
@@ -2018,11 +2137,36 @@ def _parse_num_float(s: str | None) -> float | None:
         return None
 
 
+def _find_last_boxed_inner_span(text: str) -> tuple[int, int, int] | None:
+    """Locate the last ``\\boxed{...}`` expression using balanced brace scanning.
+
+    Returns ``(inner_start, inner_end, close_brace_end)`` or ``None`` if absent/unclosed.
+    """
+    marker = "\\boxed{"
+    start = text.rfind(marker)
+    if start < 0:
+        return None
+    inner_start = start + len(marker)
+    depth = 1
+    i = inner_start
+    while i < len(text):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return inner_start, i, i + 1
+        i += 1
+    return None
+
+
 def classify_extended_response_tokens(
     token_ids: Sequence[int],
     token_strs: Sequence[str],
     *,
     gold_str: str | None = None,
+    answer_format: str = "gsm8k_numeric",
     special_ids: set[int] | frozenset[int] = LLAMA3_SPECIAL_IDS,
 ) -> list[str]:
     """Classify each response token into exactly 1 of 10 disjoint roles in ``EXTENDED_TOKEN_CATEGORIES``.
@@ -2032,6 +2176,11 @@ def classify_extended_response_tokens(
     stop-vs-continue prose immediately following the answer) alongside ``eos_eot``,
     ``delimiters``, ``arithmetic_ops``, ``intermediate_digits``, ``conclusion_markers``,
     ``intro_prose``, and ``intermediate_prose``.
+
+    For ``answer_format="math500_boxed"`` (or non-numeric ``gold_str`` containing ``\\boxed{...}``),
+    uses balanced brace scanning on the last ``\\boxed{...}`` span so non-numeric LaTeX answers
+    like ``\\frac{3}{4}`` are labeled ``final_answer_number`` rather than falling back to the last
+    number in the response.
     """
     n = len(token_ids)
     if n != len(token_strs):
@@ -2070,28 +2219,42 @@ def classify_extended_response_tokens(
             if nl >= 0:
                 final_para_char_start = nl + 1
 
-    # 2. Locate numeric spans in the final paragraph and identify the gold answer span
-    final_para_text = full_text[final_para_char_start:trimmed_end]
-    num_spans: list[tuple[int, int, float | None]] = []
-    for m in _ANY_NUM_SPAN_RE.finditer(final_para_text):
-        val = _parse_num_float(m.group(0))
-        num_spans.append((final_para_char_start + m.start(), final_para_char_start + m.end(), val))
-
+    # 2. Locate answer span (MATH-500 \boxed{...} OR GSM8K numeric span in final paragraph)
     gold_val = _parse_num_float(gold_str)
-    ans_span_idx: int | None = None
-    if num_spans:
-        if gold_val is not None:
-            # Prefer last occurrence in final paragraph matching gold_val
-            for si in range(len(num_spans) - 1, -1, -1):
-                sv = num_spans[si][2]
-                if sv is not None and abs(sv - gold_val) <= 1e-6 * max(1.0, abs(gold_val)):
-                    ans_span_idx = si
-                    break
-        if ans_span_idx is None:
-            ans_span_idx = len(num_spans) - 1
+    boxed_span = (
+        _find_last_boxed_inner_span(full_text[:trimmed_end])
+        if (answer_format == "math500_boxed" or (gold_val is None and "\\boxed{" in full_text[:trimmed_end]))
+        else None
+    )
+    ans_char_start: int | None = None
+    ans_char_end: int | None = None
+    post_ans_start: int | None = None
+    is_boxed_mode = boxed_span is not None
+    if boxed_span is not None:
+        ans_char_start, ans_char_end, post_ans_start = boxed_span
+    else:
+        final_para_text = full_text[final_para_char_start:trimmed_end]
+        num_spans: list[tuple[int, int, float | None]] = []
+        for m in _ANY_NUM_SPAN_RE.finditer(final_para_text):
+            val = _parse_num_float(m.group(0))
+            num_spans.append((final_para_char_start + m.start(), final_para_char_start + m.end(), val))
 
-    ans_char_start = num_spans[ans_span_idx][0] if ans_span_idx is not None else None
-    ans_char_end = num_spans[ans_span_idx][1] if ans_span_idx is not None else None
+        ans_span_idx: int | None = None
+        if num_spans:
+            if gold_val is not None:
+                # Prefer last occurrence in final paragraph matching gold_val
+                for si in range(len(num_spans) - 1, -1, -1):
+                    sv = num_spans[si][2]
+                    if sv is not None and abs(sv - gold_val) <= 1e-6 * max(1.0, abs(gold_val)):
+                        ans_span_idx = si
+                        break
+            if ans_span_idx is None:
+                ans_span_idx = len(num_spans) - 1
+
+        if ans_span_idx is not None:
+            ans_char_start = num_spans[ans_span_idx][0]
+            ans_char_end = num_spans[ans_span_idx][1]
+            post_ans_start = ans_char_end
 
     # 3. Intro boundary: first 15% of tokens OR through first sentence terminator
     intro_limit = max(1, int(math.ceil(0.15 * n)))
@@ -2129,13 +2292,19 @@ def classify_extended_response_tokens(
             cats.append("delimiters")
             continue
 
+        # In MATH-500 \boxed{...} mode, non-delimiter tokens inside the box belong to final_answer_number
+        if is_boxed_mode and ans_char_start is not None and ans_char_end is not None:
+            if cs < ans_char_end and ce > ans_char_start:
+                cats.append("final_answer_number")
+                continue
+
         # Check if this token overlaps a digit run
         has_digit = any(ch.isdigit() for ch in stripped)
         is_num_tok = has_digit and all(ch in "0123456789.,-+−$%" for ch in stripped)
 
         if is_num_tok:
-            if in_final_para and ans_char_start is not None and ans_char_end is not None:
-                if cs >= ans_char_end:
+            if in_final_para and ans_char_start is not None and ans_char_end is not None and post_ans_start is not None:
+                if cs >= post_ans_start:
                     cats.append("post_answer_trailing_numbers")
                     continue
                 if cs < ans_char_end and ce > ans_char_start:
@@ -2150,7 +2319,7 @@ def classify_extended_response_tokens(
             continue
 
         # Post-answer prose inside final paragraph (exact stop-vs-continue tokens right after answer)
-        if in_final_para and ans_char_end is not None and cs >= ans_char_end:
+        if in_final_para and post_ans_start is not None and cs >= post_ans_start:
             cats.append("post_answer_prose")
             continue
 
