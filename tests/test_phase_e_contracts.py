@@ -196,7 +196,7 @@ def _make_tiny_llama_model(*, n_layers: int = 3, hidden: int = 16, inter: int = 
         def prepare_inputs_for_generation(self, input_ids, **kwargs):
             return {"input_ids": input_ids}
 
-        def forward(self, input_ids, attention_mask=None, use_cache=False):
+        def forward(self, input_ids=None, attention_mask=None, use_cache=False, **kwargs):
             h = self.model(input_ids, attention_mask=attention_mask)
             return TinyOutput(self.lm_head(h))
 
