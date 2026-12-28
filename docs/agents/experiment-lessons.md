@@ -237,3 +237,12 @@ Found at `0ec4b3b` on CPU; not fixed at the time of writing. Evidence: `.scratch
 - **A base-vs-rewired activation shift includes upstream edits.** A survivor whose own LoRA row was zero still showed a shift. Do not describe the shift as that neuron's own effect without a run that removes only its row.
 - **REPEAT ("Report skipped tests along with passed ones"): a silent fallback inside a test is a hidden skip.** `test_32` uses an algebra-only path without PEFT and fails with PEFT installed. Run the suite with the same packages as the Pod.
 - **REPEAT ("copy the completion marker last and check the files it vouches for"): treat a missing marker as incomplete.** The mirror restore verifies hashes only if `complete.json` exists, so a truncated, unsealed folder was restored.
+
+## Phase E B3 attribution and T1 geometry, 2026-12-28
+
+Reviewed the working tree over `fc1fc54`. The [B3 and T1 review](../../.scratch/phase-e-llama8b-full-gsm8k/review-fc1fc54-b3-t1.md) records the evidence and regression checks. All four findings were open at review time.
+
+- **Resample both parts of a token-weighted mean.** B3 resampled questions while holding the token count fixed. A constant +1 effect across responses of one and nine tokens gave a 95% interval of [0.2, 1.8] on CPU. Recompute the denominator for every draw and test that constant effects stay constant.
+- **Preserve how generation ended when reconstructing labels.** The rollout join added a supervised EOT to a capped CPU fixture. Keep synthetic stopping targets separate from observed tokens, especially when measuring termination behavior.
+- **REPEAT (missing required inputs). Verify the requested inventory before publishing.** Code inspection found that B3 and T1 could skip missing models and overwrite a complete report. Test recovery with a missing seed or control and check that the previous complete report survives.
+- **REPEAT (bind measurements to inputs). Check column identities before combining artifacts.** T1 ignored B3’s ordered survivor IDs. Equal matrix widths can hide different neurons. Verify the ordered IDs and checkpoint and bank hashes, then test a same-width mismatch.
