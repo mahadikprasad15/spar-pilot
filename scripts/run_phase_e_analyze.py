@@ -318,6 +318,41 @@ def _compute_item_kl_single_adapter_swap(
     }
 
 
+ROLLOUT_JOIN_VERSION = "v2_respect_capped"
+
+
+def _build_rollout_sequence(
+    prefix: Sequence[int],
+    text: str,
+    tokenizer: Any,
+    *,
+    is_capped: bool,
+    max_seq_len: int,
+) -> tuple[list[int], list[int], dict[str, Any]] | None:
+    """Build single-BOS rollout sequence respecting termination (never appends EOT on capped rollouts)."""
+    comp = [int(x) for x in tokenizer.encode(text, add_special_tokens=False)]
+    if not is_capped and (not comp or comp[-1] != pec.LLAMA3_EOT_ID):
+        comp.append(pec.LLAMA3_EOT_ID)
+    raw_full = list(prefix) + comp
+    truncated = len(raw_full) > int(max_seq_len)
+    ids = raw_full[: int(max_seq_len)]
+    if len(ids) <= len(prefix):
+        return None
+    labels = [-100] * len(prefix) + ids[len(prefix) :]
+    terminated_naturally = bool((not is_capped) and (ids[-1] == pec.LLAMA3_EOT_ID))
+    meta = {
+        "capped": bool(is_capped),
+        "truncated_to_max_seq_len": bool(truncated),
+        "terminated_naturally": terminated_naturally,
+        "rollout_join_version": ROLLOUT_JOIN_VERSION,
+    }
+    return ids, labels, meta
+
+
+def _is_response_capped(rec: Mapping[str, Any]) -> bool:
+    return bool(rec.get("capped", False)) or (str(rec.get("finish_reason", "")).lower() == "length")
+
+
 def _load_prefix_bank_from_responses(
     responses_path: Path,
     tokenizer: Any,
@@ -343,13 +378,12 @@ def _load_prefix_bank_from_responses(
             tmpl = pec.MATH500_USER_TEMPLATE.format(problem=q_text) if "problem" in r else pec.GSM8K_USER_TEMPLATE.format(question=q_text)
             p_str = pec.render_llama3_prompt(tokenizer, tmpl)
             prefix = pec.encode_llama3_prompt_ids(tokenizer, p_str)
-        comp = [int(x) for x in tokenizer.encode(text, add_special_tokens=False)]
-        if not comp or comp[-1] != pec.LLAMA3_EOT_ID:
-            comp.append(pec.LLAMA3_EOT_ID)
-        ids = (prefix + comp)[: int(max_seq_len)]
-        if len(ids) <= len(prefix):
+        built = _build_rollout_sequence(
+            prefix, text, tokenizer, is_capped=_is_response_capped(r), max_seq_len=max_seq_len
+        )
+        if built is None:
             continue
-        labels = [-100] * len(prefix) + ids[len(prefix) :]
+        ids, labels, term_meta = built
         is_math500 = ("answer" in r) and ("gold" not in r)
         rec_out: dict[str, Any] = {
             "id": str(r.get("id", len(out))),
@@ -357,6 +391,7 @@ def _load_prefix_bank_from_responses(
             "labels": labels,
             "prompt_tokens": len(prefix),
             "answer_format": "math500_boxed" if is_math500 else "gsm8k_numeric",
+            **term_meta,
         }
         gold_val = r.get("gold") if r.get("gold") is not None else r.get("answer")
         if gold_val is not None:
@@ -382,13 +417,12 @@ def _join_responses_with_prompts(responses_path: Path, prompts_jsonl: Path, toke
             prefix = [int(x) for x in src["prompt_ids"]]
         else:
             prefix = pec.encode_llama3_prompt_ids(tokenizer, str(src["prompt"]))
-        comp = [int(x) for x in tokenizer.encode(text, add_special_tokens=False)]
-        if not comp or comp[-1] != pec.LLAMA3_EOT_ID:
-            comp.append(pec.LLAMA3_EOT_ID)
-        ids = (prefix + comp)[: int(max_seq_len)]
-        if len(ids) <= len(prefix):
+        built = _build_rollout_sequence(
+            prefix, text, tokenizer, is_capped=_is_response_capped(r), max_seq_len=max_seq_len
+        )
+        if built is None:
             continue
-        labels = [-100] * len(prefix) + ids[len(prefix) :]
+        ids, labels, term_meta = built
         has_gold = (r.get("gold") is not None) or (src.get("gold") is not None)
         has_answer = (r.get("answer") is not None) or (src.get("answer") is not None)
         is_math500 = has_answer and not has_gold
@@ -403,6 +437,7 @@ def _join_responses_with_prompts(responses_path: Path, prompts_jsonl: Path, toke
             "labels": labels,
             "prompt_tokens": len(prefix),
             "answer_format": "math500_boxed" if is_math500 else "gsm8k_numeric",
+            **term_meta,
         }
         if gold_val is not None:
             rec_out["gold"] = str(gold_val)

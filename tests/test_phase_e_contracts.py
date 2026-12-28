@@ -2110,6 +2110,485 @@ class TestPhaseEContracts(unittest.TestCase):
             pec.invalidate_unit_completion(local_u)
             self.assertFalse(pec.is_unit_complete(local_u, expected_identity_sha256=id_v1, required_n=1))
 
+    def test_41_fast_rewire_ablate_neurons_parity(self):
+        import torch
+
+        torch.manual_seed(7)
+        model = _make_tiny_llama_model(n_layers=3, hidden=16, inter=32, vocab=64)
+        pec.install_fast_rewire(model, rank=1, seed=42, mask_init=pec.LOG_ALPHA_INIT)
+        active = {0: [2, 5], 2: [1]}
+        pec.set_fast_rewire_frozen_binary_mask(model, active)
+        with torch.no_grad():
+            for mod in pec.fast_rewire_modules(model):
+                mod.rewire_B_gate.normal_(0.0, 0.2)
+                mod.rewire_B_up.normal_(0.0, 0.2)
+        pec.set_fast_rewire_frozen_binary_mask(model, active)
+
+        ids = torch.tensor([[1, 4, 7, 9, 12]], dtype=torch.long)
+        model.eval()
+        with torch.no_grad():
+            logits_intact = model(input_ids=ids).logits.clone()
+            with pec.fast_rewire_ablate_neurons(model, [(0, 2)], strict_active=True):
+                logits_abl_in = model(input_ids=ids).logits.clone()
+            logits_after = model(input_ids=ids).logits.clone()
+
+        # Restores log_alpha identically on exit
+        self.assertTrue(torch.allclose(logits_intact, logits_after, atol=1e-6))
+        # Ablation actually changed output
+        self.assertGreater(float((logits_intact - logits_abl_in).abs().max().item()), 1e-4)
+
+        # Exact parity with permanent zeroing of the same neuron row
+        with torch.no_grad():
+            mod0 = pec.fast_rewire_modules(model)[0]
+            mod0.rewire_log_alpha[2] = pec.FREEZE_LOG_ALPHA_OFF
+            logits_perm = model(input_ids=ids).logits.clone()
+        self.assertTrue(torch.allclose(logits_abl_in, logits_perm, atol=1e-6))
+
+        # strict_active=True refuses inactive neuron
+        with self.assertRaises(ValueError):
+            with pec.fast_rewire_ablate_neurons(model, [(0, 3)], strict_active=True):
+                pass
+
+    def test_42_b3_loss_attribution_end_to_end(self):
+        import torch
+        import torch.nn.functional as F
+        from scripts import run_phase_e_b3_loss_attribution as b3
+
+        torch.manual_seed(11)
+        tok = _MockLlama3Tokenizer()
+        model = _make_tiny_llama_model(n_layers=3, hidden=16, inter=32, vocab=64)
+        pec.install_fast_rewire(model, rank=1, seed=42)
+        active = {0: [2], 2: [5]}
+        pec.set_fast_rewire_frozen_binary_mask(model, active)
+        with torch.no_grad():
+            for mod in pec.fast_rewire_modules(model):
+                mod.rewire_B_gate.normal_(0.0, 0.25)
+                mod.rewire_B_up.normal_(0.0, 0.25)
+
+        items = [
+            {
+                "id": "q0",
+                "input_ids": [1, 5, 10, 12, 15, 18, 20],
+                "prompt_tokens": 2,
+                "labels": [-100, -100, 10, 12, 15, 18, 20],
+                "gold": "#### 10",
+            },
+            {
+                "id": "q1",
+                "input_ids": [1, 6, 11, 13, 14, 19],
+                "prompt_tokens": 2,
+                "labels": [-100, -100, 11, 13, 14, 19],
+                "gold": "#### 5",
+            },
+        ]
+        # Compute base_nlls manually
+        model.eval()
+        base_nlls = []
+        with torch.no_grad(), pec.fast_rewire_off(model):
+            for it in items:
+                x = torch.tensor([it["input_ids"]], dtype=torch.long)
+                y = torch.tensor([it["labels"]], dtype=torch.long)
+                lg = model(input_ids=x).logits[0, :-1, :].float()
+                sy = y[0, 1:]
+                v = sy != -100
+                base_nlls.append(F.cross_entropy(lg[v], sy[v], reduction="none").numpy().astype(np.float32))
+
+        survivors = [{"layer": 0, "idx": 2}, {"layer": 2, "idx": 5}]
+        variants = [
+            {"name": "loo_l0_2", "neurons": [[0, 2]], "is_single": True, "aliases": []},
+            {"name": "loo_l2_5", "neurons": [[2, 5]], "is_single": True, "aliases": []},
+            {"name": "group_both", "neurons": [[0, 2], [2, 5]], "is_single": False, "aliases": []},
+        ]
+        summ, trace = b3.compute_b3_model_bank_attribution(
+            model, items, tok, survivors, variants, base_nlls, base_nlls, n_bootstrap=50, seed=42
+        )
+        self.assertEqual(summ["n_items"], 2)
+        self.assertEqual(summ["n_tokens"], 9)
+        self.assertEqual(summ["n_variants"], 3)
+
+        # Verify trace shapes & exact I_v = CE_{-v} - CE_intact
+        self.assertEqual(trace["ce_ablated"].shape, (3, 9))
+        self.assertEqual(trace["delta_a_intact"].shape, (9, 2))
+        i0_trace = (trace["ce_ablated"][0] - trace["ce_intact"]).astype(np.float64)
+        v0 = summ["variants"][0]
+        self.assertAlmostEqual(float(np.mean(i0_trace)), v0["overall"]["total_weighted_I"], places=6)
+
+        # Role weighted_I sums exactly to total_weighted_I
+        role_sum = sum(rv["weighted_I"] for rv in v0["by_role"].values())
+        self.assertAlmostEqual(role_sum, v0["overall"]["total_weighted_I"], places=5)
+        # Decile weighted_I (excluding overlapping final_16_tokens) sums to total_weighted_I
+        dec_sum = sum(v0["by_position"][f"decile_{d}"]["weighted_I"] for d in range(10))
+        self.assertAlmostEqual(dec_sum, v0["overall"]["total_weighted_I"], places=5)
+
+        # Group interaction arithmetic check
+        grp = summ["variants"][2]
+        self.assertIn("additivity", grp)
+        v1 = summ["variants"][1]
+        expected_inter = grp["overall"]["total_weighted_I"] - (
+            v0["overall"]["total_weighted_I"] + v1["overall"]["total_weighted_I"]
+        )
+        self.assertAlmostEqual(grp["additivity"]["interaction_I"], expected_inter, places=6)
+
+    def test_43_active_write_svd_exactness(self):
+        rng = np.random.default_rng(123)
+        da = rng.normal(0.0, 1.0, size=(200, 7))
+        cols = rng.normal(0.0, 1.0, size=(64, 7))
+        res = pec.compute_active_write_svd(da, cols, top_k=5)
+
+        # Ground-truth dense SVD of W = da @ cols.T
+        w_unc = da @ cols.T
+        s_unc = np.linalg.svd(w_unc, compute_uv=False)[:5]
+        self.assertTrue(np.allclose(res["uncentered"]["singular_values"], s_unc, atol=1e-5, rtol=1e-5))
+
+        w_cen = (da - da.mean(axis=0, keepdims=True)) @ cols.T
+        s_cen = np.linalg.svd(w_cen, compute_uv=False)[:5]
+        self.assertTrue(np.allclose(res["centered"]["singular_values"], s_cen, atol=1e-5, rtol=1e-5))
+
+        # Rank-1 activation coordination collapses PR to 1.0 even with orthogonal columns!
+        q_orth, _ = np.linalg.qr(cols)
+        t_coeff = rng.normal(0.0, 1.0, size=(200, 1))
+        weights = np.array([[1.0, 2.0, -1.5, 0.5, 0.3, -0.7, 1.2]])
+        res_r1 = pec.compute_active_write_svd(t_coeff @ weights, q_orth, top_k=3)
+        self.assertAlmostEqual(res_r1["uncentered"]["participation_ratio"], 1.0, places=4)
+        self.assertAlmostEqual(res_r1["uncentered"]["top1_energy"], 1.0, places=4)
+
+    def test_44_t1_geometry_audit_math(self):
+        import torch
+        from scripts import run_phase_e_t1_geometry_audit as t1
+
+        rng = np.random.default_rng(7)
+        # 4 orthogonal columns where column 0 has 100x norm -> raw PR ~1.0, unit-normalized PR == 4.0!
+        q, _ = np.linalg.qr(rng.normal(0.0, 1.0, size=(16, 4)))
+        cols = q.copy()
+        cols[:, 0] *= 100.0
+        downs = {0: cols}
+        surv = [{"layer": 0, "idx": i} for i in range(4)]
+
+        svd_res = t1.compute_unit_normalized_write_svd(surv, downs, preconverted=True)
+        self.assertLess(svd_res["raw"]["participation_ratio"], 1.01)
+        self.assertAlmostEqual(svd_res["unit_normalized"]["participation_ratio"], 4.0, places=3)
+        # Per-neuron SV1 energy shares sum to 1.0
+        sv1_share_sum = sum(r["sv1_energy_share"] for r in svd_res["unit_normalized"]["neuron_loadings"])
+        self.assertAlmostEqual(sv1_share_sum, 1.0, places=4)
+
+        # Residual overlap removes shared-ID floor cleanly
+        q6, _ = np.linalg.qr(rng.normal(0.0, 1.0, size=(16, 6)))
+        downs6 = {0: q6}
+        sa = [{"layer": 0, "idx": i} for i in (0, 1, 2, 3)]
+        sb = [{"layer": 0, "idx": i} for i in (0, 1, 4, 5)]
+        ov = t1.compute_residual_subspace_overlap(sa, sb, downs6, preconverted=True)
+        self.assertEqual(ov["n_shared"], 2)
+        self.assertAlmostEqual(ov["shared_id_floor_O"], 0.5, places=6)
+        self.assertAlmostEqual(ov["full"]["overlap_O_S_R"], 0.5, places=6)
+        self.assertAlmostEqual(ov["non_shared_only"]["overlap_O_S_R"], 0.0, places=6)
+        self.assertAlmostEqual(ov["orth_to_shared_span"]["overlap_O"], 0.0, places=6)
+
+        # Signed cos(dg, du) check
+        model = _make_tiny_llama_model(n_layers=2, hidden=8, inter=16, vocab=32)
+        pec.install_fast_rewire(model, rank=1, seed=42)
+        with torch.no_grad():
+            mod0 = pec.fast_rewire_modules(model)[0]
+            mod0.rewire_A_up.copy_(mod0.rewire_A_gate)
+            mod0.rewire_B_gate.zero_()
+            mod0.rewire_B_up.zero_()
+            mod0.rewire_B_gate[3, 0] = 2.0
+            mod0.rewire_B_up[3, 0] = -1.5
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "state.safetensors"
+            pec.save_fast_rewire_state(model, sp)
+            ra = t1.compute_read_alignment_from_state(sp, [{"layer": 0, "idx": 3}])
+            self.assertAlmostEqual(ra["per_neuron"][0]["cos_dg_du"], -1.0, places=5)
+
+    def test_45_b2_dynamic_max_len_and_isolation(self):
+        from scripts import run_phase_e_causal_ablation as ca
+
+        # Dynamic max_model_len preserves 2560 for 1024/1536 and scales to 4096 for 2048/3072
+        self.assertEqual(ca.compute_vllm_max_model_len(1024, 1536), 2560)
+        self.assertEqual(ca.compute_vllm_max_model_len(2048, 3072), 4096)
+
+        # repeat_idx=None preserves exact legacy hash; repeat_idx=0,1,2 diverge
+        h_legacy = ca._eval_identity_sha256("m", "sha", "gsm8k", "dsha", 1024)
+        h_r0 = ca._eval_identity_sha256("m", "sha", "gsm8k", "dsha", 1024, repeat_idx=0)
+        h_r1 = ca._eval_identity_sha256("m", "sha", "gsm8k", "dsha", 1024, repeat_idx=1)
+        self.assertNotEqual(h_legacy, h_r0)
+        self.assertNotEqual(h_r0, h_r1)
+
+        # Empirical repeat variability math
+        rv = ca.compute_repeat_variability({
+            "m": [
+                {"acc": 0.75, "ok_map": {"q0": 1, "q1": 1, "q2": 0, "q3": 1}},
+                {"acc": 0.75, "ok_map": {"q0": 1, "q1": 0, "q2": 1, "q3": 1}},
+            ]
+        })
+        self.assertAlmostEqual(rv["m"]["mean_acc_pct"], 75.0, places=4)
+        self.assertAlmostEqual(rv["m"]["range_acc_pp"], 0.0, places=4)
+        self.assertAlmostEqual(rv["m"]["mean_pairwise_exact_agree"], 0.5, places=6)
+
+        # Fresh Gold seed s44 falls back cleanly to layer-band groups in B2 plan
+        g44 = [{"layer": 6, "idx": 10}, {"layer": 15, "idx": 20}, {"layer": 27, "idx": 30}]
+        p44 = {g["name"]: g["neurons"] for g in ca.build_b2_ablation_plan("gold", 44, g44, plan_mode="preset+loo")}
+        self.assertEqual(p44["group_early_l0_12"], [(6, 10)])
+        self.assertEqual(p44["group_mid_l13_19"], [(15, 20)])
+        self.assertEqual(p44["group_late_l20_31"], [(27, 30)])
+        self.assertIn("loo_l6_10", p44)
+
+    def test_46_b3_variant_plan_fresh_seeds(self):
+        from scripts import run_phase_e_b3_loss_attribution as b3
+
+        g42 = [{"layer": L, "idx": i} for L, i in ((6, 3810), (6, 9093), (9, 2879), (15, 7111), (20, 2269), (26, 2189), (31, 12423))]
+        p42 = b3.build_b3_variant_plan("gold", 42, g42)
+        names42 = {g["name"] for g in p42}
+        # All 7 singles present
+        for L, i in ((6, 3810), (6, 9093), (9, 2879), (15, 7111), (20, 2269), (26, 2189), (31, 12423)):
+            self.assertIn(f"loo_l{L}_{i}", names42)
+        # Functional groups present (either as canonical name or deduplicated alias — zero redundant passes!)
+        all_names_and_aliases42 = set(names42) | {a for g in p42 for a in g["aliases"]}
+        self.assertIn("group_early_l6", all_names_and_aliases42)
+        self.assertIn("group_mid_struct", all_names_and_aliases42)
+        self.assertIn("group_late_marker", all_names_and_aliases42)
+        self.assertEqual(len(p42), 12)  # 7 singles + 5 unique multi-neuron groups (zero dup passes)
+
+        hr42 = [{"layer": L, "idx": i} for L, i in ((25, 11584), (27, 5147), (28, 4080), (28, 6931), (28, 7839), (29, 5), (29, 142), (29, 3716), (29, 6625), (29, 11794), (30, 1457))]
+        phr42 = {g["name"] for g in b3.build_b3_variant_plan("hard_rft", 42, hr42)}
+        self.assertIn("ablate_shared_core5", phr42)
+        self.assertIn("ablate_l30_1457_and_l27_5147", phr42)
+
+        # Fresh Gold seed s44 falls back cleanly without crashing (multi-neuron band kept, 1-neuron bands aliased)
+        g44 = [{"layer": 6, "idx": 1}, {"layer": 8, "idx": 4}, {"layer": 14, "idx": 2}, {"layer": 28, "idx": 3}]
+        p44_list = b3.build_b3_variant_plan("gold", 44, g44)
+        p44 = {g["name"] for g in p44_list}
+        p44_all = p44 | {a for g in p44_list for a in g["aliases"]}
+        self.assertEqual(p44, {"loo_l6_1", "loo_l8_4", "loo_l14_2", "loo_l28_3", "group_early_l0_12"})
+        self.assertIn("group_mid_l13_19", p44_all)
+        self.assertIn("group_late_l20_31", p44_all)
+
+    def test_47_p1_1_b3_bootstrap_resamples_token_denominator(self):
+        from scripts import run_phase_e_b3_loss_attribution as b3
+
+        # Exact counterexample from review-fc1fc54-b3-t1.md:
+        # 2 questions with 1 and 9 valid tokens, constant effect +1.0 per token -> CI must be [1.0, 1.0].
+        prob_sums = np.array([1.0, 9.0], dtype=np.float64)
+        prob_tok_counts = np.array([1.0, 9.0], dtype=np.float64)
+        rng = np.random.default_rng(42)
+        boot_idx = rng.integers(0, 2, size=(2000, 2))
+        ci = b3._bootstrap_weighted_ci(prob_sums, prob_tok_counts, boot_idx)
+        self.assertEqual(ci, [1.0, 1.0])
+
+        # Mutually exclusive roles share the exact resampled denominator across ALL roles
+        role_a_sums = np.array([0.4, 2.7], dtype=np.float64)
+        role_b_sums = np.array([0.6, 6.3], dtype=np.float64)
+        den = prob_tok_counts[boot_idx].sum(axis=1)
+        draw_a = role_a_sums[boot_idx].sum(axis=1) / den
+        draw_b = role_b_sums[boot_idx].sum(axis=1) / den
+        draw_tot = (role_a_sums + role_b_sums)[boot_idx].sum(axis=1) / den
+        self.assertTrue(np.allclose(draw_a + draw_b, draw_tot, atol=1e-12))
+
+    def test_48_p1_2_rollout_join_respects_capped_and_seq_limit(self):
+        from scripts import run_phase_e_analyze as an
+        from scripts import run_phase_e_causal_ablation as ca
+
+        class _SimpleTok:
+            def encode(self, text, add_special_tokens=False):
+                return [int(x) for x in text.strip().split()]
+
+            def decode(self, ids, skip_special_tokens=False):
+                return " ".join(str(x) for x in ids)
+
+        tok = _SimpleTok()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prompts = root / "prompts.jsonl"
+            resp = root / "resp.jsonl"
+            prompts.write_text(
+                "\n".join([
+                    json.dumps({"id": "q_cap", "prompt_ids": [128000, 1], "gold": "#### 1"}),
+                    json.dumps({"id": "q_nat", "prompt_ids": [128000, 1], "gold": "#### 2"}),
+                    json.dumps({"id": "q_lim", "prompt_ids": [128000, 1], "gold": "#### 3"}),
+                ]) + "\n"
+            )
+            resp.write_text(
+                "\n".join([
+                    json.dumps({"id": "q_cap", "text": "2 3", "capped": True, "question": "q"}),
+                    json.dumps({"id": "q_nat", "text": "2 3", "capped": False, "question": "q"}),
+                    json.dumps({"id": "q_lim", "text": "2 3", "capped": False, "question": "q"}),
+                ]) + "\n"
+            )
+            joined = {r["id"]: r for r in an._join_responses_with_prompts(resp, prompts, tok, max_items=10, max_seq_len=16)}
+            # Capped rollout MUST NOT acquire an artificial 128009 stop target
+            self.assertEqual(joined["q_cap"]["labels"], [-100, -100, 2, 3])
+            self.assertTrue(joined["q_cap"]["capped"])
+            self.assertFalse(joined["q_cap"]["terminated_naturally"])
+            self.assertEqual(joined["q_cap"]["rollout_join_version"], an.ROLLOUT_JOIN_VERSION)
+            # Naturally terminated rollout DOES receive 128009
+            self.assertEqual(joined["q_nat"]["labels"], [-100, -100, 2, 3, pec.LLAMA3_EOT_ID])
+            self.assertFalse(joined["q_nat"]["capped"])
+            self.assertTrue(joined["q_nat"]["terminated_naturally"])
+
+            # Sequence-limit edge case: max_seq_len=4 leaves no room for appended EOT
+            joined_lim = {r["id"]: r for r in an._join_responses_with_prompts(resp, prompts, tok, max_items=10, max_seq_len=4)}
+            self.assertEqual(joined_lim["q_lim"]["labels"], [-100, -100, 2, 3])
+            self.assertTrue(joined_lim["q_lim"]["truncated_to_max_seq_len"])
+            self.assertFalse(joined_lim["q_lim"]["terminated_naturally"])
+
+            # _load_prefix_bank_from_responses also respects capped=True
+            resp_ids = root / "resp_ids.jsonl"
+            resp_ids.write_text(
+                "\n".join([
+                    json.dumps({"id": "q_cap", "prompt_ids": [128000, 1], "text": "2 3", "capped": True}),
+                    json.dumps({"id": "q_nat", "prompt_ids": [128000, 1], "text": "2 3", "capped": False}),
+                ]) + "\n"
+            )
+            loaded = {r["id"]: r for r in an._load_prefix_bank_from_responses(resp_ids, tok, max_items=10, max_seq_len=16)}
+            self.assertEqual(loaded["q_cap"]["labels"], [-100, -100, 2, 3])
+            self.assertEqual(loaded["q_nat"]["labels"], [-100, -100, 2, 3, pec.LLAMA3_EOT_ID])
+
+        # B1 identity distinguishes v3 (respect_capped) from legacy v2
+        cfg_b1 = ca._build_b1_unit_cfg(
+            regime="gold", seed=42, rewire_state_sha256="r", val_sha256="v",
+            gsm8k_base_sha256="g", math500_base_sha256="m", lens_audit_sha256="l", b1_max_items=128
+        )
+        self.assertEqual(cfg_b1["stage"], "phase_e_wave3_b1_v3")
+        self.assertEqual(cfg_b1["rollout_join_version"], an.ROLLOUT_JOIN_VERSION)
+
+    def test_49_p1_3_b3_and_t1_fail_loud_on_missing_inputs_and_preserve_reports(self):
+        from scripts import run_phase_e_b3_loss_attribution as b3
+        from scripts import run_phase_e_t1_geometry_audit as t1
+
+        def _make_sealed_unit(unit_dir: Path, files: dict[str, bytes]):
+            unit_dir.mkdir(parents=True, exist_ok=True)
+            for rel, content in files.items():
+                fp = unit_dir / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(content)
+            pec.mark_unit_complete(unit_dir, identity_sha256="id_" + unit_dir.name, payload={"ok": True})
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "local" / "data"
+            work_root = root / "local"
+            mirror_root = root / "mirror"
+            data_dir.mkdir(parents=True)
+            (mirror_root / "data").mkdir(parents=True)
+            (mirror_root / "data" / "gold_val.jsonl").write_text('{"id":"v0"}\n')
+            (mirror_root / "data" / "gsm8k_test1319.jsonl").write_text('{"id":"g0"}\n')
+            (mirror_root / "data" / "math500_test.jsonl").write_text('{"id":"m0"}\n')
+            (mirror_root / "gold" / "eval_test1319" / "base").mkdir(parents=True)
+            (mirror_root / "gold" / "eval_test1319" / "base" / "responses.jsonl").write_text('{"id":"g0","text":"1"}\n')
+            (mirror_root / "gold" / "eval_math500" / "base").mkdir(parents=True)
+            (mirror_root / "gold" / "eval_math500" / "base" / "responses.jsonl").write_text('{"id":"m0","text":"1"}\n')
+
+            _make_sealed_unit(mirror_root / "gold" / "dense_gold", {"adapter/adapter_model.safetensors": b"dense"})
+            _make_sealed_unit(mirror_root / "gold" / "sparse_gold_s42", {"rewire_state.safetensors": b"s42", "survivors.json": b"[]"})
+            _make_sealed_unit(mirror_root / "gold" / "controls" / "gold_layer_norm_matched_m5", {"rewire_state.safetensors": b"m5", "survivors.json": b"[]"})
+
+            # Pre-existing valid mirrored reports MUST stay untouched after failed partial runs
+            b3_sentinel = mirror_root / "gold" / "causal" / "b3_loss_attribution.json"
+            b3_sentinel.parent.mkdir(parents=True, exist_ok=True)
+            b3_sentinel.write_text('{"sentinel":"b3_valid"}')
+            t1_sentinel = mirror_root / "analysis" / "t1_geometry_audit.json"
+            t1_sentinel.parent.mkdir(parents=True, exist_ok=True)
+            t1_sentinel.write_text('{"sentinel":"t1_valid"}')
+
+            # Case 1: missing mirrored sparse seed s43
+            with self.assertRaises(FileNotFoundError):
+                b3.run_b3_loss_attribution(
+                    regimes=["gold"], seeds=[42, 43], banks_req=["recipe_val"],
+                    include_random_controls=[], model_dir=root / "unused", data_dir=data_dir,
+                    work_root=work_root, mirror_root=mirror_root, val_max_items=0, common_max_items=0,
+                )
+            with self.assertRaises(FileNotFoundError):
+                t1.run_t1_geometry_audit(
+                    regimes=["gold"], seeds=[42, 43], include_gold_random=False,
+                    model_dir=root / "unused", lens_dir=root / "unused_lens",
+                    work_root=work_root, mirror_root=mirror_root,
+                )
+
+            # Case 2: missing requested Gold random control m7
+            with self.assertRaises(FileNotFoundError):
+                b3.run_b3_loss_attribution(
+                    regimes=["gold"], seeds=[42], banks_req=["recipe_val"],
+                    include_random_controls=["m5", "m7"], model_dir=root / "unused", data_dir=data_dir,
+                    work_root=work_root, mirror_root=mirror_root, val_max_items=0, common_max_items=0,
+                )
+            with self.assertRaises(FileNotFoundError):
+                t1.run_t1_geometry_audit(
+                    regimes=["gold"], seeds=[42], include_gold_random=True,
+                    model_dir=root / "unused", lens_dir=root / "unused_lens",
+                    work_root=work_root, mirror_root=mirror_root,
+                )
+
+            self.assertEqual(b3_sentinel.read_text(), '{"sentinel":"b3_valid"}')
+            self.assertEqual(t1_sentinel.read_text(), '{"sentinel":"t1_valid"}')
+
+    def test_50_p1_4_t1_active_write_rejects_mismatched_traces(self):
+        from scripts import run_phase_e_t1_geometry_audit as t1
+
+        rng = np.random.default_rng(19)
+        downs = {0: rng.normal(0.0, 1.0, size=(12, 10))}
+        survivors = [{"layer": 0, "idx": 2}, {"layer": 0, "idx": 5}]
+        da = rng.normal(0.0, 1.0, size=(40, 2)).astype(np.float32)
+
+        def _save_trace(path: Path, **overrides):
+            payload = {
+                "trace_schema_version": np.int32(t1.REQUIRED_TRACE_SCHEMA_VERSION),
+                "survivor_ids": np.asarray(["L0#2", "L0#5"], dtype=object),
+                "model_name": np.asarray("gold_sparse_s42"),
+                "bank_name": np.asarray("recipe_val"),
+                "rewire_state_sha256": np.asarray("sha_A"),
+                "survivors_sha256": np.asarray("surv_sha_A"),
+                "b3_run_id": np.asarray("run_1"),
+                "bank_sha256": np.asarray("bank_sha_1"),
+                "role_id": np.zeros(40, dtype=np.int16),
+                "role_names": np.asarray(["intro_prose"], dtype=object),
+                "delta_a_intact": da,
+            }
+            for k, v in overrides.items():
+                if v is None:
+                    payload.pop(k, None)
+                else:
+                    payload[k] = v
+            np.savez_compressed(path, **payload)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ok_p = root / "ok.npz"
+            _save_trace(ok_p)
+            res = t1.compute_active_write_pr_from_trace(
+                ok_p, survivors, downs, preconverted=True,
+                expected_model_name="gold_sparse_s42",
+                expected_bank_name="recipe_val",
+                expected_rewire_state_sha256="sha_A",
+                expected_survivors_sha256="surv_sha_A",
+                expected_b3_run_id="run_1",
+                expected_bank_sha256="bank_sha_1",
+            )
+            self.assertEqual(res["provenance"]["rewire_state_sha256"], "sha_A")
+            self.assertGreater(res["overall"]["uncentered"]["participation_ratio"], 0.0)
+
+            # 1. Same-width trace with one changed ID
+            p_changed = root / "changed.npz"
+            _save_trace(p_changed, survivor_ids=np.asarray(["L0#2", "L0#9"], dtype=object))
+            with self.assertRaises(ValueError):
+                t1.compute_active_write_pr_from_trace(p_changed, survivors, downs, preconverted=True)
+
+            # 2. Same-width trace with permuted IDs
+            p_perm = root / "perm.npz"
+            _save_trace(p_perm, survivor_ids=np.asarray(["L0#5", "L0#2"], dtype=object))
+            with self.assertRaises(ValueError):
+                t1.compute_active_write_pr_from_trace(p_perm, survivors, downs, preconverted=True)
+
+            # 3. Changed checkpoint hash with unchanged IDs
+            with self.assertRaises(ValueError):
+                t1.compute_active_write_pr_from_trace(
+                    ok_p, survivors, downs, preconverted=True, expected_rewire_state_sha256="sha_B"
+                )
+
+            # 4. Legacy unbound trace missing trace_schema_version
+            p_legacy = root / "legacy.npz"
+            _save_trace(p_legacy, trace_schema_version=None)
+            with self.assertRaises(ValueError):
+                t1.compute_active_write_pr_from_trace(p_legacy, survivors, downs, preconverted=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -137,6 +137,17 @@ def build_b2_ablation_plan(
                         f"Curated group {gname!r} for {regime}/s{seed} is missing expected survivor(s): {missing}"
                     )
                 groups.append((gname, list(gneurons)))
+        elif key[0] == "gold":
+            # Fresh Gold seeds (e.g. s44-s46) fall back cleanly to layer-band groups
+            early = sorted(n for n in surv_set if n[0] <= 12)
+            mid = sorted(n for n in surv_set if 13 <= n[0] <= 19)
+            late = sorted(n for n in surv_set if n[0] >= 20)
+            if 0 < len(early) < len(surv_set):
+                groups.append(("group_early_l0_12", early))
+            if 0 < len(mid) < len(surv_set):
+                groups.append(("group_mid_l13_19", mid))
+            if 0 < len(late) < len(surv_set):
+                groups.append(("group_late_l20_31", late))
         elif str(regime) == "hard_rft":
             missing_core = sorted(core5_set - surv_set)
             if missing_core:
@@ -290,7 +301,8 @@ def _build_b1_unit_cfg(
     b1_max_items: int,
 ) -> dict[str, Any]:
     return {
-        "stage": "phase_e_wave3_b1_v2",
+        "stage": "phase_e_wave3_b1_v3",
+        "rollout_join_version": an.ROLLOUT_JOIN_VERSION,
         "regime": str(regime),
         "seed": int(seed),
         "model_rev": pec.LLAMA31_8B_REV,
@@ -701,13 +713,15 @@ def run_b1_activations(
     b1_max_items: int = 128,
     skip_math500: bool = False,
     allow_missing_rollouts: bool = False,
+    output_tag: str = "",
 ) -> dict[str, Any]:
     """Run Stage B1 across requested seeds with per-seed ``complete.json`` sealing & mirror restore."""
     rdir = work_root / regime
     mrdir = mirror_root / regime if mirror_root else None
     causal_dir = rdir / "causal"
-    b1_root = causal_dir / "b1_activations"
-    m_b1_root = (mrdir / "causal" / "b1_activations") if mrdir else None
+    tag_suffix = f"_{output_tag}" if output_tag else ""
+    b1_root = causal_dir / f"b1_activations{tag_suffix}"
+    m_b1_root = (mrdir / "causal" / f"b1_activations{tag_suffix}") if mrdir else None
 
     resolved_data_dir = pec.ensure_regime_data_files_from_mirror(
         regime, data_dir, work_root, mirror_root, splits=("val",)
@@ -901,7 +915,8 @@ def run_b1_activations(
         by_seed[meta["unit_name"]] = json.loads((meta["unit_dir"] / "summary.json").read_text(encoding="utf-8"))
 
     out = {
-        "stage": "phase_e_wave3_b1_v2",
+        "stage": "phase_e_wave3_b1_v3",
+        "rollout_join_version": an.ROLLOUT_JOIN_VERSION,
         "complete": True,
         "regime": regime,
         "seeds": [int(s) for s in seeds],
@@ -910,10 +925,10 @@ def run_b1_activations(
         "lens_audit_sha256": lens_audit_sha,
         "models": by_seed,
     }
-    out_path = causal_dir / "b1_activation_shifts.json"
+    out_path = causal_dir / f"b1_activation_shifts{tag_suffix}.json"
     pdc.write_json_atomic(out_path, out)
     if mrdir is not None:
-        pec.mirror_file_bytes(out_path, mrdir / "causal" / "b1_activation_shifts.json")
+        pec.mirror_file_bytes(out_path, mrdir / "causal" / out_path.name)
     return out
 
 
@@ -921,9 +936,50 @@ def run_b1_activations(
 # 3. Stage B2 — Exact Ablated Rank-1 LoRAs + Single-BOS vLLM Evaluation
 # ==============================================================================
 
-def _eval_identity_sha256(name: str, lora_sha: str, bench: str, data_sha: str, max_tok: int) -> str:
+def compute_vllm_max_model_len(gsm8k_max_tokens: int, math500_max_tokens: int) -> int:
+    """Ensure vLLM ``max_model_len`` fits prompt + max generation budget with >=1024-token headroom."""
+    return max(2560, int(max(int(gsm8k_max_tokens), int(math500_max_tokens))) + 1024)
+
+
+def compute_repeat_variability(
+    repeat_records: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> dict[str, Any]:
+    """Summarize empirical decoding variability (mean, std, range in pp, pairwise exact agreement)."""
+    out: dict[str, Any] = {}
+    for base_name, reps in sorted(repeat_records.items()):
+        if not reps:
+            continue
+        accs = [100.0 * float(r["acc"]) for r in reps]
+        maps = [r.get("ok_map") or {} for r in reps]
+        pair_agrees: list[float] = []
+        for i in range(len(maps)):
+            for j in range(i + 1, len(maps)):
+                qids = sorted(set(maps[i].keys()) & set(maps[j].keys()))
+                if qids:
+                    agree = sum(1 for q in qids if maps[i][q] == maps[j][q]) / float(len(qids))
+                    pair_agrees.append(agree)
+        out[str(base_name)] = {
+            "n_repeats": len(reps),
+            "acc_pct_per_repeat": [round(x, 4) for x in accs],
+            "mean_acc_pct": round(float(np.mean(accs)), 4),
+            "std_acc_pp": round(float(np.std(accs, ddof=1)) if len(accs) > 1 else 0.0, 4),
+            "range_acc_pp": round(float(max(accs) - min(accs)), 4),
+            "mean_pairwise_exact_agree": round(float(np.mean(pair_agrees)), 6) if pair_agrees else None,
+        }
+    return out
+
+
+def _eval_identity_sha256(
+    name: str,
+    lora_sha: str,
+    bench: str,
+    data_sha: str,
+    max_tok: int,
+    *,
+    repeat_idx: int | None = None,
+) -> str:
     """Exact identity hash matching ``run_phase_e_vllm_eval._model_id`` so verified evals are reused."""
-    return pec.compute_identity_sha256({
+    payload: dict[str, Any] = {
         "stage": f"phase_e_vllm_eval_{bench}_v2_single_bos",
         "model_rev": pec.LLAMA31_8B_REV,
         "name": name,
@@ -931,7 +987,10 @@ def _eval_identity_sha256(name: str, lora_sha: str, bench: str, data_sha: str, m
         "data_sha256": data_sha,
         "max_tokens": int(max_tok),
         "prompt_template_sha256": pec.EXPECTED_PROMPT_TEMPLATE_SHA256,
-    })
+    }
+    if repeat_idx is not None:
+        payload["repeat_idx"] = int(repeat_idx)
+    return pec.compute_identity_sha256(payload)
 
 
 def _paired_binary_comparison(
@@ -1095,20 +1154,29 @@ def run_b2_surgical_ablations(
     mirror_root: Path | None,
     plan_mode: str = "preset",
     custom_groups: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    only_groups: Sequence[str] | None = None,
     gsm8k_max_tokens: int = 1024,
     math500_max_tokens: int = 1536,
     skip_math500: bool = False,
+    output_tag: str = "",
+    n_repeats: int = 1,
     gpu_memory_utilization: float = 0.90,
 ) -> dict[str, Any]:
     """Export exact ablated Rank-1 PEFT LoRAs and evaluate via one persistent vLLM engine."""
+    if int(n_repeats) < 1:
+        raise ValueError(f"n_repeats must be >= 1, got {n_repeats}")
+    n_rep = int(n_repeats)
+    tag_suffix = f"_{output_tag}" if output_tag else ""
+    only_set = {str(g).strip() for g in only_groups if str(g).strip()} if only_groups else None
+
     rdir = work_root / regime
     mrdir = mirror_root / regime if mirror_root else None
     causal_dir = rdir / "causal"
-    b2_root = causal_dir / "b2_ablations"
+    b2_root = causal_dir / f"b2_ablations{tag_suffix}"
     adapters_root = b2_root / "adapters"
     eval_g_root = b2_root / "eval_test1319"
     eval_m_root = b2_root / "eval_math500"
-    m_b2_root = (mrdir / "causal" / "b2_ablations") if mrdir else None
+    m_b2_root = (mrdir / "causal" / f"b2_ablations{tag_suffix}") if mrdir else None
 
     gsm8k_path = data_dir / "gsm8k_test1319.jsonl"
     math500_path = data_dir / "math500_test.jsonl"
@@ -1196,19 +1264,45 @@ def run_b2_surgical_ablations(
                 required_n=len(math500_items), work_root=work_root, mirror_root=mirror_root,
                 candidate_regimes=(regime,), fallback_dir=eval_m_root / unab_name,
             )
-        specs.append({
-            "name": unab_name,
-            "kind": "unablated",
-            "seed": s_int,
-            "lora_dir": unab_lora,
-            "lora_sha": unab_sha,
-            "gid": unab_gid,
-            "mid": unab_mid,
-            "g_dir": unab_g_dir or (eval_g_root / unab_name),
-            "m_dir": unab_m_dir or (eval_m_root / unab_name),
-            "m_g_dir": (m_b2_root / "eval_test1319" / unab_name) if m_b2_root else None,
-            "m_m_dir": (m_b2_root / "eval_math500" / unab_name) if m_b2_root else None,
-        })
+        if n_rep == 1:
+            specs.append({
+                "name": unab_name,
+                "base_name": unab_name,
+                "repeat_idx": None,
+                "kind": "unablated",
+                "seed": s_int,
+                "lora_dir": unab_lora,
+                "lora_sha": unab_sha,
+                "gid": unab_gid,
+                "mid": unab_mid,
+                "g_dir": unab_g_dir or (eval_g_root / unab_name),
+                "m_dir": unab_m_dir or (eval_m_root / unab_name),
+                "m_g_dir": (m_b2_root / "eval_test1319" / unab_name) if m_b2_root else None,
+                "m_m_dir": (m_b2_root / "eval_math500" / unab_name) if m_b2_root else None,
+            })
+        else:
+            for rep_i in range(n_rep):
+                rname = f"{unab_name}__rep{rep_i}"
+                r_gid = _eval_identity_sha256(unab_name, unab_sha, "gsm8k", gsm8k_sha, gsm8k_max_tokens, repeat_idx=rep_i)
+                r_mid = (
+                    _eval_identity_sha256(unab_name, unab_sha, "math500", str(math500_sha), math500_max_tokens, repeat_idx=rep_i)
+                    if math500_items else None
+                )
+                specs.append({
+                    "name": rname,
+                    "base_name": unab_name,
+                    "repeat_idx": rep_i,
+                    "kind": "unablated_repeat" if rep_i > 0 else "unablated",
+                    "seed": s_int,
+                    "lora_dir": unab_lora,
+                    "lora_sha": unab_sha,
+                    "gid": r_gid,
+                    "mid": r_mid,
+                    "g_dir": eval_g_root / rname,
+                    "m_dir": eval_m_root / rname,
+                    "m_g_dir": (m_b2_root / "eval_test1319" / rname) if m_b2_root else None,
+                    "m_m_dir": (m_b2_root / "eval_math500" / rname) if m_b2_root else None,
+                })
 
         plan = build_b2_ablation_plan(
             regime, s_int, survivors_by_seed[s_int],
@@ -1216,6 +1310,8 @@ def run_b2_surgical_ablations(
             plan_mode=plan_mode,
             custom_groups=custom_groups,
         )
+        if only_set is not None:
+            plan = [g for g in plan if str(g["name"]) in only_set]
         variants_by_seed[s_int] = []
         for grp in plan:
             vname = f"{unab_name}__{grp['name']}"
@@ -1226,25 +1322,56 @@ def run_b2_surgical_ablations(
             if m_b2_root is not None:
                 pec.mirror_dir_bytes(v_adapter_dir, m_b2_root / "adapters" / vname)
             v_sha = manifest["ablated_lora_sha256"]
-            v_gid = _eval_identity_sha256(vname, v_sha, "gsm8k", gsm8k_sha, gsm8k_max_tokens)
-            v_mid = _eval_identity_sha256(vname, v_sha, "math500", str(math500_sha), math500_max_tokens) if math500_items else None
-            specs.append({
-                "name": vname,
-                "group_name": grp["name"],
-                "kind": "ablated",
-                "seed": s_int,
-                "ablate_neurons": grp["neurons"],
-                "manifest": manifest,
-                "lora_dir": v_adapter_dir,
-                "lora_sha": v_sha,
-                "gid": v_gid,
-                "mid": v_mid,
-                "g_dir": eval_g_root / vname,
-                "m_dir": eval_m_root / vname,
-                "m_g_dir": (m_b2_root / "eval_test1319" / vname) if m_b2_root else None,
-                "m_m_dir": (m_b2_root / "eval_math500" / vname) if m_b2_root else None,
-            })
-            variants_by_seed[s_int].append(specs[-1])
+            if n_rep == 1:
+                v_gid = _eval_identity_sha256(vname, v_sha, "gsm8k", gsm8k_sha, gsm8k_max_tokens)
+                v_mid = _eval_identity_sha256(vname, v_sha, "math500", str(math500_sha), math500_max_tokens) if math500_items else None
+                specs.append({
+                    "name": vname,
+                    "base_name": vname,
+                    "repeat_idx": None,
+                    "group_name": grp["name"],
+                    "kind": "ablated",
+                    "seed": s_int,
+                    "ablate_neurons": grp["neurons"],
+                    "manifest": manifest,
+                    "lora_dir": v_adapter_dir,
+                    "lora_sha": v_sha,
+                    "gid": v_gid,
+                    "mid": v_mid,
+                    "g_dir": eval_g_root / vname,
+                    "m_dir": eval_m_root / vname,
+                    "m_g_dir": (m_b2_root / "eval_test1319" / vname) if m_b2_root else None,
+                    "m_m_dir": (m_b2_root / "eval_math500" / vname) if m_b2_root else None,
+                })
+                variants_by_seed[s_int].append(specs[-1])
+            else:
+                for rep_i in range(n_rep):
+                    rname = f"{vname}__rep{rep_i}"
+                    v_gid = _eval_identity_sha256(vname, v_sha, "gsm8k", gsm8k_sha, gsm8k_max_tokens, repeat_idx=rep_i)
+                    v_mid = (
+                        _eval_identity_sha256(vname, v_sha, "math500", str(math500_sha), math500_max_tokens, repeat_idx=rep_i)
+                        if math500_items else None
+                    )
+                    specs.append({
+                        "name": rname,
+                        "base_name": vname,
+                        "repeat_idx": rep_i,
+                        "group_name": grp["name"],
+                        "kind": "ablated_repeat" if rep_i > 0 else "ablated",
+                        "seed": s_int,
+                        "ablate_neurons": grp["neurons"],
+                        "manifest": manifest,
+                        "lora_dir": v_adapter_dir,
+                        "lora_sha": v_sha,
+                        "gid": v_gid,
+                        "mid": v_mid,
+                        "g_dir": eval_g_root / rname,
+                        "m_dir": eval_m_root / rname,
+                        "m_g_dir": (m_b2_root / "eval_test1319" / rname) if m_b2_root else None,
+                        "m_m_dir": (m_b2_root / "eval_math500" / rname) if m_b2_root else None,
+                    })
+                    if rep_i == 0:
+                        variants_by_seed[s_int].append(specs[-1])
 
     # Determine pending evals before spinning up vLLM
     pending_any = False
@@ -1273,8 +1400,10 @@ def run_b2_surgical_ablations(
         pec.ensure_base_model_present(model_dir)
         tokenizer = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
         LoRARequest = _LoRARequest
+        vllm_max_model_len = compute_vllm_max_model_len(gsm8k_max_tokens, math500_max_tokens)
         print(
-            f"[wave3:b2:{regime}] Initializing persistent vLLM BF16 LoRA engine for {len(specs)} variants ...",
+            f"[wave3:b2:{regime}] Initializing persistent vLLM BF16 LoRA engine for {len(specs)} variants "
+            f"(max_model_len={vllm_max_model_len}, gsm={gsm8k_max_tokens}, math={math500_max_tokens}, reps={n_rep}) ...",
             flush=True,
         )
         llm = LLM(
@@ -1282,7 +1411,7 @@ def run_b2_surgical_ablations(
             dtype="bfloat16",
             enable_lora=True,
             max_lora_rank=8,
-            max_model_len=2560,
+            max_model_len=vllm_max_model_len,
             gpu_memory_utilization=float(gpu_memory_utilization),
         )
 
@@ -1407,8 +1536,9 @@ def run_b2_surgical_ablations(
     for s in seeds:
         s_int = int(s)
         unab_name = f"{regime}_sparse_s{s_int}"
-        unab_g = _summarize_gsm8k_unit(spec_by_name[unab_name]["g_dir"])
-        unab_m = _summarize_math500_unit(spec_by_name[unab_name]["m_dir"]) if math500_items else None
+        unab_key = f"{unab_name}__rep0" if n_rep > 1 else unab_name
+        unab_g = _summarize_gsm8k_unit(spec_by_name[unab_key]["g_dir"])
+        unab_m = _summarize_math500_unit(spec_by_name[unab_key]["m_dir"]) if math500_items else None
 
         var_entries: list[dict[str, Any]] = []
         for vsp in variants_by_seed[s_int]:
@@ -1446,23 +1576,46 @@ def run_b2_surgical_ablations(
         for (target_dict, qkey, _), qv in zip(all_p_refs, qvals):
             target_dict[qkey] = qv
 
+    repeat_variability: dict[str, Any] = {}
+    if n_rep > 1:
+        g_by_base: dict[str, list[dict[str, Any]]] = {}
+        m_by_base: dict[str, list[dict[str, Any]]] = {}
+        for sp in specs:
+            if sp.get("repeat_idx") is None:
+                continue
+            bname = str(sp.get("base_name", sp["name"]))
+            gs = _summarize_gsm8k_unit(sp["g_dir"])
+            g_by_base.setdefault(bname, []).append({"acc": gs["summary"]["true_math_acc"], "ok_map": gs["tm_map"]})
+            if math500_items:
+                ms = _summarize_math500_unit(sp["m_dir"])
+                m_by_base.setdefault(bname, []).append({"acc": ms["summary"]["acc"], "ok_map": ms["ok_map"]})
+        repeat_variability = {
+            "gsm8k": compute_repeat_variability(g_by_base),
+            **({"math500": compute_repeat_variability(m_by_base)} if m_by_base else {}),
+        }
+
     out = {
         "stage": "phase_e_wave3_b2_v2",
         "complete": True,
         "regime": regime,
         "plan_mode": plan_mode,
+        "output_tag": output_tag,
+        "gsm8k_max_tokens": int(gsm8k_max_tokens),
+        "math500_max_tokens": int(math500_max_tokens),
+        "n_repeats": n_rep,
         "seeds": [int(s) for s in seeds],
         "n_hypothesis_tests": len(all_p_refs),
         "base": {
             "gsm8k": base_g["summary"],
             **({"math500": base_m["summary"]} if base_m is not None else {}),
         },
+        **({"repeat_variability": repeat_variability} if repeat_variability else {}),
         "models": seeds_report,
     }
-    out_path = causal_dir / "b2_causal_ablations.json"
+    out_path = causal_dir / f"b2_causal_ablations{tag_suffix}.json"
     pdc.write_json_atomic(out_path, out)
     if mrdir is not None:
-        pec.mirror_file_bytes(out_path, mrdir / "causal" / "b2_causal_ablations.json")
+        pec.mirror_file_bytes(out_path, mrdir / "causal" / out_path.name)
     return out
 
 
@@ -1485,6 +1638,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--b1-max-items", type=int, default=128)
     ap.add_argument("--gsm8k-max-tokens", type=int, default=1024)
     ap.add_argument("--math500-max-tokens", type=int, default=1536)
+    ap.add_argument("--output-tag", type=str, default="", help="Optional output suffix to avoid overwriting existing Wave 3 outputs")
+    ap.add_argument("--only-groups", type=str, default="", help="Optional comma-separated group names to evaluate")
+    ap.add_argument("--n-repeats", type=int, default=1, help="Number of decoding repeats per variant (>1 measures empirical BF16 noise floor)")
     ap.add_argument("--skip-math500", action="store_true")
     ap.add_argument("--allow-missing-rollouts", action="store_true", help="Debug only: allow B1 to run without rollout prefix banks")
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.90)
@@ -1511,6 +1667,8 @@ def main(argv: list[str] | None = None) -> int:
         gname, gneurons = parse_neuron_spec(spec_str)
         custom_groups[gname] = gneurons
 
+    only_groups = [g.strip() for g in args.only_groups.split(",") if g.strip()] if args.only_groups else None
+
     if "b1" in stages:
         run_b1_activations(
             regime=args.regime,
@@ -1522,6 +1680,7 @@ def main(argv: list[str] | None = None) -> int:
             b1_max_items=args.b1_max_items,
             skip_math500=args.skip_math500,
             allow_missing_rollouts=args.allow_missing_rollouts,
+            output_tag=args.output_tag,
         )
     if "b2" in stages:
         run_b2_surgical_ablations(
@@ -1533,9 +1692,12 @@ def main(argv: list[str] | None = None) -> int:
             mirror_root=args.mirror_root,
             plan_mode=args.plan_mode,
             custom_groups=custom_groups or None,
+            only_groups=only_groups,
             gsm8k_max_tokens=args.gsm8k_max_tokens,
             math500_max_tokens=args.math500_max_tokens,
             skip_math500=args.skip_math500,
+            output_tag=args.output_tag,
+            n_repeats=args.n_repeats,
             gpu_memory_utilization=args.gpu_memory_utilization,
         )
 

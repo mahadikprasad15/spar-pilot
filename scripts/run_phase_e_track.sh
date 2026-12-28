@@ -32,7 +32,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$TRACK" ]]; then
-  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|wave3_causal|wave4_gold_controls|wave4_hard_rft_controls|wave4_k2_controls|gold|k2_gate|k2_full> [--regime <reg>] [--causal-stages b1,b2] [--plan-mode preset|loo|preset+loo] [--upload-hf] [--skip-math500] [--override-hard-rft-gate]" >&2
+  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|wave3_causal|wave4_gold_controls|wave4_hard_rft_controls|wave4_k2_controls|p0_b3|p0_geom|p0_budget_repeats|p0_fresh_gold|p0_fresh_onpolicy|gold|k2_gate|k2_full> [--regime <reg>] [--causal-stages b1,b2] [--plan-mode preset|loo|preset+loo] [--upload-hf] [--skip-math500] [--override-hard-rft-gate]" >&2
   exit 2
 fi
 
@@ -228,8 +228,77 @@ case "$TRACK" in
       python3 -u scripts/run_phase_e_analyze.py --regime k2 --only ce_decomp,dense_kl,behavior,lenses $UPLOAD_HF || exit $?
     ;;
 
+  p0_b3)
+    run_step "P0-1: B3 Per-Edit & Group Role/Decile CE Attribution (Gold/k2/Hard-RFT s42+s43 + Gold m5,m6,m7 + .npz traces)" \
+      python3 -u scripts/run_phase_e_b3_loss_attribution.py \
+      --regimes gold,k2,hard_rft --seeds 42 43 \
+      --include-random-controls m5,m6,m7 \
+      $UPLOAD_HF || exit $?
+    ;;
+
+  p0_geom)
+    run_step "P0-2: T1 Static/Unit-Norm/Residual/Read-Cos + Active Write W(t) PR Geometry Audit" \
+      python3 -u scripts/run_phase_e_t1_geometry_audit.py \
+      --regimes gold,k2,hard_rft --seeds 42 43 \
+      --include-gold-random \
+      $UPLOAD_HF || exit $?
+    ;;
+
+  p0_budget_repeats)
+    KEY_GROUPS="ablate_l6_newlines,loo_l6_3810,loo_l6_9093,loo_l15_7111,ablate_l20_2269,ablate_all_4_ood_suspects,ablate_other_3_non_suspects,loo_l6_11581,ablate_l27_9267,loo_l14_11141"
+    run_step "P0-3 (1/2): Gold s42+s43 Longer Budget (2048 GSM8K / 3072 MATH-500)" \
+      python3 -u scripts/run_phase_e_causal_ablation.py \
+      --regime gold --seeds 42 43 --stages b2 --plan-mode preset+loo \
+      --only-groups "$KEY_GROUPS" \
+      --gsm8k-max-tokens 2048 --math500-max-tokens 3072 \
+      --output-tag budget2048_3072 $SKIP_MATH500 $UPLOAD_HF || exit $?
+    REP_GROUPS="ablate_l6_newlines,loo_l15_7111,ablate_l20_2269,loo_l6_11581,ablate_l27_9267"
+    run_step "P0-3 (2/2): Gold s42+s43 3x Decoding Repeats (Empirical BF16 Jitter Floor)" \
+      python3 -u scripts/run_phase_e_causal_ablation.py \
+      --regime gold --seeds 42 43 --stages b2 --plan-mode preset+loo \
+      --only-groups "$REP_GROUPS" --n-repeats 3 \
+      --output-tag repeats3x $SKIP_MATH500 $UPLOAD_HF || exit $?
+    ;;
+
+  p0_fresh_gold)
+    run_step "P0-4 (1/3): Fresh Gold Sparse Seeds (s44, s45, s46 at pinned lambda=0.0028154653911086095)" \
+      python3 -u scripts/run_phase_e_train_sparse.py \
+      --regime gold --seeds 44 45 46 \
+      --lambda-override 0.0028154653911086095 --no-calibrate-s42 \
+      $UPLOAD_HF || exit $?
+    run_step "P0-4 (2/3): Fresh Gold B1 + B2 LOO (s44, s45, s46)" \
+      python3 -u scripts/run_phase_e_causal_ablation.py \
+      --regime gold --seeds 44 45 46 --stages b1,b2 --plan-mode loo \
+      --output-tag seeds44_46 $SKIP_MATH500 $UPLOAD_HF || exit $?
+    run_step "P0-4 (3/3): Fresh Gold B3 Role/Decile CE Attribution (s44, s45, s46)" \
+      python3 -u scripts/run_phase_e_b3_loss_attribution.py \
+      --regimes gold --seeds 44 45 46 --output-tag gold_s44_46 \
+      $UPLOAD_HF || exit $?
+    ;;
+
+  p0_fresh_onpolicy)
+    run_step "P0-5 (1/4): Fresh k=2 Sparse Seed s44 (pinned lambda=2.643612830613393e-05)" \
+      python3 -u scripts/run_phase_e_train_sparse.py \
+      --regime k2 --seeds 44 \
+      --lambda-override 2.643612830613393e-05 --no-calibrate-s42 \
+      --consolidation-lr-ratio 0.10 --override-k2-gate $UPLOAD_HF || exit $?
+    run_step "P0-5 (2/4): Fresh Hard-RFT Sparse Seed s44 (pinned lambda=3.3136747326955544e-05)" \
+      python3 -u scripts/run_phase_e_train_sparse.py \
+      --regime hard_rft --seeds 44 \
+      --lambda-override 3.3136747326955544e-05 --no-calibrate-s42 \
+      --consolidation-lr-ratio 0.10 $OVERRIDE_HR_GATE $UPLOAD_HF || exit $?
+    run_step "P0-5 (3/4): Fresh On-Policy B1 Activation Shifts (k2 s44)" \
+      python3 -u scripts/run_phase_e_causal_ablation.py --regime k2 --seeds 44 --stages b1 --output-tag seed44 --override-k2-gate $SKIP_MATH500 $UPLOAD_HF || exit $?
+    run_step "P0-5 (3b/4): Fresh On-Policy B1 Activation Shifts (hard_rft s44)" \
+      python3 -u scripts/run_phase_e_causal_ablation.py --regime hard_rft --seeds 44 --stages b1 --output-tag seed44 $OVERRIDE_HR_GATE $SKIP_MATH500 $UPLOAD_HF || exit $?
+    run_step "P0-5 (4/4): Fresh On-Policy B3 Role/Decile CE Attribution (k2 & hard_rft s44)" \
+      python3 -u scripts/run_phase_e_b3_loss_attribution.py \
+      --regimes k2,hard_rft --seeds 44 --output-tag onpolicy_s44 \
+      $UPLOAD_HF || exit $?
+    ;;
+
   *)
-    echo "Invalid --track '$TRACK' (expected prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|wave3_causal|wave4_gold_controls|wave4_hard_rft_controls|wave4_k2_controls|gold|k2_gate|k2_full)" >&2
+    echo "Invalid --track '$TRACK' (expected prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|wave3_causal|wave4_gold_controls|wave4_hard_rft_controls|wave4_k2_controls|p0_b3|p0_geom|p0_budget_repeats|p0_fresh_gold|p0_fresh_onpolicy|gold|k2_gate|k2_full)" >&2
     exit 2
     ;;
 esac

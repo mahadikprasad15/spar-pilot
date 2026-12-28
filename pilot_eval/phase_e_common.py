@@ -728,6 +728,56 @@ def fast_rewire_off(model):
             m.enabled = st
 
 
+@contextlib.contextmanager
+def fast_rewire_ablate_neurons(
+    model,
+    ablate_neurons: Sequence[tuple[int, int]],
+    *,
+    strict_active: bool = True,
+):
+    """Temporarily zero the deterministic hard-concrete gate for targeted ``(layer, idx)`` neurons.
+
+    Restores original ``rewire_log_alpha`` values unconditionally on exit.
+    """
+    import torch
+
+    mod_by_layer = {int(m.layer): m for m in fast_rewire_modules(model)}
+    by_layer: dict[int, list[int]] = {}
+    for layer_id, n_idx in ablate_neurons:
+        L = int(layer_id)
+        idx = int(n_idx)
+        if L not in mod_by_layer:
+            raise ValueError(f"Unknown FastRewireMLP layer {L}; available={sorted(mod_by_layer.keys())}")
+        mod = mod_by_layer[L]
+        if not (0 <= idx < int(mod.intermediate_size)):
+            raise ValueError(
+                f"Neuron index {idx} out of range for layer {L} (intermediate_size={mod.intermediate_size})"
+            )
+        by_layer.setdefault(L, []).append(idx)
+
+    saved: dict[int, Any] = {}
+    try:
+        with torch.no_grad():
+            for L, idxs in by_layer.items():
+                mod = mod_by_layer[L]
+                uniq = sorted(set(idxs))
+                if strict_active:
+                    z_det = _hc_deterministic_gate(mod.rewire_log_alpha)
+                    inactive = [i for i in uniq if float(z_det[i].item()) <= 0.0]
+                    if inactive:
+                        raise ValueError(
+                            f"strict_active=True: requested ablation of inactive neuron(s) in layer {L}: {inactive}"
+                        )
+                saved[L] = mod.rewire_log_alpha.detach().clone()
+                idx_t = torch.tensor(uniq, dtype=torch.long, device=mod.rewire_log_alpha.device)
+                mod.rewire_log_alpha[idx_t] = FREEZE_LOG_ALPHA_OFF
+        yield model
+    finally:
+        with torch.no_grad():
+            for L, prev_la in saved.items():
+                mod_by_layer[L].rewire_log_alpha.copy_(prev_la)
+
+
 def freeze_fast_rewire_masks(model) -> dict[str, Any]:
     """Harden ``rewire_log_alpha`` in place (z_det > 0 -> +20, else -20), disable mask grad,
     and register row-zeroing hooks on inactive rows of ``rewire_B_{gate,up}`` during polish.
@@ -1940,6 +1990,79 @@ def compute_write_space_svd(
         "singular_values": [round(float(x), 6) for x in s[:k]],
         "explained_variance_ratio": [round(float(x), 6) for x in evr[:k]],
         "participation_ratio": round(pr, 4),
+    }
+
+
+def compute_active_write_svd(
+    delta_a_mat: np.ndarray,
+    transported_cols: np.ndarray,
+    *,
+    top_k: int = 5,
+) -> dict[str, Any]:
+    """Compute exact singular-value spectrum of ``W(t) = sum_i Δa_i(t) d_i`` without materializing ``[T, D]``.
+
+    Uses thin QR ``transported_cols = Q_D R_D`` so ``Z = delta_a_mat @ R_D.T`` has identical singular values
+    to ``W = delta_a_mat @ transported_cols.T`` in ``O(T K^2 + D K^2)``.
+
+    Args:
+        delta_a_mat: float array ``[T, K]`` of signed activation shifts across ``T`` tokens.
+        transported_cols: float array ``[D, K]`` of frozen write columns in the target space.
+        top_k: maximum number of singular values / ratios to return.
+    """
+    da = np.asarray(delta_a_mat, dtype=np.float64)
+    dc = np.asarray(transported_cols, dtype=np.float64)
+    if da.ndim != 2 or dc.ndim != 2:
+        raise ValueError(f"Expected 2D arrays, got delta_a={da.shape}, cols={dc.shape}")
+    if da.shape[1] != dc.shape[1]:
+        raise ValueError(f"Neuron count mismatch: delta_a has K={da.shape[1]}, cols has K={dc.shape[1]}")
+
+    t_tok, k_neu = da.shape
+
+    def _empty_block() -> dict[str, Any]:
+        return {
+            "singular_values": [],
+            "explained_variance_ratio": [],
+            "participation_ratio": 0.0,
+            "top1_energy": 0.0,
+            "top2_energy": 0.0,
+            "total_energy": 0.0,
+        }
+
+    if t_tok == 0 or k_neu == 0 or dc.shape[0] == 0:
+        return {
+            "n_tokens": int(t_tok),
+            "n_neurons": int(k_neu),
+            "uncentered": _empty_block(),
+            "centered": _empty_block(),
+        }
+
+    _, r_d = np.linalg.qr(dc, mode="reduced")
+
+    def _spec(mat_a: np.ndarray) -> dict[str, Any]:
+        z = mat_a @ r_d.T  # [T, r]
+        s = np.linalg.svd(z, compute_uv=False)
+        e = s ** 2
+        tot_e = float(np.sum(e))
+        if tot_e <= 1e-24:
+            return _empty_block()
+        evr = e / tot_e
+        pr = float((tot_e ** 2) / max(float(np.sum(e ** 2)), 1e-36))
+        kk = min(int(top_k), len(s))
+        return {
+            "singular_values": [round(float(x), 6) for x in s[:kk]],
+            "explained_variance_ratio": [round(float(x), 6) for x in evr[:kk]],
+            "participation_ratio": round(pr, 4),
+            "top1_energy": round(float(evr[0]), 6),
+            "top2_energy": round(float(np.sum(evr[:2])), 6),
+            "total_energy": round(tot_e, 6),
+        }
+
+    da_centered = da - np.mean(da, axis=0, keepdims=True)
+    return {
+        "n_tokens": int(t_tok),
+        "n_neurons": int(k_neu),
+        "uncentered": _spec(da),
+        "centered": _spec(da_centered),
     }
 
 
