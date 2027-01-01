@@ -43,6 +43,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from pilot_eval import phase_d_common as pdc  # noqa: E402
+from pilot_eval import phase_e_common as pec  # noqa: E402
 
 CALC_TAG_RE = re.compile(r"<<([^<>]*)>>")
 OP_RE = re.compile(r"[+\-*/]")
@@ -310,6 +311,7 @@ def load_model_records(model_dir: Path) -> dict[str, dict[str, Any]]:
             "extracted": None,
             "ops_set": set(),
             "gold": None,
+            "text": None,
         }
     if resp_p.is_file():
         for line in resp_p.read_text(encoding="utf-8").splitlines():
@@ -323,6 +325,7 @@ def load_model_records(model_dir: Path) -> dict[str, dict[str, Any]]:
             tm = pdc.extract_true_math_last_number(text, capped=bool(r.get("capped", False)))
             by_id[qid]["extracted"] = str(tm["extracted"]) if tm["extracted"] is not None else None
             by_id[qid]["gold"] = r.get("gold")
+            by_id[qid]["text"] = text
             norm_text = _normalize_text_for_ops(text)
             ops = set()
             for a, op, b in EQ_EXPR_RE.findall(norm_text):
@@ -679,6 +682,91 @@ def compute_exp_c_fidelity(
     }
 
 
+def compute_phrasing_audit_by_model(
+    qids: Sequence[str],
+    records: Mapping[str, Mapping[str, Mapping[str, Any]]],
+    detected_regimes: Sequence[tuple[str, str]],
+) -> dict[str, Any]:
+    """Compute blank-line-invariant ``gold_in_final_sentence`` phrasing telemetry for every model."""
+    per_model: dict[str, dict[str, Any]] = {}
+    per_item_sent: dict[str, dict[str, bool]] = {}
+
+    for name in sorted(records.keys()):
+        recs = records[name]
+        if all(recs[q].get("text") is not None and recs[q].get("gold") is not None for q in qids):
+            rows = [
+                {
+                    "id": q,
+                    "gold": recs[q]["gold"],
+                    "text": recs[q]["text"],
+                    "capped": bool(recs[q].get("capped", False)),
+                    "true_math_correct": bool(recs[q]["tm"]),
+                }
+                for q in qids
+            ]
+            raw = pec.compute_gsm8k_phrasing_audit(rows)
+            per_item_sent[name] = raw["per_item_gold_in_final_sentence"]
+            entry = {k: v for k, v in raw.items() if k != "per_item_gold_in_final_sentence"}
+            entry["available"] = True
+            per_model[name] = entry
+        else:
+            per_model[name] = {"available": False, "reason": "missing text or gold in responses.jsonl"}
+
+    if "base" in per_model and per_model["base"].get("available"):
+        base_m = per_model["base"]
+        base_pi = per_item_sent["base"]
+        for name, m in per_model.items():
+            if name == "base" or not m.get("available"):
+                continue
+            m["delta_tm_pp"] = round(100.0 * (float(m["tm_acc"]) - float(base_m["tm_acc"])), 4)
+            m["delta_gold_in_final_sentence_pp"] = round(
+                100.0 * (float(m["gold_in_final_sentence_acc"]) - float(base_m["gold_in_final_sentence_acc"])), 4
+            )
+            m["delta_phrasing_gap_pp"] = round(float(m["phrasing_gap_pp"]) - float(base_m["phrasing_gap_pp"]), 4)
+            m["delta_wrong_with_gold_in_final_sentence_count"] = int(
+                int(m["wrong_with_gold_in_final_sentence_count"]) - int(base_m["wrong_with_gold_in_final_sentence_count"])
+            )
+            pi = per_item_sent[name]
+            fixes = sum(1 for q in qids if (not base_pi.get(q, False)) and pi.get(q, False))
+            regs = sum(1 for q in qids if base_pi.get(q, False) and (not pi.get(q, False)))
+            m["sent_vs_base_fixes"] = int(fixes)
+            m["sent_vs_base_regs"] = int(regs)
+            m["sent_vs_base_mcnemar_two_sided"] = round(float(pec.exact_mcnemar_two_sided(fixes, regs)), 6)
+
+    reset_vs_lnm_by_regime: dict[str, dict[str, Any]] = {}
+    metrics = (
+        "gold_in_final_sentence_acc",
+        "phrasing_gap_pp",
+        "wrong_with_gold_in_final_sentence_pct",
+        "delta_gold_in_final_sentence_pp",
+    )
+    for regime, _dense_name in detected_regimes:
+        r_names = sorted(n for n in records if n.startswith(f"{regime}_reset_l0_") and per_model.get(n, {}).get("available"))
+        lnm_names = sorted(n for n in records if n.startswith(f"{regime}_layer_norm_matched_m") and per_model.get(n, {}).get("available"))
+        rank_tests: dict[str, Any] = {}
+        if r_names and lnm_names:
+            for metric in metrics:
+                rv = [float(per_model[n][metric]) for n in r_names if metric in per_model[n] and per_model[n][metric] is not None]
+                lv = [float(per_model[n][metric]) for n in lnm_names if metric in per_model[n] and per_model[n][metric] is not None]
+                if rv and lv:
+                    mw_gt = pdc.exact_mann_whitney_u_pvalue(rv, lv, alternative="greater")
+                    mw_2s = pdc.exact_mann_whitney_u_pvalue(rv, lv, alternative="two-sided")
+                    rank_tests[metric] = {
+                        "reset_l0_mean": round(float(np.mean(rv)), 6),
+                        "lnm_mean": round(float(np.mean(lv)), 6),
+                        "lnm_std": round(float(np.std(lv, ddof=1)), 6) if len(lv) > 1 else 0.0,
+                        "gap": round(float(np.mean(rv) - np.mean(lv)), 6),
+                        "exact_p_greater": mw_gt["p_value"],
+                        "exact_p_two_sided": mw_2s["p_value"],
+                    }
+        reset_vs_lnm_by_regime[regime] = rank_tests
+
+    return {
+        "per_model": per_model,
+        "reset_l0_vs_lnm_by_regime": reset_vs_lnm_by_regime,
+    }
+
+
 def cohort150_resampling_audit(
     qids: Sequence[str],
     cohort150_ids: set[str],
@@ -868,6 +956,8 @@ def main() -> int:
                     qids, c150_ids, features, records["base"], records[name]
                 )
 
+    phrasing_audit = compute_phrasing_audit_by_model(qids, records, detected_regimes)
+
     result = {
         "n_questions": expected_n,
         "models_analyzed": sorted(records.keys()),
@@ -875,6 +965,7 @@ def main() -> int:
         "exp_a_transitions": exp_a,
         "exp_b_subgroups": exp_b,
         "exp_c_fidelity": exp_c,
+        "phrasing_audit": phrasing_audit,
         "cohort150_audit": c150_audit,
     }
     pdc.write_json_atomic(out_json, result)

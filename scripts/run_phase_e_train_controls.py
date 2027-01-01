@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -124,6 +125,56 @@ def run_frozen_mask_loop(
         "sec_per_step": round(wall / max(total_steps, 1), 4),
         "step_logs": step_logs,
     }
+
+
+def _merge_controls_summaries(
+    controls_root: Path,
+    mirror_controls: Path | None,
+    current_summaries: Sequence[Mapping[str, Any]],
+    regime: str,
+) -> list[dict[str, Any]]:
+    """Merge current run summaries with any sealed sibling control units on local or mirror disk.
+
+    Precedence: current run > local ``controls_root`` > ``mirror_controls``.
+    Unsealed directories (missing ``complete.json`` or ``summary.json``) are ignored.
+    """
+    reset_re = re.compile(rf"^{re.escape(regime)}_reset_l0_s(\d+)$")
+    lnm_re = re.compile(rf"^{re.escape(regime)}_layer_norm_matched_m(\d+)$")
+    by_name: dict[str, dict[str, Any]] = {}
+
+    # Lowest precedence first: mirror, then local, then current run summaries
+    for root in (mirror_controls, controls_root):
+        if root is None or not root.is_dir():
+            continue
+        for sub in sorted(root.iterdir()):
+            if not sub.is_dir():
+                continue
+            if not (reset_re.match(sub.name) or lnm_re.match(sub.name)):
+                continue
+            if not ((sub / "complete.json").is_file() and (sub / "summary.json").is_file()):
+                continue
+            try:
+                rec = json.loads((sub / "summary.json").read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(rec, dict) and rec.get("name"):
+                by_name[str(rec["name"])] = rec
+
+    for rec in current_summaries:
+        by_name[str(rec["name"])] = dict(rec)
+
+    def _sort_key(rec: Mapping[str, Any]) -> tuple[int, int, str]:
+        name = str(rec.get("name", ""))
+        arm = str(rec.get("arm", ""))
+        m_r = reset_re.match(name)
+        if arm == "arm_b_reset_l0" or m_r:
+            return (0, int(m_r.group(1)) if m_r else 10**9, name)
+        m_l = lnm_re.match(name)
+        if arm == "arm_c_random_lnm" or m_l:
+            return (1, int(m_l.group(1)) if m_l else 10**9, name)
+        return (2, 0, name)
+
+    return sorted(by_name.values(), key=_sort_key)
 
 
 def _survivors_to_active_by_layer(survivors: Sequence[Mapping[str, Any]]) -> dict[int, list[int]]:
@@ -449,9 +500,13 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
 
+    # Merge with any sealed sibling control runs (e.g., --only-arm arm_b --seeds 44 45 46 appends
+    # to sealed s42/s43 + m0..m7 rather than overwriting controls_summary.json).
+    merged_summaries = _merge_controls_summaries(controls_root, mirror_controls, all_summaries, args.regime)
+
     # Compute Arm B vs Arm C val CE recovery Mann-Whitney summary
-    b_recs = [100.0 * s["val_ce_recovery"] for s in all_summaries if s["arm"] == "arm_b_reset_l0" and s["val_ce_recovery"] is not None]
-    c_recs = [100.0 * s["val_ce_recovery"] for s in all_summaries if s["arm"] == "arm_c_random_lnm" and s["val_ce_recovery"] is not None]
+    b_recs = [100.0 * s["val_ce_recovery"] for s in merged_summaries if s.get("arm") == "arm_b_reset_l0" and s.get("val_ce_recovery") is not None]
+    c_recs = [100.0 * s["val_ce_recovery"] for s in merged_summaries if s.get("arm") == "arm_c_random_lnm" and s.get("val_ce_recovery") is not None]
     stats_block: dict[str, Any] = {"arm_b_ce_rec_pct": b_recs, "arm_c_ce_rec_pct": c_recs}
     if b_recs and c_recs:
         stats_block["arm_b_mean"] = round(float(np.mean(b_recs)), 3)
@@ -463,9 +518,9 @@ def main(argv: list[str] | None = None) -> int:
 
     controls_summary = {
         "regime": args.regime,
-        "n_runs": len(all_summaries),
+        "n_runs": len(merged_summaries),
         "val_ce_stats": stats_block,
-        "runs": all_summaries,
+        "runs": merged_summaries,
     }
     pdc.write_json_atomic(controls_root / "controls_summary.json", controls_summary)
     if mirror_controls:

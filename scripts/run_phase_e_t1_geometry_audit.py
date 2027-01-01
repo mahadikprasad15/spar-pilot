@@ -354,15 +354,52 @@ def compute_active_write_pr_from_trace(
     }
 
 
+def _resolve_controls_regimes(
+    regimes: Sequence[str],
+    *,
+    include_gold_random: bool = False,
+    include_controls: bool = False,
+    include_controls_regimes: Sequence[str] | None = None,
+) -> list[str]:
+    """Resolve deduplicated list of regimes whose controls should be included, in ``regimes`` order."""
+    reg_set = set(regimes)
+    selected: set[str] = set()
+    if include_gold_random and "gold" in reg_set:
+        selected.add("gold")
+    if include_controls:
+        selected.update(reg_set)
+    if include_controls_regimes:
+        for r in include_controls_regimes:
+            if r not in reg_set:
+                raise ValueError(
+                    f"include_controls_regimes entry {r!r} is not in requested regimes {list(regimes)}"
+                )
+            selected.add(r)
+    return [r for r in regimes if r in selected]
+
+
 def validate_t1_inventory(
     *,
     regimes: Sequence[str],
     seeds: Sequence[int],
-    include_gold_random: bool,
+    include_gold_random: bool = False,
+    include_controls: bool = False,
+    include_controls_regimes: Sequence[str] | None = None,
+    include_reset_controls: bool = False,
+    n_random_controls: int = 8,
     work_root: Path,
     mirror_root: Path | None,
 ) -> dict[str, Any]:
     """Fail-loud preflight verifying every requested model exists before computing or overwriting reports."""
+    controls_regimes = _resolve_controls_regimes(
+        regimes,
+        include_gold_random=include_gold_random,
+        include_controls=include_controls,
+        include_controls_regimes=include_controls_regimes,
+    )
+    controls_reg_set = set(controls_regimes)
+    reset_regimes = set(controls_regimes) if controls_regimes else set(regimes)
+
     missing_required: list[str] = []
     missing_optional: list[str] = []
     expected_models: list[str] = []
@@ -396,9 +433,35 @@ def validate_t1_inventory(
                     "state_path": st if st.is_file() else None,
                 }
 
-        if reg == "gold" and include_gold_random:
-            for m_i in range(8):
-                rname = f"gold_layer_norm_matched_m{m_i}"
+        if include_reset_controls and reg in reset_regimes:
+            for s in seeds:
+                rname = f"{reg}_reset_l0_s{int(s)}"
+                expected_models.append(rname)
+                cdir = rdir / "controls" / rname
+                if mrdir is not None and not (cdir / "survivors.json").is_file():
+                    pec.ensure_unit_present_from_mirror(
+                        cdir,
+                        mrdir / "controls" / rname,
+                        required_rel_files=("survivors.json",),
+                    )
+                sp = cdir / "survivors.json"
+                st = cdir / "rewire_state.safetensors"
+                if not sp.is_file():
+                    missing_required.append(f"control:{rname}:{sp}")
+                else:
+                    if not st.is_file():
+                        missing_optional.append(f"rewire_state:{rname}:{st}")
+                    model_paths[rname] = {
+                        "kind": "reset_l0",
+                        "regime": reg,
+                        "seed": int(s),
+                        "surv_path": sp,
+                        "state_path": st if st.is_file() else None,
+                    }
+
+        if reg in controls_reg_set:
+            for m_i in range(int(n_random_controls)):
+                rname = f"{reg}_layer_norm_matched_m{m_i}"
                 expected_models.append(rname)
                 cdir = rdir / "controls" / rname
                 if mrdir is not None and not (cdir / "survivors.json").is_file():
@@ -431,6 +494,7 @@ def validate_t1_inventory(
         "expected_models": expected_models,
         "model_paths": model_paths,
         "missing_optional_inputs": missing_optional,
+        "controls_regimes": controls_regimes,
     }
 
 
@@ -450,7 +514,11 @@ def run_t1_geometry_audit(
     *,
     regimes: Sequence[str],
     seeds: Sequence[int],
-    include_gold_random: bool,
+    include_gold_random: bool = False,
+    include_controls: bool = False,
+    include_controls_regimes: Sequence[str] | None = None,
+    include_reset_controls: bool = False,
+    n_random_controls: int = 8,
     model_dir: Path,
     lens_dir: Path,
     work_root: Path,
@@ -463,6 +531,10 @@ def run_t1_geometry_audit(
         regimes=regimes,
         seeds=seeds,
         include_gold_random=include_gold_random,
+        include_controls=include_controls,
+        include_controls_regimes=include_controls_regimes,
+        include_reset_controls=include_reset_controls,
+        n_random_controls=n_random_controls,
         work_root=work_root,
         mirror_root=mirror_root,
     )
@@ -519,29 +591,28 @@ def run_t1_geometry_audit(
         state_shas[mname] = pec.file_sha256(st) if st is not None else None
 
         svd_rl = compute_unit_normalized_write_svd(surv, downs_f64, j_by_layer=rlens_f64, preconverted=True)
-        if meta["kind"] == "sparse":
-            svd_raw = compute_unit_normalized_write_svd(surv, downs_f64, j_by_layer=None, preconverted=True)
-            static_svd_report[mname] = {
-                "raw_space": _strip_vecs(svd_raw),
-                "rlens_space": _strip_vecs(svd_rl),
-                "_rlens_raw_sv1": svd_rl["raw"]["vectors"][0] if svd_rl["raw"]["n_neurons"] > 0 else None,
-            }
-            if st is not None:
-                ra = compute_read_alignment_from_state(st, surv)
-                read_align_report[mname] = ra["per_neuron"]
-                read_vecs[mname] = ra["vectors"]
-        else:
-            static_svd_report[mname] = {"rlens_space": _strip_vecs(svd_rl)}
+        svd_raw = compute_unit_normalized_write_svd(surv, downs_f64, j_by_layer=None, preconverted=True)
+        static_svd_report[mname] = {
+            "raw_space": _strip_vecs(svd_raw),
+            "rlens_space": _strip_vecs(svd_rl),
+            "_rlens_raw_sv1": svd_rl["raw"]["vectors"][0] if svd_rl["raw"]["n_neurons"] > 0 else None,
+        }
+        if st is not None:
+            ra = compute_read_alignment_from_state(st, surv)
+            read_align_report[mname] = ra["per_neuron"]
+            read_vecs[mname] = ra["vectors"]
 
-    # Within-recipe residual overlaps
+    # Within-recipe residual overlaps (all seed pairs)
     within_overlap: dict[str, Any] = {}
     for reg in regimes:
         keys = [f"{reg}_sparse_s{s}" for s in seeds if f"{reg}_sparse_s{s}" in surv_map]
-        if len(keys) >= 2:
-            within_overlap[f"{keys[0]}__vs__{keys[1]}"] = {
-                "raw": compute_residual_subspace_overlap(surv_map[keys[0]], surv_map[keys[1]], downs_f64, preconverted=True),
-                "rlens": compute_residual_subspace_overlap(surv_map[keys[0]], surv_map[keys[1]], downs_f64, j_by_layer=rlens_f64, preconverted=True),
-            }
+        for i in range(len(keys)):
+            for j in range(i + 1, len(keys)):
+                ka, kb = keys[i], keys[j]
+                within_overlap[f"{ka}__vs__{kb}"] = {
+                    "raw": compute_residual_subspace_overlap(surv_map[ka], surv_map[kb], downs_f64, preconverted=True),
+                    "rlens": compute_residual_subspace_overlap(surv_map[ka], surv_map[kb], downs_f64, j_by_layer=rlens_f64, preconverted=True),
+                }
 
     # Cross-objective SV1 cosines & subset sensitivity (minus CORE5, minus L30 #1457)
     cross_obj: dict[str, Any] = {}
@@ -595,6 +666,31 @@ def run_t1_geometry_audit(
         hrft_no_l30[k] = _strip_vecs(
             compute_unit_normalized_write_svd(sub, downs_f64, j_by_layer=rlens_f64, preconverted=True)
         )
+
+    # Controls vs reference sparse alignment (sv1 cosine + raw/R-Lens residual overlap)
+    controls_vs_sparse: dict[str, Any] = {}
+    for reg in inv["controls_regimes"]:
+        ref_key = f"{reg}_sparse_s{int(seeds[0])}" if seeds else None
+        if ref_key is None or ref_key not in surv_map:
+            continue
+        v_ref = static_svd_report[ref_key].get("_rlens_raw_sv1")
+        reg_cmp: dict[str, Any] = {}
+        for mname in inv["expected_models"]:
+            meta = inv["model_paths"][mname]
+            if meta["regime"] != reg or meta["kind"] not in ("random_lnm", "reset_l0"):
+                continue
+            v_ctrl = static_svd_report[mname].get("_rlens_raw_sv1")
+            reg_cmp[f"{mname}__vs__{ref_key}"] = {
+                "kind": meta["kind"],
+                "sv1_cos_rlens": _sv1_cos(v_ctrl, v_ref) if (v_ctrl is not None and v_ref is not None) else None,
+                "overlap_rlens": compute_residual_subspace_overlap(
+                    surv_map[mname], surv_map[ref_key], downs_f64, j_by_layer=rlens_f64, preconverted=True
+                ),
+                "overlap_raw": compute_residual_subspace_overlap(
+                    surv_map[mname], surv_map[ref_key], downs_f64, preconverted=True
+                ),
+            }
+        controls_vs_sparse[reg] = reg_cmp
 
     # Strip temporary vectors before JSON write
     for v in static_svd_report.values():
@@ -659,12 +755,15 @@ def run_t1_geometry_audit(
         "output_tag": output_tag,
         "regimes": list(regimes),
         "seeds": [int(s) for s in seeds],
+        "controls_regimes": inv["controls_regimes"],
+        "include_reset_controls": bool(include_reset_controls),
         "expected_models": inv["expected_models"],
         "evaluated_models": sorted(surv_map.keys()),
         "missing_optional_inputs": inv["missing_optional_inputs"],
         "static_write_svd": static_svd_report,
         "within_recipe_residual_overlap": within_overlap,
         "cross_objective_alignment": cross_obj,
+        "controls_vs_sparse_alignment": controls_vs_sparse,
         "hard_rft_without_l30_1457": hrft_no_l30,
         "read_update_alignment": read_align_report,
         "active_write_pr": active_pr,
@@ -682,6 +781,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--regimes", default="gold,k2,hard_rft")
     ap.add_argument("--seeds", type=int, nargs="+", default=[42, 43])
     ap.add_argument("--include-gold-random", action="store_true")
+    ap.add_argument("--include-controls", action="store_true")
+    ap.add_argument("--include-controls-regimes", default="")
+    ap.add_argument("--include-reset-controls", action="store_true")
+    ap.add_argument("--n-random-controls", type=int, default=8)
     ap.add_argument("--model-dir", type=Path, default=Path("/root/models/llama3.1-8b-it"))
     ap.add_argument("--lens-dir", type=Path, default=Path("/root/lenses"))
     ap.add_argument("--work-root", type=Path, default=Path("/root/phase-e-work"))
@@ -691,10 +794,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--upload-hf", action="store_true")
     args = ap.parse_args(argv)
 
+    ctrl_reg_list = [r.strip() for r in args.include_controls_regimes.split(",") if r.strip()]
     run_t1_geometry_audit(
         regimes=[r.strip() for r in args.regimes.split(",") if r.strip()],
         seeds=args.seeds,
         include_gold_random=args.include_gold_random,
+        include_controls=args.include_controls,
+        include_controls_regimes=ctrl_reg_list or None,
+        include_reset_controls=args.include_reset_controls,
+        n_random_controls=args.n_random_controls,
         model_dir=args.model_dir,
         lens_dir=args.lens_dir,
         work_root=args.work_root,

@@ -18,10 +18,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
 
@@ -36,6 +37,42 @@ from pilot_eval import phase_e_common as pec  # noqa: E402
 from scripts import run_phase_e_headroom_probe as probe  # noqa: E402
 
 
+def _discover_reset_control_seeds(
+    regime: str,
+    work_root: Path,
+    mirror_root: Path | None,
+    *,
+    explicit_seeds: Sequence[int] | None = None,
+    default_seeds: Sequence[int] = (42, 43),
+) -> list[int]:
+    """Return sorted ``reset_l0`` control seeds (explicit override, or defaults + discovered sealed units)."""
+    if explicit_seeds:
+        return sorted({int(s) for s in explicit_seeds})
+    seeds: set[int] = {int(s) for s in default_seeds}
+    pat = re.compile(rf"^{re.escape(regime)}_reset_l0_s(\d+)$")
+
+    local_cdir = work_root / regime / "controls"
+    if local_cdir.is_dir():
+        for sub in local_cdir.iterdir():
+            if not sub.is_dir():
+                continue
+            m = pat.match(sub.name)
+            if m and (sub / "lora_export" / "adapter_model.safetensors").is_file():
+                seeds.add(int(m.group(1)))
+
+    if mirror_root is not None:
+        mirror_cdir = mirror_root / regime / "controls"
+        if mirror_cdir.is_dir():
+            for sub in mirror_cdir.iterdir():
+                if not sub.is_dir():
+                    continue
+                m = pat.match(sub.name)
+                if m and (sub / "complete.json").is_file() and (sub / "lora_export" / "adapter_model.safetensors").is_file():
+                    seeds.add(int(m.group(1)))
+
+    return sorted(seeds)
+
+
 def _build_track_model_specs(
     regime: str,
     work_root: Path,
@@ -45,6 +82,8 @@ def _build_track_model_specs(
     scout_mode: bool = False,
     expected_n_random: int = 8,
     mirror_root: Path | None = None,
+    control_seeds: Sequence[int] | None = None,
+    sparse_seeds: Sequence[int] | None = None,
 ) -> list[dict[str, Any]]:
     if scout_mode:
         return [
@@ -76,7 +115,8 @@ def _build_track_model_specs(
     if gate_only:
         return specs
 
-    for s in (42, 43):
+    sp_seeds = sorted({int(s) for s in sparse_seeds}) if sparse_seeds else [42, 43]
+    for s in sp_seeds:
         sdir = rdir / f"sparse_{regime}_s{s}"
         specs.append({
             "name": f"{regime}_sparse_s{s}",
@@ -87,8 +127,17 @@ def _build_track_model_specs(
     if sparse_only:
         return specs
     cdir = rdir / "controls"
-    for s in (42, 43):
+    ctrl_seeds = _discover_reset_control_seeds(
+        regime, work_root, mirror_root, explicit_seeds=control_seeds
+    )
+    for s in ctrl_seeds:
         d = cdir / f"{regime}_reset_l0_s{s}"
+        if not (d / "lora_export" / "adapter_model.safetensors").exists() and mirror_root is not None:
+            pec.ensure_unit_present_from_mirror(
+                d,
+                mirror_root / regime / "controls" / d.name,
+                required_rel_files=("lora_export/adapter_model.safetensors",),
+            )
         specs.append({
             "name": f"{regime}_reset_l0_s{s}",
             "lora_dir": d / "lora_export",
@@ -410,6 +459,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-math500", action="store_true")
     ap.add_argument("--n-parity", type=int, default=150)
     ap.add_argument("--expected-n-random", type=int, default=8)
+    ap.add_argument("--control-seeds", type=int, nargs="+", default=None)
+    ap.add_argument("--sparse-seeds", type=int, nargs="+", default=None)
     ap.add_argument("--override-k2-gate", action="store_true")
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     ap.add_argument("--upload-hf", action="store_true")
@@ -454,6 +505,8 @@ def main(argv: list[str] | None = None) -> int:
         scout_mode=mode_info["scout_mode"],
         expected_n_random=args.expected_n_random,
         mirror_root=args.mirror_root,
+        control_seeds=args.control_seeds,
+        sparse_seeds=args.sparse_seeds,
     )
 
     # Restore missing LoRA units from mirror on a fresh pod before verifying every expected LoRA directory

@@ -15,6 +15,8 @@ OVERRIDE_HR_GATE=""
 CAUSAL_REGIME=""
 CAUSAL_STAGES="b1,b2"
 PLAN_MODE="preset"
+CONTROL_SEEDS=""
+ONLY_ARM=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -27,12 +29,19 @@ while [[ $# -gt 0 ]]; do
     --regime) CAUSAL_REGIME="$2"; shift 2 ;;
     --causal-stages) CAUSAL_STAGES="$2"; shift 2 ;;
     --plan-mode) PLAN_MODE="$2"; shift 2 ;;
+    --control-seeds) CONTROL_SEEDS="$2"; shift 2 ;;
+    --only-arm) ONLY_ARM="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
+parse_control_seeds() {
+  local raw="${1//,/ }"
+  read -r -a CTRL_SEED_ARGS <<< "$raw"
+}
+
 if [[ -z "$TRACK" ]]; then
-  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|wave3_causal|wave4_gold_controls|wave4_hard_rft_controls|wave4_k2_controls|p0_b3|p0_geom|p0_budget_repeats|p0_fresh_gold|p0_fresh_onpolicy|gold|k2_gate|k2_full> [--regime <reg>] [--causal-stages b1,b2] [--plan-mode preset|loo|preset+loo] [--upload-hf] [--skip-math500] [--override-hard-rft-gate]" >&2
+  echo "Usage: bash scripts/run_phase_e_track.sh --track <prep|scout|hard_rft_scout|wave1_diag|wave2_s42_probe|wave2_hard_rft_sparse|wave2_k2_sparse|wave2_sparse|wave3_causal|wave4_gold_controls|wave4_hard_rft_controls|wave4_k2_controls|p0_b3|p0_geom|p0_budget_repeats|p0_fresh_gold|p0_fresh_onpolicy|gold|k2_gate|k2_full> [--regime <reg>] [--causal-stages b1,b2] [--plan-mode preset|loo|preset+loo] [--control-seeds \"42 43 44\"] [--only-arm all|arm_b|arm_c] [--upload-hf] [--skip-math500] [--override-hard-rft-gate]" >&2
   exit 2
 fi
 
@@ -202,30 +211,61 @@ case "$TRACK" in
     ;;
 
   wave4_gold_controls)
-    run_step "Wave 4 Gold (1/3): Matched Controls (2 Reset-L0 + 8 Random LNM)" \
-      python3 -u scripts/run_phase_e_train_controls.py --regime gold $MAX_PROJ_HRS $UPLOAD_HF || exit $?
+    parse_control_seeds "${CONTROL_SEEDS:-42 43}"
+    ARM_ARGS=()
+    if [[ -n "$ONLY_ARM" ]]; then
+      ARM_ARGS=(--only-arm "$ONLY_ARM")
+    fi
+    EVAL_CTRL_ARGS=()
+    if [[ -z "$ONLY_ARM" || "$ONLY_ARM" == "all" ]]; then
+      EVAL_CTRL_ARGS=(--control-seeds "${CTRL_SEED_ARGS[@]}")
+    fi
+    run_step "Wave 4 Gold (1/3): Matched Controls (seeds=${CTRL_SEED_ARGS[*]}, arm=${ONLY_ARM:-all})" \
+      python3 -u scripts/run_phase_e_train_controls.py --regime gold --seeds "${CTRL_SEED_ARGS[@]}" "${ARM_ARGS[@]}" $MAX_PROJ_HRS $UPLOAD_HF || exit $?
     run_step "Wave 4 Gold (2/3): Full Single-BOS vLLM Eval (test-1319 + MATH-500)" \
-      python3 -u scripts/run_phase_e_vllm_eval.py --mode gold $SKIP_MATH500 $UPLOAD_HF || exit $?
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode gold "${EVAL_CTRL_ARGS[@]}" $SKIP_MATH500 $UPLOAD_HF || exit $?
     run_step "Wave 4 Gold (3/3): Full Analysis (ce_decomp + dense_kl + behavior + lenses)" \
       python3 -u scripts/run_phase_e_analyze.py --regime gold --only ce_decomp,dense_kl,behavior,lenses $UPLOAD_HF || exit $?
     ;;
 
   wave4_hard_rft_controls)
-    run_step "Wave 4 Hard-RFT (1/3): Matched Controls (2 Reset-L0 + 8 Random LNM)" \
-      python3 -u scripts/run_phase_e_train_controls.py --regime hard_rft $OVERRIDE_HR_GATE $MAX_PROJ_HRS $UPLOAD_HF || exit $?
-    run_step "Wave 4 Hard-RFT (2/3): Full Single-BOS vLLM Eval (test-1319 + MATH-500)" \
-      python3 -u scripts/run_phase_e_vllm_eval.py --mode hard_rft_full $OVERRIDE_HR_GATE $SKIP_MATH500 $UPLOAD_HF || exit $?
-    run_step "Wave 4 Hard-RFT (3/3): Full Analysis (ce_decomp + dense_kl + behavior + lenses)" \
+    parse_control_seeds "${CONTROL_SEEDS:-42 43 44}"
+    ARM_ARGS=()
+    if [[ -n "$ONLY_ARM" ]]; then
+      ARM_ARGS=(--only-arm "$ONLY_ARM")
+    fi
+    EVAL_CTRL_ARGS=()
+    if [[ -z "$ONLY_ARM" || "$ONLY_ARM" == "all" ]]; then
+      EVAL_CTRL_ARGS=(--control-seeds "${CTRL_SEED_ARGS[@]}")
+    fi
+    run_step "Wave 4 Hard-RFT (1/4): Matched Controls (seeds=${CTRL_SEED_ARGS[*]}, arm=${ONLY_ARM:-all})" \
+      python3 -u scripts/run_phase_e_train_controls.py --regime hard_rft --seeds "${CTRL_SEED_ARGS[@]}" "${ARM_ARGS[@]}" $OVERRIDE_HR_GATE $MAX_PROJ_HRS $UPLOAD_HF || exit $?
+    run_step "Wave 4 Hard-RFT (2/4): Full Single-BOS vLLM Eval (test-1319 + MATH-500)" \
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode hard_rft_full "${EVAL_CTRL_ARGS[@]}" $OVERRIDE_HR_GATE $SKIP_MATH500 $UPLOAD_HF || exit $?
+    run_step "Wave 4 Hard-RFT (3/4): Full Analysis (ce_decomp + dense_kl + behavior + lenses)" \
       python3 -u scripts/run_phase_e_analyze.py --regime hard_rft --only ce_decomp,dense_kl,behavior,lenses $UPLOAD_HF || exit $?
+    run_step "Wave 4 Hard-RFT (4/4): T1 Geometry Audit (sparse + Reset-L0 + Random LNM)" \
+      python3 -u scripts/run_phase_e_t1_geometry_audit.py --regimes hard_rft --seeds "${CTRL_SEED_ARGS[@]}" --include-controls --include-reset-controls --output-tag hard_rft_controls $UPLOAD_HF || exit $?
     ;;
 
   wave4_k2_controls)
-    run_step "Wave 4 k=2 (1/3): Matched Controls (2 Reset-L0 + 8 Random LNM)" \
-      python3 -u scripts/run_phase_e_train_controls.py --regime k2 --override-k2-gate $MAX_PROJ_HRS $UPLOAD_HF || exit $?
-    run_step "Wave 4 k=2 (2/3): Full Single-BOS vLLM Eval (test-1319 + MATH-500)" \
-      python3 -u scripts/run_phase_e_vllm_eval.py --mode k2_full --override-k2-gate $SKIP_MATH500 $UPLOAD_HF || exit $?
-    run_step "Wave 4 k=2 (3/3): Full Analysis (ce_decomp + dense_kl + behavior + lenses)" \
+    parse_control_seeds "${CONTROL_SEEDS:-42 43 44}"
+    ARM_ARGS=()
+    if [[ -n "$ONLY_ARM" ]]; then
+      ARM_ARGS=(--only-arm "$ONLY_ARM")
+    fi
+    EVAL_CTRL_ARGS=()
+    if [[ -z "$ONLY_ARM" || "$ONLY_ARM" == "all" ]]; then
+      EVAL_CTRL_ARGS=(--control-seeds "${CTRL_SEED_ARGS[@]}")
+    fi
+    run_step "Wave 4 k=2 (1/4): Matched Controls (seeds=${CTRL_SEED_ARGS[*]}, arm=${ONLY_ARM:-all})" \
+      python3 -u scripts/run_phase_e_train_controls.py --regime k2 --seeds "${CTRL_SEED_ARGS[@]}" "${ARM_ARGS[@]}" --override-k2-gate $MAX_PROJ_HRS $UPLOAD_HF || exit $?
+    run_step "Wave 4 k=2 (2/4): Full Single-BOS vLLM Eval (test-1319 + MATH-500)" \
+      python3 -u scripts/run_phase_e_vllm_eval.py --mode k2_full "${EVAL_CTRL_ARGS[@]}" --override-k2-gate $SKIP_MATH500 $UPLOAD_HF || exit $?
+    run_step "Wave 4 k=2 (3/4): Full Analysis (ce_decomp + dense_kl + behavior + lenses)" \
       python3 -u scripts/run_phase_e_analyze.py --regime k2 --only ce_decomp,dense_kl,behavior,lenses $UPLOAD_HF || exit $?
+    run_step "Wave 4 k=2 (4/4): T1 Geometry Audit (sparse + Reset-L0 + Random LNM)" \
+      python3 -u scripts/run_phase_e_t1_geometry_audit.py --regimes k2 --seeds "${CTRL_SEED_ARGS[@]}" --include-controls --include-reset-controls --output-tag k2_controls $UPLOAD_HF || exit $?
     ;;
 
   p0_b3)

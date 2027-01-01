@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -57,6 +58,31 @@ def _per_token_nll_list(model, items: Sequence[Mapping[str, Any]], *, pad_token_
     return out_arrays
 
 
+def _discover_regime_seed_dirs(
+    parent_dir: Path,
+    prefix: str,
+    *,
+    required_rel_file: str | None = None,
+    base_seeds: Sequence[int] = (42, 43),
+) -> list[tuple[int, Path]]:
+    """Discover ``(seed, path)`` entries matching ``^{prefix}(\\d+)$`` sorted by integer seed."""
+    seeds: set[int] = {int(s) for s in base_seeds}
+    if parent_dir.is_dir():
+        pat = re.compile(rf"^{re.escape(prefix)}(\d+)$")
+        for sub in parent_dir.iterdir():
+            if not sub.is_dir():
+                continue
+            m = pat.match(sub.name)
+            if m:
+                seeds.add(int(m.group(1)))
+    out: list[tuple[int, Path]] = []
+    for s in sorted(seeds):
+        p = parent_dir / f"{prefix}{s}"
+        if required_rel_file is None or (p / required_rel_file).exists():
+            out.append((s, p))
+    return out
+
+
 def _restore_regime_artifacts_from_mirror(
     *,
     regime: str,
@@ -90,10 +116,19 @@ def _restore_regime_artifacts_from_mirror(
         )
 
     if need_sparse:
-        for s in (42, 43):
+        sparse_prefix = f"sparse_{regime}_s"
+        sp_seeds: set[int] = {42, 43}
+        if mrdir.is_dir():
+            sp_pat = re.compile(rf"^{re.escape(sparse_prefix)}(\d+)$")
+            for sub in mrdir.iterdir():
+                if sub.is_dir():
+                    m = sp_pat.match(sub.name)
+                    if m:
+                        sp_seeds.add(int(m.group(1)))
+        for s in sorted(sp_seeds):
             pec.ensure_unit_present_from_mirror(
-                rdir / f"sparse_{regime}_s{s}",
-                mrdir / f"sparse_{regime}_s{s}",
+                rdir / f"{sparse_prefix}{s}",
+                mrdir / f"{sparse_prefix}{s}",
                 required_rel_files=("survivors.json",),
             )
         m_ctrl = mrdir / "controls"
@@ -194,14 +229,10 @@ def run_val_ce_decomposition(
 
     rdir = work_root / regime
     targets: list[tuple[str, Path]] = []
-    for s in (42, 43):
-        p = rdir / f"sparse_{regime}_s{s}" / "rewire_state.safetensors"
-        if p.exists():
-            targets.append((f"{regime}_sparse_s{s}", p))
-    for s in (42, 43):
-        p = rdir / "controls" / f"{regime}_reset_l0_s{s}" / "rewire_state.safetensors"
-        if p.exists():
-            targets.append((f"{regime}_reset_l0_s{s}", p))
+    for s, d in _discover_regime_seed_dirs(rdir, f"sparse_{regime}_s", required_rel_file="rewire_state.safetensors"):
+        targets.append((f"{regime}_sparse_s{s}", d / "rewire_state.safetensors"))
+    for s, d in _discover_regime_seed_dirs(rdir / "controls", f"{regime}_reset_l0_s", required_rel_file="rewire_state.safetensors"):
+        targets.append((f"{regime}_reset_l0_s{s}", d / "rewire_state.safetensors"))
     for m in range(8):
         p = rdir / "controls" / f"{regime}_layer_norm_matched_m{m}" / "rewire_state.safetensors"
         if p.exists():
@@ -471,14 +502,10 @@ def run_dense_forward_kl(
         raise FileNotFoundError(f"Dense adapter missing for dense_kl: {dense_dir}")
 
     sparse_adapters: list[tuple[str, Path]] = []
-    for s in (42, 43):
-        lp = rdir / f"sparse_{regime}_s{s}" / "lora_export"
-        if (lp / "adapter_model.safetensors").exists():
-            sparse_adapters.append((f"{regime}_sparse_s{s}", lp))
-    for s in (42, 43):
-        lp = rdir / "controls" / f"{regime}_reset_l0_s{s}" / "lora_export"
-        if (lp / "adapter_model.safetensors").exists():
-            sparse_adapters.append((f"{regime}_reset_l0_s{s}", lp))
+    for s, d in _discover_regime_seed_dirs(rdir, f"sparse_{regime}_s", required_rel_file="lora_export/adapter_model.safetensors"):
+        sparse_adapters.append((f"{regime}_sparse_s{s}", d / "lora_export"))
+    for s, d in _discover_regime_seed_dirs(rdir / "controls", f"{regime}_reset_l0_s", required_rel_file="lora_export/adapter_model.safetensors"):
+        sparse_adapters.append((f"{regime}_reset_l0_s{s}", d / "lora_export"))
     for m in range(8):
         lp = rdir / "controls" / f"{regime}_layer_norm_matched_m{m}" / "lora_export"
         if (lp / "adapter_model.safetensors").exists():
@@ -632,10 +659,9 @@ def run_behavioral_abc(
         dense_recs = ab.load_model_records(dense_dir)
         qids = sorted(base_recs.keys(), key=lambda s: int(s.split(":")[-1]))
         arm_a_fid = {}
-        for s in (42, 43):
+        for s, sp_dir in _discover_regime_seed_dirs(eval_dir, f"{regime}_sparse_s", required_rel_file="responses.jsonl"):
             sn = f"{regime}_sparse_s{s}"
-            if (eval_dir / sn / "responses.jsonl").exists():
-                arm_a_fid[sn] = ab.compute_exp_c_fidelity(qids, base_recs, dense_recs, ab.load_model_records(eval_dir / sn))
+            arm_a_fid[sn] = ab.compute_exp_c_fidelity(qids, base_recs, dense_recs, ab.load_model_records(sp_dir))
         beh.setdefault("exp_c_fidelity", {}).setdefault(regime, {})["arm_a_sparse_per_model"] = arm_a_fid
 
     # Summarize MATH-500 OOD if present
@@ -745,9 +771,18 @@ def run_lens_and_subspace_audit(
     s42 = json.loads((rdir / f"sparse_{regime}_s42" / "survivors.json").read_text(encoding="utf-8"))
     s43 = json.loads((rdir / f"sparse_{regime}_s43" / "survivors.json").read_text(encoding="utf-8"))
 
-    # 1. 18-probe decoding for s42, s43, and every Random LNM draw (using R-Lens & J-Lens)
+    # 1. 18-probe decoding for s42, s43, any extra discovered sparse seeds, and every Random LNM draw
+    sparse_entries: list[tuple[str, list[dict[str, Any]]]] = [
+        (f"{regime}_sparse_s42", s42),
+        (f"{regime}_sparse_s43", s43),
+    ]
+    for s, sp_dir in _discover_regime_seed_dirs(rdir, f"sparse_{regime}_s", required_rel_file="survivors.json"):
+        if s in (42, 43):
+            continue
+        sparse_entries.append((f"{regime}_sparse_s{s}", json.loads((sp_dir / "survivors.json").read_text(encoding="utf-8"))))
+
     probe_stats: dict[str, Any] = {}
-    for label, surv in ((f"{regime}_sparse_s42", s42), (f"{regime}_sparse_s43", s43)):
+    for label, surv in sparse_entries:
         probe_stats[label] = {
             "rlens": pdc.compute_rlens_18probe_stats(
                 surv, down_by_layer, norm_w, w_u, rlens, id_to_str, final_layer=pec.LLAMA31_8B_FINAL_LAYER
@@ -829,9 +864,9 @@ def run_lens_and_subspace_audit(
             },
         }
 
-    # Also decode top-5 write SVD directions for s42 & s43
+    # Also decode top-5 write SVD directions for s42, s43, and any extra discovered sparse seeds
     sparse_svd: dict[str, Any] = {}
-    for label, surv in ((f"{regime}_sparse_s42", s42), (f"{regime}_sparse_s43", s43)):
+    for label, surv in sparse_entries:
         svd_r = pec.compute_write_space_svd(surv, down_by_layer, j_by_layer=rlens, top_k=5)
         sparse_svd[label] = {
             "singular_values": svd_r["singular_values"],

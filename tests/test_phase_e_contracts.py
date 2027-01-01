@@ -2589,6 +2589,372 @@ class TestPhaseEContracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 t1.compute_active_write_pr_from_trace(p_legacy, survivors, downs, preconverted=True)
 
+    def test_51_control_seeds_discovery_summary_merge_and_gold_hash_invariance(self):
+        import hashlib
+        from pilot_eval import phase_d_common as pdc
+        from scripts import run_phase_e_analyze as an
+        from scripts import run_phase_e_train_controls as tc
+        from scripts import run_phase_e_vllm_eval as ve
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_work = root / "local"
+            mirror_work = root / "mirror"
+            local_ctrl = local_work / "gold" / "controls"
+            mirror_ctrl = mirror_work / "gold" / "controls"
+
+            # Sealed mirror has s42, s43, and m0..m7
+            for s, rec in ((42, 0.909), (43, 0.906)):
+                u = mirror_ctrl / f"gold_reset_l0_s{s}"
+                (u / "lora_export").mkdir(parents=True)
+                (u / "lora_export" / "adapter_model.safetensors").write_bytes(f"r{s}".encode())
+                (u / "summary.json").write_text(json.dumps({
+                    "name": f"gold_reset_l0_s{s}",
+                    "arm": "arm_b_reset_l0",
+                    "val_ce_recovery": rec,
+                }))
+                pec.mark_unit_complete(u, identity_sha256=f"id-r{s}")
+
+            for m in range(8):
+                u = mirror_ctrl / f"gold_layer_norm_matched_m{m}"
+                (u / "lora_export").mkdir(parents=True)
+                (u / "lora_export" / "adapter_model.safetensors").write_bytes(f"m{m}".encode())
+                (u / "summary.json").write_text(json.dumps({
+                    "name": f"gold_layer_norm_matched_m{m}",
+                    "arm": "arm_c_random_lnm",
+                    "val_ce_recovery": 0.83 + 0.006 * m,
+                }))
+                pec.mark_unit_complete(u, identity_sha256=f"id-m{m}")
+
+            # Unsealed s45 on mirror MUST be ignored by both merge and discovery
+            u45 = mirror_ctrl / "gold_reset_l0_s45"
+            (u45 / "lora_export").mkdir(parents=True)
+            (u45 / "lora_export" / "adapter_model.safetensors").write_bytes(b"r45")
+            (u45 / "summary.json").write_text(json.dumps({
+                "name": "gold_reset_l0_s45",
+                "arm": "arm_b_reset_l0",
+                "val_ce_recovery": 0.95,
+            }))
+
+            # Unsealed s46 on local MUST be ignored by merge
+            u46 = local_ctrl / "gold_reset_l0_s46"
+            u46.mkdir(parents=True)
+            (u46 / "summary.json").write_text(json.dumps({
+                "name": "gold_reset_l0_s46",
+                "arm": "arm_b_reset_l0",
+                "val_ce_recovery": 0.96,
+            }))
+
+            # Current run summary adds s44
+            current = [{
+                "name": "gold_reset_l0_s44",
+                "arm": "arm_b_reset_l0",
+                "val_ce_recovery": 0.912,
+            }]
+            merged = tc._merge_controls_summaries(local_ctrl, mirror_ctrl, current, "gold")
+            self.assertEqual(len(merged), 11)
+            self.assertEqual(
+                [r["name"] for r in merged],
+                ["gold_reset_l0_s42", "gold_reset_l0_s43", "gold_reset_l0_s44"]
+                + [f"gold_layer_norm_matched_m{m}" for m in range(8)],
+            )
+            b_recs = [100.0 * r["val_ce_recovery"] for r in merged if r["arm"] == "arm_b_reset_l0"]
+            c_recs = [100.0 * r["val_ce_recovery"] for r in merged if r["arm"] == "arm_c_random_lnm"]
+            mwu = pdc.exact_mann_whitney_u_pvalue(b_recs, c_recs, alternative="two-sided")
+            self.assertAlmostEqual(mwu["p_value"], 2.0 / 165.0, places=5)
+
+            # vLLM eval auto-discovery sees only s42, s43 before s44 is sealed (14 specs)
+            specs_14 = ve._build_track_model_specs("gold", local_work, mirror_root=mirror_work, expected_n_random=8)
+            self.assertEqual(len(specs_14), 14)
+
+            # Seal s44 on mirror -> auto-discovery yields 15 specs (still ignores unsealed s45)
+            u44 = mirror_ctrl / "gold_reset_l0_s44"
+            (u44 / "lora_export").mkdir(parents=True)
+            (u44 / "lora_export" / "adapter_model.safetensors").write_bytes(b"r44")
+            pec.mark_unit_complete(u44, identity_sha256="id-r44")
+            specs_15 = ve._build_track_model_specs("gold", local_work, mirror_root=mirror_work, expected_n_random=8)
+            self.assertEqual(len(specs_15), 15)
+            reset_names = [s["name"] for s in specs_15 if s["kind"] == "reset_l0"]
+            self.assertEqual(reset_names, ["gold_reset_l0_s42", "gold_reset_l0_s43", "gold_reset_l0_s44"])
+
+            # Explicit control_seeds override
+            specs_exp = ve._build_track_model_specs(
+                "gold", local_work, mirror_root=mirror_work, expected_n_random=8, control_seeds=[44]
+            )
+            self.assertEqual([s["name"] for s in specs_exp if s["kind"] == "reset_l0"], ["gold_reset_l0_s44"])
+
+            # Analyzer seed directory discovery filters by required_rel_file and sorts numerically
+            sp_root = local_work / "gold"
+            for s, add_file in ((42, True), (43, True), (44, True), (100, True), (45, False)):
+                d = sp_root / f"sparse_gold_s{s}"
+                d.mkdir(parents=True)
+                if add_file:
+                    (d / "survivors.json").write_text("[]")
+            found = an._discover_regime_seed_dirs(sp_root, "sparse_gold_s", required_rel_file="survivors.json")
+            self.assertEqual([s for s, _ in found], [42, 43, 44, 100])
+
+        # Gold control identity_sha256 schema remains byte-for-byte invariant
+        cfg = tc.build_control_run_cfg(
+            regime="gold",
+            name="gold_reset_l0_s42",
+            arm="arm_b_reset_l0",
+            train_sha="tr_sha",
+            val_sha="va_sha",
+            read_seed=42,
+            data_seed=42,
+            total_steps=1024,
+            warmup_steps=32,
+            microbatch=4,
+            grad_accum=4,
+            read_lr=3.0e-3,
+            active_canonical={"6": [3810, 9093]},
+        )
+        canonical_expected = {
+            "stage": "phase_e_control_v1",
+            "regime": "gold",
+            "name": "gold_reset_l0_s42",
+            "arm": "arm_b_reset_l0",
+            "model_rev": pec.LLAMA31_8B_REV,
+            "train_sha256": "tr_sha",
+            "val_sha256": "va_sha",
+            "read_seed": 42,
+            "data_seed": 42,
+            "total_steps": 1024,
+            "warmup_steps": 32,
+            "microbatch": 4,
+            "grad_accum": 4,
+            "read_lr": 3.0e-3,
+            "active_by_layer": {"6": [3810, 9093]},
+        }
+        self.assertEqual(
+            pec.compute_identity_sha256(cfg),
+            hashlib.sha256(json.dumps(canonical_expected, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+        )
+
+    def test_52_behavior_analyzer_phrasing_audit_and_reset_vs_lnm_rank_tests(self):
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td) / "eval_test1319"
+            out_json = Path(td) / "beh.json"
+            models = [
+                "base",
+                "dense_hard_rft",
+                "hard_rft_reset_l0_s42",
+                "hard_rft_reset_l0_s43",
+                "hard_rft_reset_l0_s44",
+                "hard_rft_layer_norm_matched_m0",
+                "hard_rft_layer_norm_matched_m1",
+                "hard_rft_layer_norm_matched_m2",
+            ]
+            # 6 problems: trailing-distractor text gives tm=False yet gold_in_final_sentence=True
+            for mname in models:
+                mdir = tdir / mname
+                mdir.mkdir(parents=True)
+                recs = []
+                per_item = []
+                for q in range(6):
+                    gold = "#### 10"
+                    if mname == "base":
+                        # 3 exact TM, 3 wrong without gold in final sentence
+                        ok = q < 3
+                        txt = f"We compute 5 + 5 = 10.\n\nFinal answer is 10." if ok else f"We compute 5 + 4 = 9.\nFinal answer is 99."
+                    elif mname == "dense_hard_rft" or mname.startswith("hard_rft_reset_l0_"):
+                        # 3 exact TM + 3 trailing-distractor sentences containing gold=10 (so sent_acc=1.0, gap=50pp)
+                        ok = q < 3
+                        txt = (
+                            f"We compute 5 + 5 = 10. Final answer is 10."
+                            if ok
+                            else f"The answer is 10 dollars (which equals 20 half-dollars)."
+                        )
+                    else:
+                        # Random LNM: 3 exact TM, 3 wrong without gold=10 (sent_acc=0.5, gap=0pp)
+                        ok = q < 3
+                        txt = f"We compute 5 + 5 = 10. Final answer is 10." if ok else f"Wrong value 77."
+                    recs.append({
+                        "id": f"gsm8k:test:{q}",
+                        "gold": gold,
+                        "tokens": 20 + q,
+                        "stop_reason": "stop",
+                        "capped": False,
+                        "text": txt,
+                        "true_math_correct": ok,
+                        "v3_correct": ok,
+                    })
+                    per_item.append({
+                        "id": f"gsm8k:test:{q}",
+                        "true_math_correct": ok,
+                        "v3_correct": ok,
+                        "tokens": 20 + q,
+                        "capped": False,
+                    })
+                (mdir / "responses.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+                (mdir / "summary.json").write_text(json.dumps({"n": 6, "per_item": per_item}))
+
+            cmd = [
+                sys.executable,
+                str(REPO / "scripts" / "analyze_test1319_behavior.py"),
+                "--test1319-dir",
+                str(tdir),
+                "--allow-no-question-text",
+                "--out-json",
+                str(out_json),
+            ]
+            subprocess.run(cmd, capture_output=True, text=True, check=True)
+            beh = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertIn("phrasing_audit", beh)
+            pa = beh["phrasing_audit"]
+            pm = pa["per_model"]
+            self.assertTrue(pm["base"]["available"])
+            self.assertAlmostEqual(pm["base"]["tm_acc"], 0.5, places=6)
+            self.assertAlmostEqual(pm["base"]["gold_in_final_sentence_acc"], 0.5, places=6)
+            self.assertEqual(pm["base"]["blank_lines_mean"], 0.5)
+            # Raw text and per-item map MUST NOT be dumped into behavioral JSON
+            self.assertNotIn("per_item_gold_in_final_sentence", pm["base"])
+            self.assertNotIn("text", pm["base"])
+
+            r42 = pm["hard_rft_reset_l0_s42"]
+            self.assertAlmostEqual(r42["gold_in_final_sentence_acc"], 1.0, places=6)
+            self.assertAlmostEqual(r42["phrasing_gap_pp"], 50.0, places=4)
+            self.assertAlmostEqual(r42["delta_gold_in_final_sentence_pp"], 50.0, places=4)
+            self.assertEqual(r42["sent_vs_base_fixes"], 3)
+            self.assertEqual(r42["sent_vs_base_regs"], 0)
+            self.assertAlmostEqual(r42["sent_vs_base_mcnemar_two_sided"], 0.25, places=6)
+
+            rt = pa["reset_l0_vs_lnm_by_regime"]["hard_rft"]
+            self.assertIn("gold_in_final_sentence_acc", rt)
+            self.assertIn("phrasing_gap_pp", rt)
+            self.assertIn("wrong_with_gold_in_final_sentence_pct", rt)
+            self.assertIn("delta_gold_in_final_sentence_pp", rt)
+            self.assertAlmostEqual(rt["gold_in_final_sentence_acc"]["gap"], 0.5, places=6)
+            self.assertAlmostEqual(rt["gold_in_final_sentence_acc"]["exact_p_greater"], 0.05, places=6)
+
+    def test_53_t1_geometry_audit_multi_regime_controls_and_fail_loud(self):
+        import types
+        import torch
+        from unittest import mock
+        from scripts import run_phase_e_t1_geometry_audit as t1
+
+        # 1. _resolve_controls_regimes semantics & validation
+        self.assertEqual(
+            t1._resolve_controls_regimes(["gold", "k2", "hard_rft"], include_gold_random=True),
+            ["gold"],
+        )
+        self.assertEqual(
+            t1._resolve_controls_regimes(["gold", "k2", "hard_rft"], include_controls=True),
+            ["gold", "k2", "hard_rft"],
+        )
+        self.assertEqual(
+            t1._resolve_controls_regimes(["gold", "k2", "hard_rft"], include_controls_regimes=["hard_rft", "k2"]),
+            ["k2", "hard_rft"],
+        )
+        with self.assertRaises(ValueError):
+            t1._resolve_controls_regimes(["gold", "k2"], include_controls_regimes=["hard_rft"])
+
+        def _make_sealed_surv(u: Path, surv: list[dict]):
+            u.mkdir(parents=True, exist_ok=True)
+            (u / "survivors.json").write_text(json.dumps(surv))
+            pec.mark_unit_complete(u, identity_sha256="id_" + u.name)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_work = root / "local"
+            mirror_work = root / "mirror"
+            model_dir = root / "model"
+            lens_dir = root / "lens"
+            model_dir.mkdir(parents=True)
+            lens_dir.mkdir(parents=True)
+            for rel_lens in (pec.LLAMA31_JLENS_FILE, pec.LLAMA31_RLENS_FILE):
+                lp = lens_dir / rel_lens
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                lp.write_bytes(b"stub")
+
+            for reg in ("k2", "hard_rft"):
+                for s_i, s in enumerate((42, 43, 44)):
+                    _make_sealed_surv(
+                        mirror_work / reg / f"sparse_{reg}_s{s}",
+                        [{"layer": 0, "idx": s_i}, {"layer": 0, "idx": s_i + 1}],
+                    )
+                    _make_sealed_surv(
+                        mirror_work / reg / "controls" / f"{reg}_reset_l0_s{s}",
+                        [{"layer": 0, "idx": s_i}, {"layer": 0, "idx": s_i + 2}],
+                    )
+                for m in range(2):
+                    _make_sealed_surv(
+                        mirror_work / reg / "controls" / f"{reg}_layer_norm_matched_m{m}",
+                        [{"layer": 0, "idx": m + 4}, {"layer": 0, "idx": m + 5}],
+                    )
+
+            inv = t1.validate_t1_inventory(
+                regimes=["k2", "hard_rft"],
+                seeds=[42, 43, 44],
+                include_controls_regimes=["k2", "hard_rft"],
+                include_reset_controls=True,
+                n_random_controls=2,
+                work_root=local_work,
+                mirror_root=mirror_work,
+            )
+            self.assertEqual(inv["controls_regimes"], ["k2", "hard_rft"])
+            self.assertEqual(len(inv["expected_models"]), 16)
+            self.assertIn("k2_reset_l0_s44", inv["model_paths"])
+            self.assertIn("hard_rft_layer_norm_matched_m1", inv["model_paths"])
+
+            # End-to-end mocked run_t1_geometry_audit verifying all 3 seed pairs & controls_vs_sparse_alignment
+            rng = torch.Generator().manual_seed(7)
+            fake_down = torch.randn(8, 10, generator=rng)
+            fake_layer = types.SimpleNamespace(mlp=types.SimpleNamespace(down_proj=types.SimpleNamespace(weight=fake_down)))
+            fake_model = types.SimpleNamespace(model=types.SimpleNamespace(layers=[fake_layer]))
+            fake_lens = {0: torch.eye(8)}
+
+            with mock.patch.object(pec, "ensure_base_model_present", return_value=None), \
+                 mock.patch.object(pec, "load_neuronpedia_lens_pt", return_value=fake_lens), \
+                 mock.patch("transformers.AutoModelForCausalLM.from_pretrained", return_value=fake_model):
+                out = t1.run_t1_geometry_audit(
+                    regimes=["k2", "hard_rft"],
+                    seeds=[42, 43, 44],
+                    include_controls=True,
+                    include_reset_controls=True,
+                    n_random_controls=2,
+                    model_dir=model_dir,
+                    lens_dir=lens_dir,
+                    work_root=local_work,
+                    mirror_root=mirror_work,
+                    output_tag="multi_ctrl",
+                )
+
+            self.assertEqual(
+                sorted(out["within_recipe_residual_overlap"].keys()),
+                [
+                    "hard_rft_sparse_s42__vs__hard_rft_sparse_s43",
+                    "hard_rft_sparse_s42__vs__hard_rft_sparse_s44",
+                    "hard_rft_sparse_s43__vs__hard_rft_sparse_s44",
+                    "k2_sparse_s42__vs__k2_sparse_s43",
+                    "k2_sparse_s42__vs__k2_sparse_s44",
+                    "k2_sparse_s43__vs__k2_sparse_s44",
+                ],
+            )
+            self.assertIn("raw_space", out["static_write_svd"]["k2_layer_norm_matched_m0"])
+            self.assertIn("rlens_space", out["static_write_svd"]["k2_layer_norm_matched_m0"])
+            self.assertIn("k2_layer_norm_matched_m0__vs__k2_sparse_s42", out["controls_vs_sparse_alignment"]["k2"])
+            self.assertIn("hard_rft_reset_l0_s44__vs__hard_rft_sparse_s42", out["controls_vs_sparse_alignment"]["hard_rft"])
+            self.assertTrue(out["include_reset_controls"])
+
+            # Fail-loud when a requested control is missing
+            import shutil
+
+            shutil.rmtree(local_work / "k2" / "controls" / "k2_layer_norm_matched_m1")
+            shutil.rmtree(mirror_work / "k2" / "controls" / "k2_layer_norm_matched_m1")
+            with self.assertRaises(FileNotFoundError):
+                t1.validate_t1_inventory(
+                    regimes=["k2"],
+                    seeds=[42, 43, 44],
+                    include_controls=True,
+                    n_random_controls=2,
+                    work_root=local_work,
+                    mirror_root=mirror_work,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
