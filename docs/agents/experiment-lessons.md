@@ -246,3 +246,11 @@ Reviewed the working tree over `fc1fc54`. The [B3 and T1 review](../../.scratch/
 - **Preserve how generation ended when reconstructing labels.** The rollout join added a supervised EOT to a capped CPU fixture. Keep synthetic stopping targets separate from observed tokens, especially when measuring termination behavior.
 - **REPEAT (missing required inputs). Verify the requested inventory before publishing.** Code inspection found that B3 and T1 could skip missing models and overwrite a complete report. Test recovery with a missing seed or control and check that the previous complete report survives.
 - **REPEAT (bind measurements to inputs). Check column identities before combining artifacts.** T1 ignored B3’s ordered survivor IDs. Equal matrix widths can hide different neurons. Verify the ordered IDs and checkpoint and bank hashes, then test a same-width mismatch.
+
+## Phase E Wave 4 multi-seed controls, 2027-01-02
+
+Found at `c48195f` on CPU; not fixed at the time of writing. Evidence: `.scratch/phase-e-llama8b-full-gsm8k/review-c48195f-wave4-multiseed.md`.
+
+- **Adding replicates to one arm must not change another arm.** Random controls excluded the survivors of every seed passed, so a longer Reset-L0 seed list redrew them and would overwrite the sealed ones. Fix the reference and exclusion sets separately, and test that old identities survive an added seed.
+- **Take every comparison in a report from one model inventory.** GSM8K scanned folders while MATH-500 read a rewritten summary, so one JSON mixed 5 vs 8 with 2 vs 8. Fail when the model sets differ.
+- **Before reporting a metric, ask what could make it come out differently.** Reset-L0 shares its parent's neurons and frozen write vectors, so their write overlap is 1.0 before training. Compare something training can change, and give fixtures the same constraints as real runs.
