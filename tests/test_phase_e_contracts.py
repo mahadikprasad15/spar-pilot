@@ -2852,10 +2852,27 @@ class TestPhaseEContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             t1._resolve_controls_regimes(["gold", "k2"], include_controls_regimes=["hard_rft"])
 
-        def _make_sealed_surv(u: Path, surv: list[dict]):
+        def _make_sealed_surv(u: Path, surv: list[dict], state_tensors: dict | None = None):
+            from safetensors.torch import save_file
+
             u.mkdir(parents=True, exist_ok=True)
             (u / "survivors.json").write_text(json.dumps(surv))
+            if state_tensors is not None:
+                save_file(state_tensors, str(u / "rewire_state.safetensors"))
             pec.mark_unit_complete(u, identity_sha256="id_" + u.name)
+
+        def _make_read_state(g_vec: list[float], u_vec: list[float], *, n_inter: int = 10) -> dict:
+            # A has shape [1, D], B has shape [n_inter, 1] -> B[idx] @ A == g_vec / u_vec
+            ag = torch.tensor([g_vec], dtype=torch.float32)
+            au = torch.tensor([u_vec], dtype=torch.float32)
+            bg = torch.ones((n_inter, 1), dtype=torch.float32)
+            bu = torch.ones((n_inter, 1), dtype=torch.float32)
+            return {
+                "model.layers.0.mlp.rewire_A_gate": ag,
+                "model.layers.0.mlp.rewire_B_gate": bg,
+                "model.layers.0.mlp.rewire_A_up": au,
+                "model.layers.0.mlp.rewire_B_up": bu,
+            }
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2870,15 +2887,22 @@ class TestPhaseEContracts(unittest.TestCase):
                 lp.parent.mkdir(parents=True, exist_ok=True)
                 lp.write_bytes(b"stub")
 
+            parent_state = _make_read_state([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            reset_state = _make_read_state([2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
             for reg in ("k2", "hard_rft"):
                 for s_i, s in enumerate((42, 43, 44)):
+                    surv = [{"layer": 0, "idx": s_i}, {"layer": 0, "idx": s_i + 1}]
                     _make_sealed_surv(
                         mirror_work / reg / f"sparse_{reg}_s{s}",
-                        [{"layer": 0, "idx": s_i}, {"layer": 0, "idx": s_i + 1}],
+                        surv,
+                        state_tensors=parent_state,
                     )
+                    # Reset-L0 uses the EXACT same neuron IDs as its parent sparse run
                     _make_sealed_surv(
                         mirror_work / reg / "controls" / f"{reg}_reset_l0_s{s}",
-                        [{"layer": 0, "idx": s_i}, {"layer": 0, "idx": s_i + 2}],
+                        surv,
+                        state_tensors=reset_state,
                     )
                 for m in range(2):
                     _make_sealed_surv(
@@ -2900,7 +2924,8 @@ class TestPhaseEContracts(unittest.TestCase):
             self.assertIn("k2_reset_l0_s44", inv["model_paths"])
             self.assertIn("hard_rft_layer_norm_matched_m1", inv["model_paths"])
 
-            # End-to-end mocked run_t1_geometry_audit verifying all 3 seed pairs & controls_vs_sparse_alignment
+            # End-to-end mocked run_t1_geometry_audit verifying all 3 seed pairs,
+            # Random-LNM-only write overlap, and non-tautological Reset-L0 read alignment
             rng = torch.Generator().manual_seed(7)
             fake_down = torch.randn(8, 10, generator=rng)
             fake_layer = types.SimpleNamespace(mlp=types.SimpleNamespace(down_proj=types.SimpleNamespace(weight=fake_down)))
@@ -2936,8 +2961,26 @@ class TestPhaseEContracts(unittest.TestCase):
             )
             self.assertIn("raw_space", out["static_write_svd"]["k2_layer_norm_matched_m0"])
             self.assertIn("rlens_space", out["static_write_svd"]["k2_layer_norm_matched_m0"])
-            self.assertIn("k2_layer_norm_matched_m0__vs__k2_sparse_s42", out["controls_vs_sparse_alignment"]["k2"])
-            self.assertIn("hard_rft_reset_l0_s44__vs__hard_rft_sparse_s42", out["controls_vs_sparse_alignment"]["hard_rft"])
+            # controls_vs_sparse_alignment MUST exclude tautological reset_l0 write-space entries
+            self.assertEqual(
+                sorted(out["controls_vs_sparse_alignment"]["k2"].keys()),
+                [
+                    "k2_layer_norm_matched_m0__vs__k2_sparse_s42",
+                    "k2_layer_norm_matched_m1__vs__k2_sparse_s42",
+                ],
+            )
+            self.assertTrue(
+                all(v["kind"] == "random_lnm" for v in out["controls_vs_sparse_alignment"]["hard_rft"].values())
+            )
+            # reset_l0_vs_parent_read_alignment compares trained (Δg, Δu) reads against same-seed parent
+            rr = out["reset_l0_vs_parent_read_alignment"]["hard_rft"]["hard_rft_reset_l0_s44__vs__hard_rft_sparse_s44"]
+            self.assertTrue(rr["available"])
+            self.assertTrue(rr["same_neuron_ids"])
+            self.assertEqual(rr["n_compared"], 2)
+            self.assertAlmostEqual(rr["mean_cos_dg"], 1.0, places=6)
+            self.assertAlmostEqual(rr["mean_cos_du"], 0.0, places=6)
+            self.assertAlmostEqual(rr["per_neuron"][0]["norm_ratio_dg"], 2.0, places=6)
+            self.assertAlmostEqual(rr["per_neuron"][0]["norm_ratio_du"], 3.0, places=6)
             self.assertTrue(out["include_reset_controls"])
 
             # Fail-loud when a requested control is missing
@@ -2954,6 +2997,229 @@ class TestPhaseEContracts(unittest.TestCase):
                     work_root=local_work,
                     mirror_root=mirror_work,
                 )
+
+    def test_54_finding1_adding_reset_seeds_preserves_random_lnm_draws_and_reports_overlap(self):
+        from pilot_eval import phase_d_common as pdc
+        from scripts import run_phase_e_train_controls as tc
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            local_work = root / "local"
+            mirror_work = root / "mirror"
+            local_data = local_work / "data"
+
+            m_data = mirror_work / "gold" / "data"
+            m_data.mkdir(parents=True)
+            (m_data / "gold_train.jsonl").write_text('{"id":"tr0"}\n')
+            (m_data / "gold_val.jsonl").write_text('{"id":"va0"}\n')
+
+            m_dense = mirror_work / "gold" / "dense_gold"
+            m_dense.mkdir(parents=True)
+            (m_dense / "summary.json").write_text('{"val_ce_base":1.25,"delta_ce_dense":0.83}')
+            pec.mark_unit_complete(m_dense, identity_sha256="dense-g")
+
+            # Seed survivors: s42 & s43 fixed exclusion; s44, s45, s46 are extra seeds
+            surv_by_seed = {
+                42: [{"layer": 6, "idx": 1}, {"layer": 15, "idx": 2}, {"layer": 26, "idx": 3}],
+                43: [{"layer": 6, "idx": 4}, {"layer": 14, "idx": 5}],
+                44: [{"layer": 6, "idx": 10}, {"layer": 15, "idx": 11}, {"layer": 26, "idx": 12}],
+                45: [{"layer": 6, "idx": 13}, {"layer": 15, "idx": 14}, {"layer": 26, "idx": 15}],
+                46: [{"layer": 6, "idx": 16}, {"layer": 15, "idx": 17}, {"layer": 26, "idx": 18}],
+            }
+            for s, surv in surv_by_seed.items():
+                sd = mirror_work / "gold" / f"sparse_gold_s{s}"
+                sd.mkdir(parents=True)
+                (sd / "survivors.json").write_text(json.dumps(surv))
+                pec.mark_unit_complete(sd, identity_sha256=f"sp-g-{s}")
+
+            inp_base = tc.prepare_controls_inputs("gold", local_data, local_work, mirror_work, [42, 43])
+            inp_plus = tc.prepare_controls_inputs("gold", local_data, local_work, mirror_work, [42, 43, 44, 45, 46])
+            inp_only_new = tc.prepare_controls_inputs("gold", local_data, local_work, mirror_work, [44, 45, 46])
+
+            # Exclusion set and reference seed MUST stay identical across all three invocations
+            expected_excl = {6: {1, 4}, 14: {5}, 15: {2}, 26: {3}}
+            self.assertEqual(inp_base["exclude_by_layer"], expected_excl)
+            self.assertEqual(inp_plus["exclude_by_layer"], expected_excl)
+            self.assertEqual(inp_only_new["exclude_by_layer"], expected_excl)
+            self.assertEqual(inp_base["random_ref_seed"], 42)
+            self.assertEqual(inp_plus["random_ref_seed"], 42)
+            self.assertEqual(inp_only_new["random_ref_seed"], 42)
+
+            # All 8 Random LNM masks & identity hashes are byte-for-byte identical
+            rng = np.random.default_rng(123)
+            norms = {L: rng.uniform(0.5, 2.0, size=60) for L in (6, 14, 15, 26)}
+
+            def _draw_all(inp):
+                out = []
+                ref = inp["survivors_by_seed"][inp["random_ref_seed"]]
+                for m in range(8):
+                    draw_seed = 1500 + 17 * m
+                    sampled = pdc.sample_random_k_mask(
+                        ref, norms, inp["exclude_by_layer"], tier="layer_norm_matched", draw_seed=draw_seed
+                    )
+                    cfg = tc.build_control_run_cfg(
+                        regime="gold",
+                        name=f"gold_layer_norm_matched_m{m}",
+                        arm="arm_c_random_lnm",
+                        train_sha="tr",
+                        val_sha="va",
+                        read_seed=draw_seed,
+                        data_seed=inp["random_ref_seed"],
+                        total_steps=1024,
+                        warmup_steps=32,
+                        microbatch=4,
+                        grad_accum=4,
+                        read_lr=3e-3,
+                        active_canonical={str(L): list(v) for L, v in sorted(sampled["active_by_layer"].items())},
+                    )
+                    out.append((sampled["active_by_layer"], pec.compute_identity_sha256(cfg)))
+                return out
+
+            d_base = _draw_all(inp_base)
+            self.assertEqual(d_base, _draw_all(inp_plus))
+            self.assertEqual(d_base, _draw_all(inp_only_new))
+
+            # Extra-seed overlap reporter detects hits in s44 without mutating the mask
+            fake_mask = {6: [10, 20], 15: [30], 26: [15]}
+            ov = tc._compute_extra_seed_overlap(fake_mask, inp_plus["survivors_by_seed"], inp_plus["random_exclude_seeds"])
+            self.assertEqual(ov, {"s44": [[6, 10]], "s45": [[26, 15]]})
+            self.assertEqual(fake_mask, {6: [10, 20], 15: [30], 26: [15]})
+
+            # --only-arm arm_b does NOT require s42/s43 to build exclude_by_layer
+            inp_arm_b = tc.prepare_controls_inputs(
+                "gold", local_data, local_work, mirror_work, [44], need_random_arm=False
+            )
+            self.assertEqual(inp_arm_b["exclude_by_layer"], {})
+            self.assertEqual(list(inp_arm_b["survivors_by_seed"].keys()), [44])
+
+    def test_55_finding2_vllm_summary_merge_and_behavior_math500_parity_guard(self):
+        import subprocess
+        from unittest import mock
+        from scripts import run_phase_e_analyze as an
+        from scripts import run_phase_e_vllm_eval as ve
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. vllm_eval._merge_eval_summaries preserves sealed s44..s46 when re-run on s42, s43
+            local_g = root / "local" / "eval_test1319"
+            mirror_g = root / "mirror" / "eval_test1319"
+            for name, acc in (
+                ("base", 0.5),
+                ("gold_reset_l0_s42", 0.6),
+                ("gold_reset_l0_s43", 0.7),
+                ("gold_reset_l0_s44", 0.8),
+            ):
+                d = mirror_g / name
+                d.mkdir(parents=True)
+                (d / "summary.json").write_text(json.dumps({"true_math_acc": acc, "per_item": [{"id": "q0"}]}))
+                pec.mark_unit_complete(d, identity_sha256=f"id_{name}")
+            # Unsealed dir on mirror must be ignored
+            unsealed = mirror_g / "gold_reset_l0_s99"
+            unsealed.mkdir(parents=True)
+            (unsealed / "summary.json").write_text(json.dumps({"true_math_acc": 0.99}))
+
+            merged_g = ve._merge_eval_summaries(
+                local_g, mirror_g, {"gold_reset_l0_s42": {"true_math_acc": 0.61, "per_item": [{"id": "q0"}]}}, strip_per_item=True
+            )
+            self.assertEqual(
+                sorted(merged_g.keys()),
+                ["base", "gold_reset_l0_s42", "gold_reset_l0_s43", "gold_reset_l0_s44"],
+            )
+            self.assertAlmostEqual(merged_g["gold_reset_l0_s42"]["true_math_acc"], 0.61, places=6)
+            self.assertNotIn("per_item", merged_g["gold_reset_l0_s44"])
+
+            # 2. run_behavioral_abc reads MATH-500 from sealed per-model dirs (ignoring stale 2-reset summary JSON)
+            work_root = root / "work"
+            gdir = work_root / "gold"
+            eval_g = gdir / "eval_test1319"
+            eval_m = gdir / "eval_math500"
+            pq_placeholder = root / "unused_gsm8k_test.parquet"
+
+            models_all = [
+                "base",
+                "dense_gold",
+                "gold_reset_l0_s42",
+                "gold_reset_l0_s43",
+                "gold_reset_l0_s44",
+                "gold_layer_norm_matched_m0",
+                "gold_layer_norm_matched_m1",
+            ]
+            for m_i, mname in enumerate(models_all):
+                gd = eval_g / mname
+                gd.mkdir(parents=True)
+                recs = []
+                per_item = []
+                for q, gold_n in ((0, "10"), (1, "12")):
+                    ok = (q == 0) if mname != "base" else False
+                    recs.append({
+                        "id": f"gsm8k:test:{q}",
+                        "gold": f"#### {gold_n}",
+                        "tokens": 20 + m_i,
+                        "stop_reason": "stop",
+                        "capped": False,
+                        "text": f"#### {gold_n if ok else 99}",
+                        "true_math_correct": ok,
+                        "v3_correct": ok,
+                    })
+                    per_item.append({
+                        "id": f"gsm8k:test:{q}",
+                        "true_math_correct": ok,
+                        "v3_correct": ok,
+                        "tokens": 20 + m_i,
+                        "capped": False,
+                    })
+                (gd / "responses.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+                (gd / "summary.json").write_text(json.dumps({"n": 2, "per_item": per_item}))
+
+                md = eval_m / mname
+                md.mkdir(parents=True)
+                m_acc = 0.8 if "reset_l0" in mname else 0.4
+                (md / "summary.json").write_text(json.dumps({"n": 2, "acc": m_acc}))
+                pec.mark_unit_complete(md, identity_sha256=f"m_{mname}")
+
+            # Write a STALE 2-reset math500_summary.json missing s44 — per-model dirs MUST win!
+            (eval_m / "math500_summary.json").write_text(json.dumps({
+                "regime": "gold",
+                "models": {k: {"n": 2, "acc": 0.5} for k in models_all if k != "gold_reset_l0_s44"},
+            }))
+
+            real_run = subprocess.run
+
+            def _run_without_pyarrow(cmd, *args, **kwargs):
+                rewritten = []
+                i = 0
+                while i < len(cmd):
+                    if cmd[i] == "--gsm8k-parquet":
+                        rewritten.append("--allow-no-question-text")
+                        i += 2
+                        continue
+                    rewritten.append(cmd[i])
+                    i += 1
+                return real_run(rewritten, *args, **kwargs)
+
+            with mock.patch.object(an.subprocess, "run", side_effect=_run_without_pyarrow):
+                beh = an.run_behavioral_abc(
+                    regime="gold",
+                    work_root=work_root,
+                    mirror_root=None,
+                    gsm8k_test_parquet=pq_placeholder,
+                )
+            self.assertTrue(beh["math500_ood"]["control_arm_parity_ok"])
+            self.assertIn("gold_reset_l0_s44", beh["math500_ood"]["models_analyzed"])
+            self.assertAlmostEqual(beh["math500_ood"]["reset_l0_vs_lnm"]["mwu_two_sided"]["p_value"], 0.2, places=6)
+
+            # 3. Removing gold_reset_l0_s44 from MATH-500 MUST raise RuntimeError on control-arm mismatch!
+            import shutil
+
+            shutil.rmtree(eval_m / "gold_reset_l0_s44")
+            with mock.patch.object(an.subprocess, "run", side_effect=_run_without_pyarrow):
+                with self.assertRaises(RuntimeError):
+                    an.run_behavioral_abc(
+                        regime="gold",
+                        work_root=work_root,
+                        mirror_root=None,
+                        gsm8k_test_parquet=pq_placeholder,
+                    )
 
 
 if __name__ == "__main__":

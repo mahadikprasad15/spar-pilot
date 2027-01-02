@@ -220,14 +220,46 @@ def build_control_run_cfg(
     }
 
 
+DEFAULT_RANDOM_REF_SEED = 42
+DEFAULT_RANDOM_EXCLUDE_SEEDS = (42, 43)
+
+
+def _compute_extra_seed_overlap(
+    active_by_layer: Mapping[int, Sequence[int]],
+    survivors_by_seed: Mapping[int, Sequence[Mapping[str, Any]]],
+    exclude_seeds: Sequence[int],
+) -> dict[str, list[list[int]]]:
+    """Report (without mutating) any neurons in a random mask that appear in extra seeds not in ``exclude_seeds``."""
+    excl_set = {int(s) for s in exclude_seeds}
+    mask_ids = {(int(L), int(idx)) for L, idxs in active_by_layer.items() for idx in idxs}
+    overlaps: dict[str, list[list[int]]] = {}
+    for s in sorted(survivors_by_seed.keys()):
+        if int(s) in excl_set:
+            continue
+        seed_ids = {(int(item["layer"]), int(item["idx"])) for item in survivors_by_seed[s]}
+        hits = sorted(mask_ids & seed_ids)
+        if hits:
+            overlaps[f"s{int(s)}"] = [[L, idx] for L, idx in hits]
+    return overlaps
+
+
 def prepare_controls_inputs(
     regime: str,
     data_dir: Path,
     work_root: Path,
     mirror_root: Path | None,
     seeds: Sequence[int],
+    *,
+    random_ref_seed: int = DEFAULT_RANDOM_REF_SEED,
+    random_exclude_seeds: Sequence[int] = DEFAULT_RANDOM_EXCLUDE_SEEDS,
+    need_random_arm: bool = True,
 ) -> dict[str, Any]:
-    """Restore missing dense/sparse/data inputs from ``mirror_root`` and load metadata."""
+    """Restore missing dense/sparse/data inputs from ``mirror_root`` and load metadata.
+
+    ``exclude_by_layer`` is built ONLY from ``random_exclude_seeds`` (fixed at ``(42, 43)`` by
+    default), never from extra Arm B ``seeds`` — so adding Reset-L0 replicates never alters
+    sealed Random LNM draws.
+    """
     regime_dir = work_root / regime
     mirror_regime = mirror_root / regime if mirror_root else None
 
@@ -241,9 +273,14 @@ def prepare_controls_inputs(
         raise FileNotFoundError(f"Missing dense summary for {regime}: {dense_summary_path}")
     dense_summary = json.loads(dense_summary_path.read_text(encoding="utf-8"))
 
+    req_seeds: set[int] = {int(s) for s in seeds}
+    excl_seeds_norm = tuple(sorted({int(s) for s in random_exclude_seeds}))
+    if need_random_arm:
+        req_seeds.add(int(random_ref_seed))
+        req_seeds.update(excl_seeds_norm)
+
     survivors_by_seed: dict[int, list[dict[str, Any]]] = {}
-    exclude_by_layer: dict[int, set[int]] = {}
-    for s in seeds:
+    for s in sorted(req_seeds):
         pec.ensure_unit_present_from_mirror(
             regime_dir / f"sparse_{regime}_s{s}",
             (mirror_regime / f"sparse_{regime}_s{s}") if mirror_regime else None,
@@ -252,10 +289,13 @@ def prepare_controls_inputs(
         sp = regime_dir / f"sparse_{regime}_s{s}" / "survivors.json"
         if not sp.exists():
             raise FileNotFoundError(f"Missing sparse survivors for s{s}: {sp}")
-        surv = json.loads(sp.read_text(encoding="utf-8"))
-        survivors_by_seed[int(s)] = surv
-        for item in surv:
-            exclude_by_layer.setdefault(int(item["layer"]), set()).add(int(item["idx"]))
+        survivors_by_seed[int(s)] = json.loads(sp.read_text(encoding="utf-8"))
+
+    exclude_by_layer: dict[int, set[int]] = {}
+    if need_random_arm:
+        for s in excl_seeds_norm:
+            for item in survivors_by_seed[s]:
+                exclude_by_layer.setdefault(int(item["layer"]), set()).add(int(item["idx"]))
 
     resolved_data_dir = pec.ensure_regime_data_files_from_mirror(
         regime, data_dir, work_root, mirror_root, splits=("train", "val")
@@ -265,6 +305,8 @@ def prepare_controls_inputs(
         "dense_summary": dense_summary,
         "survivors_by_seed": survivors_by_seed,
         "exclude_by_layer": exclude_by_layer,
+        "random_ref_seed": int(random_ref_seed),
+        "random_exclude_seeds": list(excl_seeds_norm),
     }
 
 
@@ -276,6 +318,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--work-root", type=Path, default=Path("/root/phase-e-work"))
     ap.add_argument("--mirror-root", type=Path, default=Path("/workspace/neuron-audit/c-attribution/phase-e"))
     ap.add_argument("--seeds", type=int, nargs="+", default=[42, 43])
+    ap.add_argument("--random-ref-seed", type=int, default=DEFAULT_RANDOM_REF_SEED)
+    ap.add_argument("--random-exclude-seeds", type=int, nargs="+", default=list(DEFAULT_RANDOM_EXCLUDE_SEEDS))
     ap.add_argument("--n-random", type=int, default=8)
     ap.add_argument("--only-arm", choices=("all", "arm_b", "arm_c"), default="all")
     ap.add_argument("--total-steps", type=int, default=1024)
@@ -296,7 +340,17 @@ def main(argv: list[str] | None = None) -> int:
     regime_dir = args.work_root / args.regime
     mirror_regime = args.mirror_root / args.regime if args.mirror_root else None
 
-    inputs = prepare_controls_inputs(args.regime, args.data_dir, args.work_root, args.mirror_root, args.seeds)
+    need_random_arm = args.only_arm in ("all", "arm_c")
+    inputs = prepare_controls_inputs(
+        args.regime,
+        args.data_dir,
+        args.work_root,
+        args.mirror_root,
+        args.seeds,
+        random_ref_seed=args.random_ref_seed,
+        random_exclude_seeds=args.random_exclude_seeds,
+        need_random_arm=need_random_arm,
+    )
     dense_summary = inputs["dense_summary"]
     base_val_ce = float(dense_summary["val_ce_base"])
     dense_delta_ce = float(dense_summary["delta_ce_dense"])
@@ -304,8 +358,8 @@ def main(argv: list[str] | None = None) -> int:
     exclude_by_layer = inputs["exclude_by_layer"]
     resolved_data_dir = inputs["resolved_data_dir"]
 
-    ref_seed = args.seeds[0]
-    ref_survivors = survivors_by_seed[ref_seed]
+    ref_seed = int(inputs["random_ref_seed"])
+    ref_survivors = survivors_by_seed[ref_seed] if need_random_arm else []
     if len(args.seeds) >= 2:
         nz_a, nz_b = len(survivors_by_seed[args.seeds[0]]), len(survivors_by_seed[args.seeds[1]])
         if max(nz_a, nz_b) > 2 * max(min(nz_a, nz_b), 1):
@@ -364,6 +418,17 @@ def main(argv: list[str] | None = None) -> int:
                 tier="layer_norm_matched",
                 draw_seed=draw_seed,
             )
+            extra_ov = _compute_extra_seed_overlap(
+                sampled["active_by_layer"], survivors_by_seed, inputs["random_exclude_seeds"]
+            )
+            sampled["random_ref_seed"] = ref_seed
+            sampled["random_exclude_seeds"] = list(inputs["random_exclude_seeds"])
+            sampled["overlap_with_extra_seeds"] = extra_ov
+            if extra_ov:
+                print(
+                    f"  [INFO] {args.regime}_layer_norm_matched_m{m} overlaps extra seed winner(s): {extra_ov}",
+                    flush=True,
+                )
             jobs.append({
                 "name": f"{args.regime}_layer_norm_matched_m{m}",
                 "arm": "arm_c_random_lnm",

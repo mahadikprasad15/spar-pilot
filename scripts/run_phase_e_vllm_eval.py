@@ -22,7 +22,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
 
@@ -71,6 +71,40 @@ def _discover_reset_control_seeds(
                     seeds.add(int(m.group(1)))
 
     return sorted(seeds)
+
+
+def _merge_eval_summaries(
+    bench_root: Path,
+    mirror_bench: Path | None,
+    current_summaries: Mapping[str, Mapping[str, Any]],
+    *,
+    strip_per_item: bool = False,
+) -> dict[str, Any]:
+    """Merge current evaluation summaries with all sealed sibling model dirs on local or mirror disk.
+
+    Precedence: current run > local ``bench_root`` > ``mirror_bench``.
+    Unsealed directories (missing ``complete.json`` or ``summary.json``) are ignored.
+    """
+    merged: dict[str, Any] = {}
+    for root in (mirror_bench, bench_root):
+        if root is None or not root.is_dir():
+            continue
+        for sub in sorted(root.iterdir()):
+            if not sub.is_dir():
+                continue
+            if not ((sub / "complete.json").is_file() and (sub / "summary.json").is_file()):
+                continue
+            try:
+                rec = json.loads((sub / "summary.json").read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(rec, dict):
+                merged[sub.name] = {k: v for k, v in rec.items() if k != "per_item"} if strip_per_item else rec
+
+    for name, rec in current_summaries.items():
+        merged[str(name)] = {k: v for k, v in rec.items() if k != "per_item"} if strip_per_item else dict(rec)
+
+    return {k: merged[k] for k in sorted(merged.keys())}
 
 
 def _build_track_model_specs(
@@ -692,11 +726,13 @@ def main(argv: list[str] | None = None) -> int:
     if llm is not None:
         del llm
 
-    pdc.write_json_atomic(eval_root / "test1319_summary.json", {"regime": regime, "models": gsm8k_summaries})
+    merged_gsm8k = _merge_eval_summaries(eval_root, mirror_eval, gsm8k_summaries, strip_per_item=True)
+    pdc.write_json_atomic(eval_root / "test1319_summary.json", {"regime": regime, "models": merged_gsm8k})
     if mirror_eval:
         pec.mirror_file_bytes(eval_root / "test1319_summary.json", mirror_eval / "test1319_summary.json")
     if math500_summaries:
-        pdc.write_json_atomic(math_root / "math500_summary.json", {"regime": regime, "models": math500_summaries})
+        merged_math500 = _merge_eval_summaries(math_root, mirror_math, math500_summaries, strip_per_item=False)
+        pdc.write_json_atomic(math_root / "math500_summary.json", {"regime": regime, "models": merged_math500})
         if mirror_math:
             pec.mirror_file_bytes(math_root / "math500_summary.json", mirror_math / "math500_summary.json")
 

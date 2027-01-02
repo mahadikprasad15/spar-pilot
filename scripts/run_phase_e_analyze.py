@@ -614,6 +614,64 @@ def run_dense_forward_kl(
 # 2. CPU Experiments A, B, and C + MATH-500 OOD Summary
 # ==============================================================================
 
+def _load_math500_models_summary(eval_math_dir: Path) -> dict[str, Any]:
+    """Load MATH-500 per-model summaries directly from model subdirectories.
+
+    Prefers sealed subdirs (``complete.json`` + ``summary.json``) when any exist; falls back to
+    any subdir with ``summary.json`` for legacy/synthetic fixtures; falls back to
+    ``math500_summary.json`` only when no model subdirectories exist.
+    """
+    if eval_math_dir.is_dir():
+        sealed: dict[str, Any] = {}
+        unsealed: dict[str, Any] = {}
+        for sub in sorted(eval_math_dir.iterdir()):
+            if not sub.is_dir():
+                continue
+            sp = sub / "summary.json"
+            if not sp.is_file():
+                continue
+            rec = json.loads(sp.read_text(encoding="utf-8"))
+            if (sub / "complete.json").is_file():
+                sealed[sub.name] = rec
+            else:
+                unsealed[sub.name] = rec
+        if sealed:
+            return {k: sealed[k] for k in sorted(sealed.keys())}
+        if unsealed:
+            return {k: unsealed[k] for k in sorted(unsealed.keys())}
+
+    math_sum_path = eval_math_dir / "math500_summary.json"
+    if math_sum_path.is_file():
+        ms = json.loads(math_sum_path.read_text(encoding="utf-8")).get("models", {})
+        return {k: ms[k] for k in sorted(ms.keys())}
+    return {}
+
+
+def _assert_control_arm_parity(
+    regime: str,
+    gsm_models: Sequence[str],
+    math_models: Sequence[str],
+) -> dict[str, Any]:
+    """Fail loudly if GSM8K and MATH-500 analyze different Reset-L0 or Random LNM control sets."""
+    reset_prefix = f"{regime}_reset_l0_"
+    lnm_prefix = f"{regime}_layer_norm_matched_m"
+    gsm_reset = sorted(m for m in gsm_models if m.startswith(reset_prefix))
+    math_reset = sorted(m for m in math_models if m.startswith(reset_prefix))
+    gsm_lnm = sorted(m for m in gsm_models if m.startswith(lnm_prefix))
+    math_lnm = sorted(m for m in math_models if m.startswith(lnm_prefix))
+    if gsm_reset != math_reset or gsm_lnm != math_lnm:
+        raise RuntimeError(
+            f"Control-arm parity mismatch for regime '{regime}' between GSM8K and MATH-500: "
+            f"GSM8K reset={gsm_reset} vs MATH-500 reset={math_reset}; "
+            f"GSM8K lnm={gsm_lnm} vs MATH-500 lnm={math_lnm}"
+        )
+    return {
+        "control_arm_parity_ok": True,
+        "n_reset_l0": len(gsm_reset),
+        "n_random_lnm": len(gsm_lnm),
+    }
+
+
 def run_behavioral_abc(
     *,
     regime: str,
@@ -664,12 +722,13 @@ def run_behavioral_abc(
             arm_a_fid[sn] = ab.compute_exp_c_fidelity(qids, base_recs, dense_recs, ab.load_model_records(sp_dir))
         beh.setdefault("exp_c_fidelity", {}).setdefault(regime, {})["arm_a_sparse_per_model"] = arm_a_fid
 
-    # Summarize MATH-500 OOD if present
-    math_sum_path = rdir / "eval_math500" / "math500_summary.json"
-    if math_sum_path.exists():
-        ms = json.loads(math_sum_path.read_text(encoding="utf-8"))["models"]
-        r_accs = [ms[k]["acc"] for k in sorted(ms) if k.startswith(f"{regime}_reset_l0_")]
-        l_accs = [ms[k]["acc"] for k in sorted(ms) if k.startswith(f"{regime}_layer_norm_matched_m")]
+    # Summarize MATH-500 OOD directly from per-model dirs & enforce control-arm parity with GSM8K
+    ms = _load_math500_models_summary(rdir / "eval_math500")
+    if ms:
+        math_model_names = sorted(ms.keys())
+        parity = _assert_control_arm_parity(regime, beh.get("models_analyzed", []), math_model_names)
+        r_accs = [ms[k]["acc"] for k in math_model_names if k.startswith(f"{regime}_reset_l0_")]
+        l_accs = [ms[k]["acc"] for k in math_model_names if k.startswith(f"{regime}_layer_norm_matched_m")]
         mwu = {}
         if r_accs and l_accs:
             mwu = {
@@ -677,7 +736,12 @@ def run_behavioral_abc(
                 "lnm_mean": round(float(np.mean(l_accs)), 6),
                 "mwu_two_sided": pdc.exact_mann_whitney_u_pvalue(r_accs, l_accs, alternative="two-sided"),
             }
-        beh["math500_ood"] = {"models": ms, "reset_l0_vs_lnm": mwu}
+        beh["math500_ood"] = {
+            "models": ms,
+            "models_analyzed": math_model_names,
+            "control_arm_parity_ok": parity["control_arm_parity_ok"],
+            "reset_l0_vs_lnm": mwu,
+        }
 
     pdc.write_json_atomic(out_json, beh)
     if mirror_root:

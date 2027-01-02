@@ -498,6 +498,78 @@ def validate_t1_inventory(
     }
 
 
+def compute_reset_vs_parent_read_alignment(
+    reset_surv: Sequence[Mapping[str, Any]],
+    parent_surv: Sequence[Mapping[str, Any]],
+    reset_read_vecs: Mapping[tuple[int, int], tuple[np.ndarray, np.ndarray]] | None,
+    parent_read_vecs: Mapping[tuple[int, int], tuple[np.ndarray, np.ndarray]] | None,
+) -> dict[str, Any]:
+    """Compare trained read updates (Δg, Δu) of a ``Reset-L0`` run against its parent sparse run.
+
+    Write-space overlap is identically 1.0 when neuron IDs match, so read-update alignment is the
+    non-tautological geometry comparison for ``Reset-L0``.
+    """
+    r_ids = {(int(x["layer"]), int(x["idx"])) for x in reset_surv}
+    p_ids = {(int(x["layer"]), int(x["idx"])) for x in parent_surv}
+    same_ids = r_ids == p_ids
+    shared = sorted(r_ids & p_ids)
+
+    if reset_read_vecs is None or parent_read_vecs is None:
+        return {
+            "available": False,
+            "same_neuron_ids": same_ids,
+            "n_shared_neurons": len(shared),
+            "reason": "missing rewire_state.safetensors for reset_l0 or parent sparse",
+        }
+
+    per_neuron: list[dict[str, Any]] = []
+    cos_dg_vals: list[float] = []
+    cos_du_vals: list[float] = []
+    for L, idx in shared:
+        if (L, idx) not in reset_read_vecs or (L, idx) not in parent_read_vecs:
+            continue
+        dg_r, du_r = reset_read_vecs[(L, idx)]
+        dg_p, du_p = parent_read_vecs[(L, idx)]
+        ng_r, ng_p = float(np.linalg.norm(dg_r)), float(np.linalg.norm(dg_p))
+        nu_r, nu_p = float(np.linalg.norm(du_r)), float(np.linalg.norm(du_p))
+        cos_dg = float(np.dot(dg_r, dg_p) / max(ng_r * ng_p, 1e-12)) if (ng_r > 1e-12 and ng_p > 1e-12) else 0.0
+        cos_du = float(np.dot(du_r, du_p) / max(nu_r * nu_p, 1e-12)) if (nu_r > 1e-12 and nu_p > 1e-12) else 0.0
+        nr_dg = float(ng_r / max(ng_p, 1e-12))
+        nr_du = float(nu_r / max(nu_p, 1e-12))
+        cos_dg_vals.append(cos_dg)
+        cos_du_vals.append(cos_du)
+        per_neuron.append({
+            "layer": L,
+            "idx": idx,
+            "cos_dg": round(cos_dg, 6),
+            "cos_du": round(cos_du, 6),
+            "norm_ratio_dg": round(nr_dg, 6),
+            "norm_ratio_du": round(nr_du, 6),
+        })
+
+    if not per_neuron:
+        return {
+            "available": False,
+            "same_neuron_ids": same_ids,
+            "n_shared_neurons": len(shared),
+            "reason": "no shared neurons with read tensors available",
+        }
+
+    return {
+        "available": True,
+        "same_neuron_ids": same_ids,
+        "n_shared_neurons": len(shared),
+        "n_compared": len(per_neuron),
+        "mean_cos_dg": round(float(np.mean(cos_dg_vals)), 6),
+        "mean_cos_du": round(float(np.mean(cos_du_vals)), 6),
+        "median_cos_dg": round(float(np.median(cos_dg_vals)), 6),
+        "median_cos_du": round(float(np.median(cos_du_vals)), 6),
+        "mean_abs_cos_dg": round(float(np.mean(np.abs(cos_dg_vals))), 6),
+        "mean_abs_cos_du": round(float(np.mean(np.abs(cos_du_vals))), 6),
+        "per_neuron": per_neuron,
+    }
+
+
 def _sv1_cos(v1: np.ndarray, v2: np.ndarray) -> float:
     n1 = float(np.linalg.norm(v1))
     n2 = float(np.linalg.norm(v2))
@@ -667,7 +739,7 @@ def run_t1_geometry_audit(
             compute_unit_normalized_write_svd(sub, downs_f64, j_by_layer=rlens_f64, preconverted=True)
         )
 
-    # Controls vs reference sparse alignment (sv1 cosine + raw/R-Lens residual overlap)
+    # Random LNM vs reference sparse write-space alignment (excludes tautological Reset-L0 write overlap)
     controls_vs_sparse: dict[str, Any] = {}
     for reg in inv["controls_regimes"]:
         ref_key = f"{reg}_sparse_s{int(seeds[0])}" if seeds else None
@@ -677,7 +749,7 @@ def run_t1_geometry_audit(
         reg_cmp: dict[str, Any] = {}
         for mname in inv["expected_models"]:
             meta = inv["model_paths"][mname]
-            if meta["regime"] != reg or meta["kind"] not in ("random_lnm", "reset_l0"):
+            if meta["regime"] != reg or meta["kind"] != "random_lnm":
                 continue
             v_ctrl = static_svd_report[mname].get("_rlens_raw_sv1")
             reg_cmp[f"{mname}__vs__{ref_key}"] = {
@@ -691,6 +763,24 @@ def run_t1_geometry_audit(
                 ),
             }
         controls_vs_sparse[reg] = reg_cmp
+
+    # Reset-L0 vs same-seed parent sparse: compare trained read updates (Δg, Δu), NOT identical write IDs
+    reset_read_cmp: dict[str, Any] = {}
+    for mname in inv["expected_models"]:
+        meta = inv["model_paths"][mname]
+        if meta["kind"] != "reset_l0":
+            continue
+        reg = meta["regime"]
+        s = meta["seed"]
+        parent_key = f"{reg}_sparse_s{int(s)}"
+        if parent_key not in surv_map:
+            continue
+        reset_read_cmp.setdefault(reg, {})[f"{mname}__vs__{parent_key}"] = compute_reset_vs_parent_read_alignment(
+            surv_map[mname],
+            surv_map[parent_key],
+            read_vecs.get(mname),
+            read_vecs.get(parent_key),
+        )
 
     # Strip temporary vectors before JSON write
     for v in static_svd_report.values():
@@ -764,6 +854,7 @@ def run_t1_geometry_audit(
         "within_recipe_residual_overlap": within_overlap,
         "cross_objective_alignment": cross_obj,
         "controls_vs_sparse_alignment": controls_vs_sparse,
+        "reset_l0_vs_parent_read_alignment": reset_read_cmp,
         "hard_rft_without_l30_1457": hrft_no_l30,
         "read_update_alignment": read_align_report,
         "active_write_pr": active_pr,
